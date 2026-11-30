@@ -16,13 +16,19 @@ pub fn command(adb: &Path) -> Command {
     c
 }
 
-/// 执行 adb 命令并返回 stdout；失败时返回 stderr/stdout 拼接的错误信息。
+/// adb 命令的默认超时：普通查询不应无限等待
+const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 执行 adb 命令并返回 stdout；失败时返回 stderr/stdout 拼接的错误信息（默认 20 秒超时）。
 pub async fn run(adb: &Path, args: &[&str]) -> Result<String, String> {
-    let out = command(adb)
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| { let p = adb.display(); tr!("无法执行 adb（{p}）：{e}", "Cannot run adb ({p}): {e}") })?;
+    let fut = command(adb).args(args).kill_on_drop(true).output();
+    let out = match tokio::time::timeout(DEFAULT_TIMEOUT, fut).await {
+        Ok(r) => r.map_err(|e| { let p = adb.display(); tr!("无法执行 adb（{p}）：{e}", "Cannot run adb ({p}): {e}") })?,
+        Err(_) => {
+            let a = args.join(" ");
+            return Err(tr!("adb {a} 超时", "adb {a} timed out"));
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if out.status.success() {
         Ok(stdout)

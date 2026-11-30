@@ -117,6 +117,86 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('设置页里有“截屏后复制到剪贴板”开关', (await ev(`(() => { settingsDialog(); const i = [...document.querySelectorAll('.set-r')].find(r => r.textContent.includes('截屏后复制到剪贴板'))?.querySelector('input'); const on = !!i && i.checked && !i.disabled; document.querySelector('dialog.settings').close(); return on; })()`)) === true);
   await ev(`pref.set('shotcopy', '0'); 1`);
 
+  // 6b. 快捷键：投屏有焦点时 Ctrl+Shift+S 截屏（按键不发给手机）；设置里点一下按键再按组合键即可改
+  const key = async (k, code, vk, mods) => {
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: k, code, windowsVirtualKeyCode: vk, modifiers: mods });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: vk, modifiers: mods });
+  };
+  await ev(`[...viewers.values()][0].ws.sent = []; 1`);
+  const box = JSON.parse(await ev(`JSON.stringify((() => { const r = [...viewers.values()][0].canvas.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })())`));
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+  const shotsBefore = await ev(`window.__shots || 0`);
+  await key('S', 'KeyS', 83, 10);
+  await sleep(600);
+  const hk = JSON.parse(await ev(`JSON.stringify({ shots: (window.__shots || 0) - ${shotsBefore}, sent: [...viewers.values()][0].ws.sent.filter(s => !String(s).includes('"touch"')).length })`));
+  check('Ctrl+Shift+S 截屏，按键不发给手机', hk.shots === 1 && hk.sent === 0, JSON.stringify(hk));
+  const hkOpen = JSON.parse(await ev(`(() => { settingsDialog('hotkeys'); const rows = [...document.querySelectorAll('.set-page .set-r')]; rows.find(r => r.textContent.includes('下拉通知栏')).querySelector('.keys').click(); return JSON.stringify({ rows: rows.length, want: HOTKEYS.length, rec: (document.querySelector('.keys.rec') || {}).textContent || '' }); })()`));
+  check('设置 → 快捷键：每个操作一行，点按键进入记录', hkOpen.rows === hkOpen.want && hkOpen.rows >= 15 && hkOpen.rec.includes('按下组合键'), JSON.stringify(hkOpen));
+  await key('K', 'KeyK', 75, 10);
+  await sleep(150);
+  const hkSaved = JSON.parse(await ev(`JSON.stringify({ pref: JSON.parse(pref.get('hotkeys', '{}')), caps: [...[...document.querySelectorAll('.set-page .set-r')].find(r => r.textContent.includes('下拉通知栏')).querySelector('.keys').querySelectorAll('kbd')].map(k => k.textContent).join('+'), rec: !!document.querySelector('.keys.rec') })`));
+  check('按下 Ctrl+Shift+K 记录到「下拉通知栏」', hkSaved.pref.notif === 'ctrl+shift+k' && hkSaved.caps === 'Ctrl+Shift+K' && !hkSaved.rec, JSON.stringify(hkSaved));
+  await ev(`document.querySelector('dialog.settings').close(); [...viewers.values()][0].ws.sent = []; 1`);
+  await key('K', 'KeyK', 75, 10);
+  await sleep(150);
+  check('投屏里按 Ctrl+Shift+K 发出下拉通知栏', (await ev(`[...viewers.values()][0].ws.sent.some(s => s.includes('"notif"'))`)) === true);
+  await ev(`pref.set('hotkeys', '{}'); 1`);
+
+  // 6c. 日志面板：一次涌入大量日志不拖慢，滚上去读历史时画面不动，收起后能补上
+  // 无头标签页的 document.hidden 可能自己变，这里先固定成“可见”，测完还原
+  const logChecks = JSON.parse(await ev(`(async () => {
+    const own = !!Object.getOwnPropertyDescriptor(document, 'hidden');
+    if (!own) Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    const v = [...viewers.values()][0];
+    v.toggleLog(true);
+    for (let i = 0; i < 40 && !(v.log && v.log.list.children.length); i++) await new Promise(r => setTimeout(r, 50));
+    const L = v.log;
+    const rows0 = L.list.children.length;
+    const mk = (tag, i) => '11-07 10:24:30.100  5123  5140 I Unity   : ' + tag + ' ' + i;
+    L.add(Array.from({ length: 4000 }, (_, i) => mk('burst', i)));
+    await new Promise(r => setTimeout(r, 250));
+    const burst = { rows: L.list.children.length, own: L.rows, dom: LOG_DOM };
+    L.list.scrollTop = 0; L.list.dispatchEvent(new Event('scroll'));
+    const wasFollow = L.follow, jumpShown = !L.jump.hidden, before = L.list.children.length, top0 = L.list.scrollTop;
+    L.add(Array.from({ length: 600 }, (_, i) => mk('scrolled', i)));
+    await new Promise(r => setTimeout(r, 250));
+    const scrolled = { wasFollow, jumpShown, rows: L.list.children.length, top: L.list.scrollTop, stale: L.stale, queued: L.queue.length };
+    L.jump.click();
+    await new Promise(r => setTimeout(r, 100));
+    const jumped = { rows: L.list.children.length, follow: L.follow, stale: L.stale, jumpHidden: L.jump.hidden,
+      tail: L.list.scrollTop + L.list.clientHeight >= L.list.scrollHeight - 24, last: (L.list.lastChild || {}).textContent || '' };
+    v.toggleLog();
+    const hiddenRows = L.list.children.length;
+    L.add([mk('while-hidden', 0)]);
+    await new Promise(r => setTimeout(r, 250));
+    const hidden = { off: L.el.offsetParent === null, rows: L.list.children.length, queued: L.queue.length, stale: L.stale };
+    v.toggleLog(true);
+    await new Promise(r => setTimeout(r, 120));
+    const shown = { rows: L.list.children.length, stale: L.stale, last: (L.list.lastChild || {}).textContent || '' };
+    if (!own) delete document.hidden;
+    return JSON.stringify({ rows0, burst, scrolled, before, top0, jumped, hiddenRows, hidden, shown });
+  })()`));
+  check('日志：一次涌入 4000 行只保留 LOG_DOM 行', logChecks.rows0 > 0 && logChecks.burst.rows === logChecks.burst.dom && logChecks.burst.own === logChecks.burst.dom, JSON.stringify(logChecks.burst));
+  check('日志：滚上去后新日志不动 DOM、不跳动', logChecks.scrolled.wasFollow === false && logChecks.scrolled.jumpShown === true && logChecks.scrolled.rows === logChecks.before && logChecks.scrolled.top === logChecks.top0 && logChecks.scrolled.stale === true && logChecks.scrolled.queued === 0, JSON.stringify(logChecks.scrolled));
+  check('日志：点“跳到最新”补画并停在底部', logChecks.jumped.rows === logChecks.burst.dom && logChecks.jumped.follow === true && logChecks.jumped.stale === false && logChecks.jumped.tail === true && logChecks.jumped.last.includes('scrolled 599'), JSON.stringify(logChecks.jumped));
+  check('日志：收起时攒着，重新打开立刻补上', logChecks.hidden.off === true && logChecks.hidden.rows === logChecks.hiddenRows && logChecks.hidden.queued === 0 && logChecks.hidden.stale === true && logChecks.shown.stale === false && logChecks.shown.last.includes('while-hidden'), JSON.stringify({ hidden: logChecks.hidden, shown: logChecks.shown }));
+
+  // 6d. 指针移动：同一帧内只留最后一个位置，抬起前先把它发出去
+  const pm = JSON.parse(await ev(`(async () => {
+    const v = [...viewers.values()][0], c = v.canvas, r = c.getBoundingClientRect();
+    v.pointers.set(9, true); v.ws.sent = [];
+    for (let i = 0; i < 6; i++) c.dispatchEvent(new PointerEvent('pointermove', { pointerId: 9, pointerType: 'touch', bubbles: true, cancelable: true, clientX: r.left + 20 + i * 5, clientY: r.top + 40, pressure: 1 }));
+    const immediate = v.ws.sent.map(s => JSON.parse(s)).filter(m => m.t === 'touch').length;
+    c.dispatchEvent(new PointerEvent('pointerup', { pointerId: 9, pointerType: 'touch', bubbles: true, cancelable: true, clientX: r.left + 60, clientY: r.top + 40 }));
+    await new Promise(r => setTimeout(r, 60));
+    const all = v.ws.sent.map(s => JSON.parse(s)).filter(m => m.t === 'touch');
+    const want = Math.round(45 / r.width * v.vw);
+    v.pointers.delete(9);
+    return JSON.stringify({ immediate, moves: all.filter(m => m.action === 2).length, x: (all.find(m => m.action === 2) || {}).x, want, order: all.map(m => m.action) });
+  })()`));
+  check('指针：连发 6 次移动先攒着，抬起前只补发最后一个位置', pm.immediate === 0 && pm.moves === 1 && pm.x === pm.want && String(pm.order) === '2,1', JSON.stringify(pm));
+
   // 7. 侧栏电脑标题行：连着这台电脑的其他人
   const ppl = await ev(`(() => { const b = document.querySelector('.host.local .ppl'); return b ? JSON.stringify({ n: b.textContent.trim(), title: b.title }) : ''; })()`);
   const pp = ppl ? JSON.parse(ppl) : null;

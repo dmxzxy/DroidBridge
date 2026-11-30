@@ -7,7 +7,7 @@ use droidbridge::{tr, Config, StartError};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Icon, ResizeDirection, WindowBuilder};
+use tao::window::{Icon, ResizeDirection, UserAttentionType, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 fn main() {
@@ -106,6 +106,8 @@ enum WinCmd {
     Resize(ResizeDirection),
     /// 显示窗口（托盘、再次启动程序）
     Show,
+    /// 有新的连接请求：显示窗口并提醒用户
+    Attention,
     Quit,
     Tray(tray_icon::TrayIconEvent),
     /// 插件请求打开网页：应用内窗口，按 name 复用（关闭只是隐藏，再次打开立即显示）
@@ -162,6 +164,7 @@ impl WinCmd {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "drag" => Self::Drag,
+            "attention" => Self::Attention,
             "min" => Self::Minimize,
             "max" => Self::ToggleMaximize,
             "close" => Self::Close,
@@ -417,6 +420,11 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
                 pref.save(&data_dir);
             }
             Event::UserEvent(WinCmd::Show) => show(&window),
+            // 新的连接请求：窗口从托盘 / 最小化状态出来，并闪烁任务栏提醒
+            Event::UserEvent(WinCmd::Attention) => {
+                show(&window);
+                window.request_user_attention(Some(UserAttentionType::Informational));
+            }
             Event::UserEvent(WinCmd::Quit) => *control_flow = ControlFlow::Exit,
             // 托盘：左键单击 / 双击显示窗口，右键弹出菜单（macOS 单击即弹出菜单）
             Event::UserEvent(WinCmd::Tray(e)) => {

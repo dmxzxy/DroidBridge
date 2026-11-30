@@ -1,7 +1,7 @@
 //! 设备文件管理：浏览、上传、下载、新建文件夹、重命名、删除。
 //!
-//! 只允许访问共享存储（/sdcard 及其真实路径 /storage/emulated/0），路径中的 `..` 与引号会被拒绝，
-//! 避免拼进设备端 shell 时被利用。
+//! 只允许访问共享存储（/sdcard 及其真实路径 /storage/emulated/0），路径中的 `..` 会被拒绝，
+//! 拼进设备端 shell 前统一用 sh_quote 加单引号转义，避免被利用。
 
 use crate::{adb, AppState};
 use std::path::PathBuf;
@@ -50,7 +50,7 @@ pub fn check_path(p: &str, allow_root: bool) -> Result<String, String> {
     if !p.starts_with('/') {
         return Err(tr!("路径必须是以 / 开头的绝对路径", "Path must be absolute (start with /)"));
     }
-    if p.contains('\'') || p.contains('\\') || p.contains('\n') || p.contains('\r') || p.contains('`') || p.contains('$') {
+    if p.contains('\\') || p.contains('\n') || p.contains('\r') || p.contains('`') || p.contains('$') {
         return Err(tr!("路径包含不支持的字符", "Path contains unsupported characters"));
     }
     let mut parts: Vec<&str> = Vec::new();
@@ -94,6 +94,11 @@ fn check_name(n: &str) -> Result<String, String> {
     Ok(n.to_string())
 }
 
+/// 把路径 / 名称包进单引号，内部的 ' 用 '\'' 转义
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 async fn sh(st: &AppState, serial: &str, cmd: &str, secs: u64) -> Result<String, String> {
     adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", cmd], Duration::from_secs(secs)).await
 }
@@ -134,7 +139,8 @@ pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String
     let path = check_path(&r.path, true)?;
     // 一次 adb 调用：进入目录、一次 stat 读出所有项（含隐藏文件），再带上剩余空间
     let cmd = format!(
-        "if [ ! -e '{path}' ]; then echo '@@missing'; elif ! cd '{path}' 2>/dev/null; then echo '@@denied'; else stat -c '%F|%s|%Y|%n' -- * .[!.]* ..?* 2>/dev/null; echo '@@df'; df -k /sdcard 2>/dev/null | tail -1; fi; true"
+        "if [ ! -e {q} ]; then echo '@@missing'; elif ! cd {q} 2>/dev/null; then echo '@@denied'; else stat -c '%F|%s|%Y|%n' -- * .[!.]* ..?* 2>/dev/null; echo '@@df'; df -k /sdcard 2>/dev/null | tail -1; fi; true",
+        q = sh_quote(&path)
     );
     let out = sh(st, &r.serial, &cmd, 30).await?;
     if out.contains("@@missing") {
@@ -157,9 +163,10 @@ pub async fn mkdir(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String
     let dir = check_path(&r.path, true)?;
     let name = check_name(&r.to)?;
     let target = format!("{dir}/{name}");
+    let q = sh_quote(&target);
     // mkdir 的退出码不可靠（目录已存在也算失败），直接看结果
-    let _ = sh(st, &r.serial, &format!("mkdir -p '{target}' 2>&1"), 20).await;
-    let out = sh(st, &r.serial, &format!("[ -d '{target}' ] && echo ok"), 15).await?;
+    let _ = sh(st, &r.serial, &format!("mkdir -p {q} 2>&1"), 20).await;
+    let out = sh(st, &r.serial, &format!("[ -d {q} ] && echo ok"), 15).await?;
     if !out.contains("ok") {
         return Err(tr!("无法创建文件夹（可能没有权限或名称重复）", "Cannot create the folder (no permission or the name exists)"));
     }
@@ -174,7 +181,7 @@ pub async fn rename(st: &AppState, r: TwoReq) -> Result<serde_json::Value, Strin
     if to == from {
         return Ok(json!({"ok": true, "path": to}));
     }
-    let out = sh(st, &r.serial, &format!("mv '{from}' '{to}' 2>&1 && echo ok"), 30).await?;
+    let out = sh(st, &r.serial, &format!("mv {} {} 2>&1 && echo ok", sh_quote(&from), sh_quote(&to)), 30).await?;
     if !out.contains("ok") {
         let e = out.trim();
         return Err(tr!("重命名失败：{e}", "Rename failed: {e}"));
@@ -189,7 +196,7 @@ pub async fn delete(st: &AppState, r: DeleteReq) -> Result<serde_json::Value, St
     let mut failed = Vec::new();
     for p in &r.paths {
         let p = check_path(p, false)?;
-        let out = sh(st, &r.serial, &format!("rm -rf '{p}' 2>&1; [ -e '{p}' ] && echo still-there"), 30).await?;
+        let out = sh(st, &r.serial, &format!("rm -rf {} 2>&1; [ -e {} ] && echo still-there", sh_quote(&p), sh_quote(&p)), 30).await?;
         if out.contains("still-there") {
             failed.push(p);
         }
@@ -218,9 +225,9 @@ pub async fn upload_body(st: &AppState, serial: &str, dir: &str, name: &str, bod
     let r = adb::run_timeout(&st.cfg.adb, &["-s", serial, "push", &local_s, &part], Duration::from_secs(600)).await;
     let _ = tokio::fs::remove_file(&local).await;
     r?;
-    let out = sh(st, serial, &format!("mv '{part}' '{dest}' 2>&1 && echo ok"), 30).await?;
+    let out = sh(st, serial, &format!("mv {} {} 2>&1 && echo ok", sh_quote(&part), sh_quote(&dest)), 30).await?;
     if !out.contains("ok") {
-        let _ = sh(st, serial, &format!("rm -f '{part}'"), 15).await;
+        let _ = sh(st, serial, &format!("rm -f {}", sh_quote(&part)), 15).await;
         return Err(tr!("无法写入 {dest}（可能没有权限）", "Cannot write {dest} (maybe no permission)"));
     }
     Ok(json!({"ok": true, "path": dest}))
@@ -238,19 +245,22 @@ pub async fn install(st: &AppState, r: TwoReq) -> Result<serde_json::Value, Stri
     }
     // /sdcard 下的文件 pm 不一定有权限直接读：先复制到 /data/local/tmp
     let tmp = format!("/data/local/tmp/droidbridge-{:08x}.apk", crate::util::random_scid());
+    let (q_path, q_tmp) = (sh_quote(&path), sh_quote(&tmp));
     // 安装前后对比包名，拿到包名时通知插件 app.installed
-    let before = sh(st, &r.serial, "pm list packages -3", 60).await.unwrap_or_default();
-    let out = sh(st, &r.serial, &format!("cp '{path}' '{tmp}' && pm install -r -t '{tmp}' 2>&1; rm -f '{tmp}'"), 300).await?;
-    if out.contains("Success") {
-        let after = sh(st, &r.serial, "pm list packages -3", 60).await.unwrap_or_default();
-        for pkg in crate::plugins::new_packages(&before, &after).iter().take(1) {
-            crate::plugins::on_installed(st, &r.serial, pkg);
+    let installed = crate::plugins::install_new_package(st, &r.serial, || async {
+        let out = sh(st, &r.serial, &format!("cp {q_path} {q_tmp} && pm install -r -t {q_tmp} 2>&1; rm -f {q_tmp}"), 300).await?;
+        if out.contains("Success") {
+            Ok(())
+        } else {
+            let e = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            Err(tr!("安装失败：{e}", "Install failed: {e}"))
         }
-        Ok(json!({"ok": true, "msg": tr!("已安装", "Installed")}))
-    } else {
-        let e = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-        Err(tr!("安装失败：{e}", "Install failed: {e}"))
+    })
+    .await?;
+    if let Some(pkg) = installed {
+        crate::plugins::on_installed(st, &r.serial, &pkg);
     }
+    Ok(json!({"ok": true, "msg": tr!("已安装", "Installed")}))
 }
 
 /// 预览 / 缩略图：直接用 exec-out cat 读到内存（不写临时文件，比 pull 快），
@@ -262,7 +272,7 @@ pub async fn preview(st: &AppState, serial: &str, path: &str, thumb: Option<u32>
     let is_img = matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp");
     let limit: u64 = if is_img { 40 << 20 } else { 512 << 10 };
     // head -c 限制读取量；toybox 的 head 支持 -c
-    let cmd = format!("head -c {limit} '{path}'");
+    let cmd = format!("head -c {limit} {}", sh_quote(&path));
     let data = adb::run_bytes(&st.cfg.adb, &["-s", serial, "exec-out", &cmd], Duration::from_secs(60)).await?;
     let mime = match ext {
         "jpg" | "jpeg" => "image/jpeg",
@@ -364,7 +374,9 @@ mod tests {
         assert_eq!(check_path("/storage/emulated/0/Download/", true).unwrap(), "/storage/emulated/0/Download");
         assert!(check_path("/data/local/tmp", true).is_err());
         assert!(check_path("/sdcard/../data", true).is_err());
-        assert!(check_path("/sdcard/a';reboot", true).is_err());
+        assert_eq!(check_path("/sdcard/a';reboot", true).unwrap(), "/sdcard/a';reboot", "单引号允许，拼进 shell 时转义");
+        assert!(check_path("/sdcard/a`id`", true).is_err());
+        assert!(check_path("/sdcard/$HOME", true).is_err());
         assert!(check_path("/sdcard", false).is_err(), "根目录不能删除/重命名");
         assert_eq!(check_path("/sdcard/x", false).unwrap(), "/sdcard/x");
         assert_eq!(parent_of("/sdcard/DCIM"), Some("/sdcard".into()));
@@ -374,6 +386,17 @@ mod tests {
         assert!(check_name("a/b").is_err());
         assert!(check_name("..").is_err());
         assert_eq!(check_name(" 照片 ").unwrap(), "照片");
+        assert_eq!(check_name("Bob's a.jpg").unwrap(), "Bob's a.jpg", "单引号允许");
+    }
+
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(sh_quote("Bob's a.jpg"), "'Bob'\\''s a.jpg'");
+        assert_eq!(sh_quote("/sdcard/照片"), "'/sdcard/照片'");
+        assert_eq!(sh_quote(""), "''");
+        // 引号转义后拼出的命令里不会出现未闭合的字符串
+        let cmd = format!("mv {} {}", sh_quote("/sdcard/a'b"), sh_quote("/sdcard/c'd"));
+        assert_eq!(cmd, "mv '/sdcard/a'\\''b' '/sdcard/c'\\''d'");
     }
 
     #[test]

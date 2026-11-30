@@ -54,6 +54,8 @@ pub async fn plugins_devop(
         None => json!({}),
     };
     let mut params = params;
+    // 本机路径只能由 B 自己决定（push / install 用上传后的临时文件），远程参数里的 local / path 一律丢弃
+    strip_host_paths(&mut params);
 
     // push / install 的文件内容流式写到 `.tmp/<devop-id>/`，用完删除整个目录（避免大 APK 整包缓冲进内存）。
     // 文件名用 A 上的原名：adb install 要求以 .apk / .apex 结尾，push 到目录时它就是设备上的文件名
@@ -108,6 +110,14 @@ pub async fn plugins_devop(
         Ok(DevOut::Json(v)) => Json(json!({"ok": v})).into_response(),
         Ok(DevOut::Bytes(b)) => ([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// 去掉远程参数里指定的本机路径（local / path）
+fn strip_host_paths(p: &mut Value) {
+    if let Some(o) = p.as_object_mut() {
+        o.remove("local");
+        o.remove("path");
     }
 }
 
@@ -291,6 +301,23 @@ mod tests {
         assert_eq!(with_apk_ext("a.apex"), "a.apex");
         assert_eq!(with_apk_ext("app"), "app.apk");
         assert_eq!(with_apk_ext("app.zip"), "app.zip.apk");
+    }
+
+    #[test]
+    fn remote_cannot_choose_host_paths() {
+        // pull 带 local：不能用远程指定的路径把文件写到本机
+        let mut p = json!({"remote": "/sdcard/a.jpg", "local": "C:/Windows/System32/x.dll"});
+        strip_host_paths(&mut p);
+        assert!(p.get("local").is_none(), "远程不能指定本机路径");
+        assert_eq!(p["remote"], json!("/sdcard/a.jpg"));
+        // install 带 path：不能读本机任意文件
+        let mut p = json!({"path": "/home/me/.ssh/id_rsa", "name": "app.apk"});
+        strip_host_paths(&mut p);
+        assert!(p.get("path").is_none());
+        // 非对象参数不 panic
+        let mut p = json!([1, 2]);
+        strip_host_paths(&mut p);
+        assert_eq!(p, json!([1, 2]));
     }
 
     #[test]

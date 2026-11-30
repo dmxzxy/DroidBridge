@@ -333,8 +333,13 @@ fn write_unix_script(target: &std::path::Path, archive: &std::path::Path, work: 
         format!(
             "TARGET={target}\nARCHIVE={archive}\nTMP={tmp}\nWORK={work}\n\
              while kill -0 {pid} 2>/dev/null; do sleep 1; done\n\
-             rm -rf \"$TMP\" && mkdir -p \"$TMP\" && unzip -q \"$ARCHIVE\" -d \"$TMP\"\n\
-             rm -rf \"$TARGET\" && cp -R \"$TMP/DroidBridge.app\" \"$TARGET\"\n\
+             rm -rf \"$TMP\" && mkdir -p \"$TMP\"\n\
+             unzip -q \"$ARCHIVE\" -d \"$TMP\"\n\
+             if [ ! -d \"$TMP/DroidBridge.app\" ]; then \"$TARGET/Contents/MacOS/DroidBridge\" {args} >/dev/null 2>&1 & exit 1; fi\n\
+             rm -rf \"$TARGET.old\"\n\
+             mv \"$TARGET\" \"$TARGET.old\" || {{ \"$TARGET/Contents/MacOS/DroidBridge\" {args} >/dev/null 2>&1 & exit 1; }}\n\
+             if ! cp -R \"$TMP/DroidBridge.app\" \"$TARGET\"; then rm -rf \"$TARGET\"; mv \"$TARGET.old\" \"$TARGET\"; \"$TARGET/Contents/MacOS/DroidBridge\" {args} >/dev/null 2>&1 & exit 1; fi\n\
+             rm -rf \"$TARGET.old\"\n\
              rm -rf \"$WORK\"\n\
              \"$TARGET/Contents/MacOS/DroidBridge\" {args} >/dev/null 2>&1 &\n",
             target = dq(target),

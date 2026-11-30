@@ -2,13 +2,13 @@
 //!
 //! 媒体保存在当前节点（界面所连接的这台 DroidBridge）的媒体目录中，
 //! 默认 `<data_dir>/media`，可用 `--media-dir` 或界面“设置”修改。
-//! 修改目录与“在文件管理器中显示”只允许来自本机（127.0.0.1 / ::1）的请求。
+//! 修改目录与“在文件管理器中显示”只允许本机请求（与 auth 中间件同一判断）。
 
 use crate::AppState;
 use axum::body::Bytes;
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
@@ -143,11 +143,6 @@ async fn resolve_path(st: &AppState, name: &str) -> Result<PathBuf, String> {
         return Err(tr!("无效的文件名", "Invalid file name"));
     }
     Ok(p)
-}
-
-/// 判断地址是否为本机回环地址（127.0.0.1 / ::1）
-pub fn is_loopback(addr: SocketAddr) -> bool {
-    addr.ip().is_loopback()
 }
 
 /// 根据扩展名确定 kind
@@ -670,8 +665,9 @@ pub async fn media_copy_handler(
     State(st): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if !is_loopback(addr) {
+    if !crate::is_local_request(&st, &headers, Some(addr.ip()), &q) {
         return err_resp(
             StatusCode::FORBIDDEN,
             &tr!("仅本机可执行此操作", "Only local requests can do this"),
@@ -688,8 +684,9 @@ pub async fn media_reveal_handler(
     State(st): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if !is_loopback(addr) {
+    if !crate::is_local_request(&st, &headers, Some(addr.ip()), &q) {
         return err_resp(
             StatusCode::FORBIDDEN,
             &tr!("仅本机可执行此操作", "Only local requests can do this"),
@@ -742,10 +739,12 @@ pub struct SettingsReq {
 
 pub async fn settings_put_handler(
     State(st): State<Shared>,
+    Query(q): Query<HashMap<String, String>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<SettingsReq>,
 ) -> Response {
-    if !is_loopback(addr) {
+    if !crate::is_local_request(&st, &headers, Some(addr.ip()), &q) {
         return err_resp(
             StatusCode::FORBIDDEN,
             &tr!("仅本机可执行此操作", "Only local requests can do this"),
@@ -830,7 +829,6 @@ mod tests {
         };
         Arc::new(crate::AppState {
             peers: crate::peers::PeerStore::load(dir.join("peers.json")),
-            start_lock: tokio::sync::Mutex::new(()),
             jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
             discovery: crate::discovery::Discovery::new(),
             wireless: crate::wireless::Wireless::load(dir.join("wireless.json")),

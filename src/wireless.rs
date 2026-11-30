@@ -95,6 +95,7 @@ pub async fn connect(st: &AppState, r: ConnectReq) -> Result<serde_json::Value, 
     let addr = normalize(&r.addr, 5555)?;
     let serial = connect_addr(&st.cfg.adb, &addr).await?;
     st.wireless.remember(&addr);
+    crate::invalidate_devices();
     Ok(json!({"ok": true, "serial": serial, "msg": tr!("已连接 {serial}", "Connected {serial}")}))
 }
 
@@ -118,16 +119,22 @@ pub async fn pair(st: &AppState, r: PairReq) -> Result<serde_json::Value, String
         let msg = out.trim().to_string();
         return Err(tr!("配对失败：{msg}", "Pairing failed: {msg}"));
     }
+    // 配对成功会改变设备状态，接下来查到的是新数据
+    crate::invalidate_devices();
     if !r.connect.trim().is_empty() {
         let c = normalize(&r.connect, 5555)?;
         connect_addr(&st.cfg.adb, &c).await?;
         st.wireless.remember(&c);
+        crate::invalidate_devices();
         return Ok(json!({"ok": true, "serial": c, "msg": tr!("配对成功并已连接 {c}", "Paired and connected {c}")}));
     }
     let host = addr.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_default();
     let pair_port = addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(0);
     match find_and_connect(st, &host, pair_guid(&out).as_deref(), pair_port).await {
-        Some(c) => Ok(json!({"ok": true, "serial": c, "msg": tr!("配对成功并已连接 {c}", "Paired and connected {c}")})),
+        Some(c) => {
+            crate::invalidate_devices();
+            Ok(json!({"ok": true, "serial": c, "msg": tr!("配对成功并已连接 {c}", "Paired and connected {c}")}))
+        }
         // 配对已成功但没找到连接端口：告诉前端让用户填写无线调试页面上的「IP 地址和端口」，不再当作成功关掉对话框
         None => Ok(json!({
             "ok": true,
@@ -212,6 +219,7 @@ pub async fn disconnect(st: &AppState, r: SerialReq) -> Result<serde_json::Value
     }
     st.wireless.forget(&r.serial);
     adb::run_timeout(&st.cfg.adb, &["disconnect", &r.serial], Duration::from_secs(8)).await?;
+    crate::invalidate_devices();
     Ok(json!({"ok": true, "msg": tr!("已断开 {}", "Disconnected {}", r.serial)}))
 }
 
@@ -231,6 +239,7 @@ pub async fn tcpip(st: &AppState, r: SerialReq) -> Result<serde_json::Value, Str
         match connect_addr(a, &addr).await {
             Ok(_) => {
                 st.wireless.remember(&addr);
+                crate::invalidate_devices();
                 return Ok(json!({"ok": true, "serial": addr, "msg": tr!("已切换为无线连接 {addr}，可以拔掉数据线了", "Switched to wireless {addr}; you can unplug the cable")}));
             }
             Err(e) => last = e,
@@ -292,19 +301,24 @@ pub async fn discover(a: &Path) -> Vec<MdnsService> {
     v
 }
 
+/// 把文本渲染成二维码 SVG
+pub(crate) fn qr_svg(text: &str) -> Result<String, String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(qrcode::render::svg::Color("#000000"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build())
+}
+
 /// 开始二维码配对：返回任务 id 与二维码 SVG。手机在“无线调试 → 使用二维码配对设备”中扫码后，
 /// 会以 mDNS 服务（名称 = 二维码中的 S）公布配对端口，这里轮询发现后自动配对并连接。
 pub fn qr_start(st: Arc<AppState>) -> Result<serde_json::Value, String> {
     let name = format!("DroidBridge-{:06x}", util::random_scid() & 0xff_ffff);
     let password = format!("{:06}", util::random_scid() % 1_000_000);
     let text = format!("WIFI:T:ADB;S:{name};P:{password};;");
-    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| e.to_string())?;
-    let svg = code
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(220, 220)
-        .dark_color(qrcode::render::svg::Color("#000000"))
-        .light_color(qrcode::render::svg::Color("#ffffff"))
-        .build();
+    let svg = qr_svg(&text)?;
     let id = format!("q{:08x}", util::random_scid());
     st.wireless.qr.lock().unwrap().insert(
         id.clone(),

@@ -148,7 +148,7 @@ Click the **folder** icon in a device window's side toolbar to open the file bro
 - Drop files onto the panel to upload; new folder, rename and delete from the toolbar or menus
 - Keyboard: ↑ ↓ to move, Enter to open, Backspace to go up, Delete, F2 to rename, Ctrl+A
 
-Only shared storage (`/sdcard`, `/storage/emulated/0`) is reachable; paths are validated on the server. Uploads are written to a temporary name and renamed when complete.
+In the file manager, only shared storage (`/sdcard`, `/storage/emulated/0`) is reachable; paths are validated on the server. Uploads are written to a temporary name and renamed when complete.
 
 ### Batch install and sync input
 
@@ -200,7 +200,7 @@ claude mcp add --transport http droidbridge http://127.0.0.1:8730/mcp
 { "mcpServers": { "droidbridge": { "url": "http://127.0.0.1:8730/mcp" } } }
 ```
 
-Clients on the same computer need no token. For an MCP client on another computer, create a token in **Settings → Security → Authorized computers and browsers → Create access token** and send it as `Authorization: Bearer <token>` (or append `?token=<token>` to the URL).
+Clients on the same computer need no token. For an MCP client on another computer, create a token in **Settings → Security → Authorized computers and browsers → Create access token** and send it as `Authorization: Bearer <token>`.
 
 Tools: `list_devices`, `read_screen` (UI elements with text, ids and coordinates — cheap and precise), `screenshot`, `tap` (by element index or coordinates), `swipe`, `type_text` (any language), `press_key`, `list_apps`, `launch_app`, `stop_app`, `clear_app_data`, `install_apk`, `push_file` / `pull_file` (paths on the computer running DroidBridge), `logcat`, `perf`, `shell` (read-only queries only), `wait`.
 
@@ -231,15 +231,17 @@ When several people open the same device (on this computer, from other computers
 
 DroidBridge gives full control over the attached devices, so access is limited:
 
-- **This computer** can use it without signing in.
-- **Other computers and browsers must be authorized.** Adding a remote computer, or opening `https://<ip>:8731` on a phone, sends a connection request. The computer being connected to shows it with a 6-digit code; check the code and click **Allow**. The requester gets its own token and is not asked again. A computer without a screen (installed over SSH) shows requests in the window of any computer it has already authorized.
-- Installing over SSH authorizes the installing computer automatically (signing in over SSH already proves you own it).
-- **Settings → Security → Authorized computers and browsers** lists who can connect, with **Revoke** buttons. The **⋯** menu of a remote computer shows the same list for that computer.
+- **Who can connect** (Settings → Security) is one of three modes: **Only this computer**, **After my approval** (the default) or **Anyone on the LAN**.
+- **Other computers and browsers are authorized one by one.** Adding a remote computer, scanning an invite, or opening `https://<ip>:8731` on a phone sends a connection request. The computer being connected to shows it with a 6-digit code; check the code and click **Allow**. The requester gets its own token and is not asked again. **Decline** refuses this request; **Don’t ask again** also stops that computer from asking for an hour. A computer without a screen (installed over SSH) shows requests in the window of any computer it has already authorized.
+- **Every authorization has a level.** **Use** can mirror and control devices, browse files and read the log. **Manage** can also approve requests, change levels and invites, and change these settings. File transfer and APK install over MCP, SSH install and settings changes need a **Manage** authorization (this computer has it by default).
+- **Invite a device** (Settings → Security → Authorized computers and browsers) shows a QR code; scanning it grants **Use** at once. The invite works once and expires after 5 minutes.
+- **Settings → Security → Authorized computers and browsers** lists who can connect, their level, and **Revoke**; double-click a name to rename it. The **⋯** menu of a remote computer shows the same list for that computer.
+- Installing over SSH authorizes the installing computer automatically with **Manage** (signing in over SSH already proves you own it).
 - Requests from other websites open in your browser are blocked, so a web page cannot quietly watch or control your devices. To use DroidBridge through a reverse proxy or a custom domain, allow it with `--allow-host <name>`.
 - **Let computers on the LAN find this computer** (Settings → Security) controls the UDP 8730 broadcast of the computer name and port. Turned off, this computer still finds others but does not announce itself; `--no-discovery` turns discovery off entirely (as does `--bind 127.0.0.1`). Being found does not grant access.
 - Opening **Add remote computer** first asks the LAN who is online: computers that have shut down, quit or stopped being discoverable disappear from the list within a few seconds (computers on older versions are given 16 seconds).
 - `--token <token>` sets a fixed token that is accepted everywhere (also needed on this computer when set). Scripts, AI clients and older DroidBridge versions can also use a token created under **Create access token**.
-- `--open` restores the old behavior of letting anyone on the LAN connect without authorization. Not recommended.
+- `--open` forces **Anyone on the LAN**: nobody is asked for approval. Not recommended.
 - Do not expose the ports to the internet.
 - Authorized tokens are stored as SHA-256 hashes in `clients.json`; the tokens this computer uses for remote computers are stored in plain text in `peers.json` in the data directory.
 
@@ -311,9 +313,17 @@ web/js/             UI code, split by area (classic scripts sharing one global s
                     devices: computers, devices, sidebar / 电脑、设备、侧栏
                     peers: remote computers, wireless, settings, help / 远程电脑、无线、设置、帮助
                     viewer: mirroring, control, recording, perf overlay / 投屏与控制
+                    hotkeys: keyboard shortcuts for mirroring / 投屏快捷键
                     logcat: log panel / 日志面板
                     audio: sound playback / 声音
                     gallery: screenshots and recordings / 相册
+                    files: device file manager / 设备文件管理
+                    update: desktop self-update / 桌面版自动更新
+                    titlebar: desktop window title bar / 桌面版标题栏
+                    plugins: plugin menus, panels and manager / 插件界面与管理
+                    plugin-sources: plugin catalog and sources / 插件目录与插件源
+                    contextmenu: right-click menus / 右键菜单
+                    access: access mode, pairing, authorized computers / 授权与配对
 third_party/        scrcpy-server v5.0.1 (see third_party/README.md)
 tools/              packaging, dependency download, screenshots
 examples/fakeadb.rs fake adb used by tests (simulated device storage)

@@ -20,11 +20,56 @@ use std::time::{Duration, Instant};
 const PAIR_TTL: Duration = Duration::from_secs(180);
 /// 同时等待中的配对请求上限（防止被刷屏）
 const PAIR_MAX: usize = 16;
+/// 邀请码有效期
+const INVITE_TTL: Duration = Duration::from_secs(300);
+/// 同时有效的邀请码上限
+const INVITE_MAX: usize = 8;
+/// 拒绝过的 IP 记住多久
+const BLOCK_TTL: Duration = Duration::from_secs(3600);
+/// 邀请码连续兑换失败的统计窗口
+const REDEEM_WINDOW: Duration = Duration::from_secs(300);
+/// 窗口内允许的失败次数
+const REDEEM_MAX: u32 = 10;
+
+/// 访问模式：仅本机 / 需要批准 / 局域网开放
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Local,
+    Approve,
+    Open,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Local => "local",
+            Mode::Approve => "approve",
+            Mode::Open => "open",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s {
+            "local" => Some(Mode::Local),
+            "approve" => Some(Mode::Approve),
+            "open" => Some(Mode::Open),
+            _ => None,
+        }
+    }
+}
+
+/// 旧版本保存的授权记录没有 role：那时它们拥有全部权限
+fn default_role() -> String {
+    "manage".into()
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Client {
     pub id: String,
     pub name: String,
+    /// use = 使用设备；manage = 还能管理授权与访问设置
+    #[serde(default = "default_role")]
+    pub role: String,
     /// 授权时对方的 IP（仅用于显示）
     #[serde(default)]
     pub addr: String,
@@ -41,9 +86,22 @@ pub struct Client {
 pub struct ClientPublic {
     pub id: String,
     pub name: String,
+    pub role: String,
     pub addr: String,
     pub created: i64,
     pub last_seen: i64,
+}
+
+/// 尚未兑换的邀请码（只保存摘要）
+struct Invite {
+    hash: String,
+    /// 创建时间（Unix 秒）
+    created: i64,
+}
+
+/// 邀请码是否已经过期
+fn invite_expired(created: i64) -> bool {
+    now_secs() - created >= INVITE_TTL.as_secs() as i64
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,8 +141,14 @@ pub struct Access {
     settings_path: PathBuf,
     /// 是否让局域网内其他电脑发现本机
     pub discoverable: AtomicBool,
-    /// 局域网内无需授权（界面设置）
-    open: AtomicBool,
+    /// 局域网访问模式（界面设置）
+    mode: Mutex<Mode>,
+    /// 一次性邀请码
+    invites: Mutex<Vec<Invite>>,
+    /// 被拒绝过的 IP（配对的“拒绝并记住”）
+    blocked: Mutex<HashMap<String, Instant>>,
+    /// 邀请码兑换失败次数（IP → 次数、窗口起点）
+    redeem_fails: Mutex<HashMap<String, (u32, Instant)>>,
     /// 最近访问过本机的连接者（身份 → 最近一次请求的时间）
     seen: Mutex<HashMap<String, (Ident, Instant)>>,
 }
@@ -98,6 +162,8 @@ pub struct Ident {
     pub name: String,
     /// 对方 IP（本机为空）
     pub addr: String,
+    /// 是否有管理权限（本机、--token、manage 授权）
+    pub manage: bool,
 }
 
 pub fn now_secs() -> i64 {
@@ -144,6 +210,12 @@ impl Access {
         let settings: serde_json::Value = std::fs::read(&settings_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let discoverable = settings.get("discoverable").and_then(|d| d.as_bool()).unwrap_or(true);
         let open = settings.get("open").and_then(|d| d.as_bool()).unwrap_or(false);
+        // 旧版本的 access.json 只有 open 开关：打开即“局域网开放”，否则“需要批准”
+        let mode = settings
+            .get("mode")
+            .and_then(|m| m.as_str())
+            .and_then(Mode::parse)
+            .unwrap_or(if open { Mode::Open } else { Mode::Approve });
         let mut nm = Vec::new();
         for n in names.iter().cloned().chain(crate::util::hostname()) {
             let n = n.trim().to_ascii_lowercase().replace(' ', "-");
@@ -161,7 +233,10 @@ impl Access {
             outgoing: Mutex::new(HashMap::new()),
             allow_hosts: allow_hosts.into_iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(),
             discoverable: AtomicBool::new(discoverable),
-            open: AtomicBool::new(open),
+            mode: Mutex::new(mode),
+            invites: Mutex::new(Vec::new()),
+            blocked: Mutex::new(HashMap::new()),
+            redeem_fails: Mutex::new(HashMap::new()),
             seen: Mutex::new(HashMap::new()),
         }
     }
@@ -175,18 +250,28 @@ impl Access {
         self.save_settings()
     }
 
-    /// 局域网内无需授权即可访问：与启动参数 --open 效果相同，但可在界面上开关，重启后保留
-    pub fn is_open(&self) -> bool {
-        self.open.load(Ordering::Relaxed)
+    /// 当前的局域网访问模式
+    pub fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
     }
 
-    pub fn set_open(&self, on: bool) -> Result<(), String> {
-        self.open.store(on, Ordering::Relaxed);
+    pub fn set_mode(&self, m: Mode) -> Result<(), String> {
+        *self.mode.lock().unwrap() = m;
         self.save_settings()
     }
 
+    /// 局域网内无需授权即可访问：与启动参数 --open 效果相同，但可在界面上开关，重启后保留
+    pub fn is_open(&self) -> bool {
+        self.mode() == Mode::Open
+    }
+
+    pub fn set_open(&self, on: bool) -> Result<(), String> {
+        self.set_mode(if on { Mode::Open } else { Mode::Approve })
+    }
+
+    /// 写入设置；同时写旧的 open 开关，旧版本读到时行为不变
     fn save_settings(&self) -> Result<(), String> {
-        let v = serde_json::json!({ "discoverable": self.is_discoverable(), "open": self.is_open() });
+        let v = serde_json::json!({ "discoverable": self.is_discoverable(), "open": self.is_open(), "mode": self.mode().as_str() });
         let data = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
         std::fs::write(&self.settings_path, data).map_err(|e| e.to_string())
     }
@@ -230,9 +315,9 @@ impl Access {
         Some(id)
     }
 
-    /// 授权记录的名称
-    pub fn client_name(&self, id: &str) -> Option<String> {
-        self.clients.lock().unwrap().iter().find(|c| c.id == id).map(|c| c.name.clone())
+    /// 授权记录的名称与权限
+    pub fn client_info(&self, id: &str) -> Option<(String, String)> {
+        self.clients.lock().unwrap().iter().find(|c| c.id == id).map(|c| (c.name.clone(), c.role.clone()))
     }
 
     /// 记录一次访问
@@ -247,22 +332,23 @@ impl Access {
         self.seen.lock().unwrap().values().filter(|(_, t)| t.elapsed() < within).map(|(i, t)| (i.clone(), t.elapsed().as_secs())).collect()
     }
 
-    /// 授权一个新的客户端，返回令牌（只在这里出现一次）
-    pub fn issue(&self, name: &str, addr: &str) -> String {
+    /// 授权一个新的客户端，返回令牌（只在这里出现一次）；role 为 use 或 manage
+    pub fn issue(&self, name: &str, addr: &str, role: &str) -> String {
         let token = new_token();
         let now = now_secs();
         let c = Client {
             id: new_id()[..12].to_string(),
-            name: name.trim().chars().take(64).collect::<String>(),
+            name: name.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>(),
+            role: if role == "manage" { "manage".into() } else { "use".into() },
             addr: addr.to_string(),
             hash: sha256_hex(&token),
             created: now,
             last_seen: now,
         };
         let mut list = self.clients.lock().unwrap();
-        // 通过 SSH 重新安装 / 更新时替换同一台电脑原来的授权，不重复累积
-        if addr == "SSH" {
-            list.retain(|x| !(x.addr == "SSH" && x.name == c.name));
+        // 同一台电脑 / 浏览器（含通过 SSH 安装的）重新授权时替换旧记录，不重复累积
+        if !c.addr.is_empty() {
+            list.retain(|x| !(x.addr == c.addr && x.name == c.name));
         }
         list.push(c);
         let snapshot = list.clone();
@@ -277,10 +363,36 @@ impl Access {
             .lock()
             .unwrap()
             .iter()
-            .map(|c| ClientPublic { id: c.id.clone(), name: c.name.clone(), addr: c.addr.clone(), created: c.created, last_seen: c.last_seen })
+            .map(|c| ClientPublic { id: c.id.clone(), name: c.name.clone(), role: c.role.clone(), addr: c.addr.clone(), created: c.created, last_seen: c.last_seen })
             .collect();
         v.sort_by_key(|c| std::cmp::Reverse(c.last_seen));
         v
+    }
+
+    /// 修改授权记录的名称 / 权限；返回 false 表示没有这条记录
+    pub fn update_client(&self, id: &str, name: Option<&str>, role: Option<&str>) -> Result<bool, String> {
+        if let Some(r) = role {
+            if r != "use" && r != "manage" {
+                return Err(tr!("权限只能是 use 或 manage", "Role must be use or manage"));
+            }
+        }
+        let mut list = self.clients.lock().unwrap();
+        let Some(c) = list.iter_mut().find(|c| c.id == id) else {
+            return Ok(false);
+        };
+        if let Some(n) = name {
+            let n: String = n.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+            if !n.is_empty() {
+                c.name = n;
+            }
+        }
+        if let Some(r) = role {
+            c.role = r.to_string();
+        }
+        let snapshot = list.clone();
+        drop(list);
+        self.save(&snapshot);
+        Ok(true)
     }
 
     pub fn revoke(&self, id: &str) -> bool {
@@ -304,6 +416,9 @@ impl Access {
 
     /// 新的配对请求，返回 (id, 验证码)。同一 IP 的旧请求被替换。
     pub fn pair_request(&self, name: &str, ip: &str) -> Result<(String, String), String> {
+        if self.is_blocked(ip) {
+            return Err(tr!("对方拒绝了连接请求", "The other side declined the connection request"));
+        }
         let mut m = self.pending.lock().unwrap();
         Self::prune(&mut m);
         m.retain(|_, p| !(p.ip == ip && p.state == PairState::Waiting));
@@ -349,12 +464,18 @@ impl Access {
         let mut v: Vec<(&String, &Pending)> = m.iter().filter(|(_, p)| p.state == PairState::Waiting).collect();
         v.sort_by_key(|(_, p)| p.created);
         v.into_iter()
-            .map(|(id, p)| serde_json::json!({"id": id, "name": p.name, "ip": p.ip, "code": p.code, "age": p.created.elapsed().as_secs()}))
+            .map(|(id, p)| {
+                let age = p.created.elapsed().as_secs();
+                serde_json::json!({
+                    "id": id, "name": p.name, "ip": p.ip, "code": p.code, "age": age,
+                    "expires": PAIR_TTL.as_secs().saturating_sub(age),
+                })
+            })
             .collect()
     }
 
-    /// 允许或拒绝
-    pub fn pair_decide(&self, id: &str, allow: bool) -> Result<(), String> {
+    /// 允许或拒绝；拒绝时可以选择记住该 IP，之后它不会再弹请求
+    pub fn pair_decide(&self, id: &str, allow: bool, manage: bool, block: bool) -> Result<(), String> {
         let mut m = self.pending.lock().unwrap();
         Self::prune(&mut m);
         let Some(p) = m.get_mut(id).filter(|p| p.state == PairState::Waiting) else {
@@ -363,16 +484,93 @@ impl Access {
         if allow {
             let (name, ip) = (p.name.clone(), p.ip.clone());
             drop(m);
-            let token = self.issue(&name, &ip);
+            let token = self.issue(&name, &ip, if manage { "manage" } else { "use" });
             let mut m = self.pending.lock().unwrap();
             if let Some(p) = m.get_mut(id) {
                 p.state = PairState::Approved(token);
                 p.created = Instant::now();
             }
         } else {
+            let ip = block.then(|| p.ip.clone());
             p.state = PairState::Denied;
+            drop(m);
+            if let Some(ip) = ip {
+                self.block(&ip);
+            }
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------ 拒绝过的地址 / 邀请码
+
+    /// 该 IP 是否在“已拒绝”冷却期内
+    pub fn is_blocked(&self, ip: &str) -> bool {
+        let mut m = self.blocked.lock().unwrap();
+        m.retain(|_, t| t.elapsed() < BLOCK_TTL);
+        m.contains_key(ip)
+    }
+
+    fn block(&self, ip: &str) {
+        self.blocked.lock().unwrap().insert(ip.to_string(), Instant::now());
+    }
+
+    /// 生成一次性邀请码（只保存摘要），最多同时有效 INVITE_MAX 个
+    pub fn new_invite(&self) -> String {
+        let code = hex(&random_bytes::<10>());
+        let mut v = self.invites.lock().unwrap();
+        v.retain(|i| !invite_expired(i.created));
+        while v.len() >= INVITE_MAX {
+            v.remove(0);
+        }
+        v.push(Invite { hash: sha256_hex(&code), created: now_secs() });
+        code
+    }
+
+    /// 撤销一个邀请码
+    pub fn cancel_invite(&self, code: &str) -> bool {
+        let h = sha256_hex(code);
+        let mut v = self.invites.lock().unwrap();
+        let n = v.len();
+        v.retain(|i| !ct_eq(i.hash.as_bytes(), h.as_bytes()));
+        v.len() != n
+    }
+
+    /// 兑换邀请码（一次性）；有效时返回 true
+    pub fn redeem_invite(&self, code: &str) -> bool {
+        let h = sha256_hex(code);
+        let mut v = self.invites.lock().unwrap();
+        v.retain(|i| !invite_expired(i.created));
+        let Some(pos) = v.iter().position(|i| ct_eq(i.hash.as_bytes(), h.as_bytes())) else {
+            return false;
+        };
+        v.remove(pos);
+        true
+    }
+
+    /// 记录一次失败的邀请码兑换
+    pub fn redeem_failed(&self, ip: &str) {
+        let mut m = self.redeem_fails.lock().unwrap();
+        m.retain(|_, (_, t)| t.elapsed() < REDEEM_WINDOW);
+        let e = m.entry(ip.to_string()).or_insert((0, Instant::now()));
+        if e.1.elapsed() >= REDEEM_WINDOW {
+            *e = (0, Instant::now());
+        }
+        e.0 += 1;
+    }
+
+    /// 该 IP 最近的兑换失败次数是否已到上限
+    pub fn redeem_blocked(&self, ip: &str) -> bool {
+        let mut m = self.redeem_fails.lock().unwrap();
+        m.retain(|_, (_, t)| t.elapsed() < REDEEM_WINDOW);
+        m.get(ip).is_some_and(|(n, _)| *n >= REDEEM_MAX)
+    }
+
+    /// 仅供测试：让所有邀请码过期
+    #[cfg(test)]
+    pub(crate) fn expire_invites(&self) {
+        for i in self.invites.lock().unwrap().iter_mut() {
+            i.created = now_secs() - INVITE_TTL.as_secs() as i64 - 1;
+        }
     }
 
     // ------------------------------------------------------------ 请求检查
@@ -516,7 +714,7 @@ mod tests {
     #[test]
     fn issue_verify_revoke() {
         let a = acc(&[]);
-        let t = a.issue("A", "192.168.1.7");
+        let t = a.issue("A", "192.168.1.7", "use");
         let id = a.verify(&t).expect("valid");
         assert!(a.verify("wrong").is_none());
         assert!(a.verify("").is_none());
@@ -536,7 +734,10 @@ mod tests {
         assert_eq!(code.len(), 6);
         assert_eq!(a.pair_poll(&id)["state"], "pending");
         assert_eq!(a.pending_list().len(), 1);
-        a.pair_decide(&id, true).unwrap();
+        assert!(a.pending_list()[0]["expires"].as_u64().unwrap() > 170, "剩余时间");
+        // 默认给“使用”权限
+        a.pair_decide(&id, true, false, false).unwrap();
+        assert_eq!(a.list()[0].role, "use");
         let r = a.pair_poll(&id);
         assert_eq!(r["state"], "approved");
         let token = r["token"].as_str().unwrap();
@@ -545,9 +746,9 @@ mod tests {
         assert_eq!(a.pair_poll(&id)["state"], "expired");
 
         let (id2, _) = a.pair_request("PC", "192.168.1.8").unwrap();
-        a.pair_decide(&id2, false).unwrap();
+        a.pair_decide(&id2, false, false, false).unwrap();
         assert_eq!(a.pair_poll(&id2)["state"], "denied");
-        assert!(a.pair_decide(&id2, true).is_err());
+        assert!(a.pair_decide(&id2, true, false, false).is_err());
 
         // 同一 IP 的新请求替换旧请求
         let (x, _) = a.pair_request("PC", "192.168.1.9").unwrap();
@@ -593,6 +794,120 @@ mod tests {
                 assert!(!a.is_local_ip(ip), "非回环网卡地址 {ip} 不应免授权放行");
             }
         }
+        let _ = std::fs::remove_dir_all(a.path.parent().unwrap());
+    }
+
+    #[test]
+    fn access_modes_load_and_persist() {
+        // 没有 access.json：需要批准
+        let a = acc(&[]);
+        assert_eq!(a.mode(), Mode::Approve);
+        assert!(!a.is_open());
+        let _ = std::fs::remove_dir_all(a.path.parent().unwrap());
+
+        // 旧版本只写 open 开关
+        let d = std::env::temp_dir().join(format!("droidbridge-mode-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("access.json"), r#"{"discoverable":false,"open":true}"#).unwrap();
+        let b = Access::load(&d, vec![], &[]);
+        assert_eq!(b.mode(), Mode::Open);
+        assert!(b.is_open() && !b.is_discoverable());
+        // 写回时同时写 mode 与旧的 open 开关
+        b.set_mode(Mode::Local).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("access.json")).unwrap()).unwrap();
+        assert_eq!(raw["mode"], "local");
+        assert_eq!(raw["open"], false);
+        assert_eq!(Access::load(&d, vec![], &[]).mode(), Mode::Local);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn legacy_clients_get_manage_role() {
+        let d = std::env::temp_dir().join(format!("droidbridge-legacy-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("clients.json"), r#"[{"id":"abc","name":"Old PC","addr":"192.168.1.9","hash":"00","created":1,"last_seen":1}]"#).unwrap();
+        let a = Access::load(&d, vec![], &[]);
+        assert_eq!(a.list()[0].role, "manage", "旧记录当时拥有全部权限");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn issue_replaces_same_name_and_addr() {
+        let a = acc(&[]);
+        a.issue("PC", "192.168.1.7", "use");
+        let t2 = a.issue("PC", "192.168.1.7", "manage");
+        let list = a.list();
+        assert_eq!(list.len(), 1, "同一台电脑重新授权不重复累积");
+        assert_eq!(list[0].role, "manage");
+        assert!(a.verify(&t2).is_some());
+        // 不同名称 / 地址各自保留；本机令牌（空地址）不合并
+        a.issue("Other", "192.168.1.7", "use");
+        a.issue("PC", "192.168.1.8", "use");
+        a.issue("脚本", "", "use");
+        a.issue("脚本", "", "use");
+        assert_eq!(a.list().len(), 5);
+        let _ = std::fs::remove_dir_all(a.path.parent().unwrap());
+    }
+
+    #[test]
+    fn blocked_ip_pair_request_refused() {
+        let a = acc(&[]);
+        let (id, _) = a.pair_request("Mac", "192.168.1.7").unwrap();
+        a.pair_decide(&id, false, false, true).unwrap();
+        assert!(a.is_blocked("192.168.1.7"));
+        assert!(a.pair_request("Mac", "192.168.1.7").is_err(), "被拒绝的地址不再弹请求");
+        assert!(!a.is_blocked("192.168.1.8"));
+        assert!(a.pair_request("Mac", "192.168.1.8").is_ok());
+        let _ = std::fs::remove_dir_all(a.path.parent().unwrap());
+    }
+
+    #[test]
+    fn invites_are_single_use() {
+        let a = acc(&[]);
+        let code = a.new_invite();
+        assert_eq!(code.len(), 20);
+        assert!(code.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        assert!(a.redeem_invite(&code));
+        assert!(!a.redeem_invite(&code), "只能用一次");
+        assert!(!a.redeem_invite("00000000000000000000"));
+        // 过期
+        let code = a.new_invite();
+        a.expire_invites();
+        assert!(!a.redeem_invite(&code));
+        // 最多 8 个，最早的被挤掉
+        let first = a.new_invite();
+        for _ in 0..8 {
+            a.new_invite();
+        }
+        assert!(!a.redeem_invite(&first));
+        // 撤销
+        let code = a.new_invite();
+        assert!(a.cancel_invite(&code));
+        assert!(!a.redeem_invite(&code));
+        let _ = std::fs::remove_dir_all(a.path.parent().unwrap());
+    }
+
+    #[test]
+    fn redeem_failures_are_rate_limited() {
+        let a = acc(&[]);
+        for _ in 0..10 {
+            assert!(!a.redeem_blocked("192.168.1.7"));
+            a.redeem_failed("192.168.1.7");
+        }
+        assert!(a.redeem_blocked("192.168.1.7"));
+        assert!(!a.redeem_blocked("192.168.1.8"));
+        let _ = std::fs::remove_dir_all(a.path.parent().unwrap());
+    }
+
+    #[test]
+    fn update_client_role_and_name() {
+        let a = acc(&[]);
+        let t = a.issue("PC", "192.168.1.7", "use");
+        let id = a.verify(&t).unwrap();
+        assert!(a.update_client(&id, Some("Renamed"), Some("manage")).unwrap());
+        assert_eq!(a.client_info(&id).unwrap(), ("Renamed".to_string(), "manage".to_string()));
+        assert!(a.update_client(&id, None, Some("owner")).is_err(), "未知权限被拒绝");
+        assert!(!a.update_client("nope", None, Some("use")).unwrap());
         let _ = std::fs::remove_dir_all(a.path.parent().unwrap());
     }
 }

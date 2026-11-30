@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // 右键菜单回归测试：空白处、设备画面（= 返回键）、输入框（剪切/复制/粘贴/全部选择）、选中的文字、对话框内。
+// 末尾还有访问控制界面：访问模式、权限、没有管理权限时隐藏入口、Esc 不重复弹连接请求、邀请二维码。
 // 用法：node tools/test-contextmenu.js（需要 Chrome / Edge / Chromium；BROWSER 环境变量可指定路径）
 const fs = require('fs');
 const path = require('path');
@@ -210,6 +211,75 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  '
   const [cw, sw] = ov.split('/').map(Number);
   check('设置页没有横向滚动（长路径）', sw <= cw + 1, ov);
   await ev(`document.querySelector('dialog.settings').close(); 1`);
+
+  // 8. 访问控制界面
+  const navTo = async (q) => { await send('Page.navigate', { url: 'http://127.0.0.1:8892/?' + q }); await waitReady(); };
+  const modeSel = 'dialog.settings select[aria-label="谁可以连接"]';
+  await navTo('s=desk&lang=zh');
+  await ev(`settingsDialog('connect'); 1`);
+  for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('${modeSel}')`)); i++) await sleep(200);
+  const modeOpts = await ev(`[...document.querySelectorAll('${modeSel} option')].map(o => o.textContent).join('/')`);
+  check('访问模式：三个选项', modeOpts === '仅本机/需要我批准/局域网内任何人', modeOpts);
+  await ev(`(() => { const s = document.querySelector('${modeSel}'); s.value = 'local'; s.dispatchEvent(new Event('change')); return 1; })()`);
+  await sleep(400);
+  check('访问模式：切到“仅本机”会保存', (await ev(`window.__access.mode`)) === 'local', await ev(`String(window.__access.mode)`));
+  check('访问模式：切换后下拉保持新值', (await ev(`document.querySelector('${modeSel}').value`)) === 'local');
+  await ev(`(() => { const s = document.querySelector('${modeSel}'); s.value = 'approve'; s.dispatchEvent(new Event('change')); return 1; })()`);
+  await sleep(300);
+  check('访问模式：切回“需要我批准”', (await ev(`window.__access.mode`)) === 'approve');
+  await ev(`document.querySelector('dialog.settings').close(); 1`);
+
+  // 权限下拉：PATCH 只改角色
+  await ev(`clientsDialog(null); 1`);
+  for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('dialog.clients .cl select')`)); i++) await sleep(200);
+  await ev(`(() => { const s = document.querySelector('dialog.clients .cl select'); s.value = 'manage'; s.dispatchEvent(new Event('change')); return 1; })()`);
+  await sleep(400);
+  const patch = JSON.parse((await ev(`JSON.stringify((window.__clientPatches || [])[0] || null)`)) || 'null');
+  check('权限下拉：PATCH 角色', !!patch && patch.role === 'manage' && patch.id === 'a1', JSON.stringify(patch));
+  check('本设备标记只给当前调用者', (await ev(`[...document.querySelectorAll('dialog.clients .cl')].filter(c => c.textContent.includes('本设备')).length`)) === 0);
+  // 邀请设备：二维码、倒计时、关闭时撤销邀请码
+  await ev(`[...document.querySelectorAll('dialog.clients .btn')].find(b => b.textContent.includes('邀请设备')).click(); 1`);
+  for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('dialog[open] .qrbox svg')`)); i++) await sleep(150);
+  check('邀请设备：显示二维码', (await ev(`!!document.querySelector('dialog[open] .qrbox svg')`)) === true);
+  check('邀请设备：显示剩余时间', /秒后失效/.test(String(await ev(`document.querySelector('dialog[open] .qrstate').textContent`))));
+  await ev(`[...document.querySelectorAll('dialog[open]')].pop().close(); 1`);
+  await sleep(1300);
+  check('邀请设备：关闭时撤销邀请码', (await ev(`window.__inviteDeleted === true`)) === true);
+  await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); 1`);
+
+  // 只有“使用”权限的调用者：看不到管理入口，也不轮询连接请求
+  await navTo('s=desk&lang=zh&me=use');
+  check('use 调用者：ME.manage = false', (await ev(`ME && ME.manage`)) === false);
+  await ev(`settingsDialog('connect'); 1`);
+  await sleep(500);
+  check('use 调用者：设置里没有安全分组', (await ev(`[...document.querySelectorAll('dialog.settings .set-t')].some(x => x.textContent === '安全')`)) === false);
+  await ev(`document.querySelector('dialog.settings').close(); 1`);
+  await ev(`hostMenu(document.querySelectorAll('.host')[1], hosts.get('pB')); 1`);
+  await sleep(300);
+  check('use 调用者：远程电脑菜单没有访问设置', !(await menuItems()).includes('访问设置'), await menuItems());
+  await ev(`closeMenu(); 1`);
+  await sleep(800);
+  check('use 调用者：不轮询连接请求', !(await ev(`!!window.__pairPolls`)) && (await ev(`pairQueue.length === 0`)) === true);
+
+  // 连接请求：Esc 暂时忽略，4 秒后不重复弹；点设置按钮重新打开
+  await navTo('s=desk&lang=zh&pending=1');
+  for (let i = 0; i < 30 && !(await ev(`!!document.querySelector('dialog[open] .pair-code')`)); i++) await sleep(200);
+  check('连接请求：弹出批准对话框', (await ev(`!!document.querySelector('dialog[open] .pair-code')`)) === true);
+  check('连接请求：有“允许管理这台电脑”', (await ev(`[...document.querySelectorAll('dialog[open] .check')].some(l => l.textContent.includes('允许管理这台电脑'))`)) === true);
+  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await sleep(300);
+  check('连接请求：Esc 关闭', (await ev(`!document.querySelector('dialog[open]')`)) === true);
+  await sleep(4500);
+  check('连接请求：Esc 后不重复弹出', (await ev(`!document.querySelector('dialog[open]')`)) === true);
+  check('连接请求：设置按钮上有小点', (await ev(`!!document.querySelector('#gear .pair-dot')`)) === true);
+  await ev(`document.getElementById('gear').click(); 1`);
+  await sleep(300);
+  check('连接请求：点设置按钮重新打开', (await ev(`!!document.querySelector('dialog[open] .pair-code')`)) === true);
+  await ev(`[...document.querySelectorAll('dialog[open] .btn.primary')].find(b => b.textContent === '允许').click(); 1`);
+  await sleep(400);
+  const decisions = await ev(`JSON.stringify(window.__pairDecisions || [])`);
+  check('连接请求：允许时带上管理选择（默认不勾）', JSON.parse(decisions).some(d => d.allow === true && d.manage === false), decisions);
 
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');

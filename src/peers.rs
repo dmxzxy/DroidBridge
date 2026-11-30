@@ -5,16 +5,19 @@ use axum::extract::ws::{Message as AMsg, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::tungstenite::Message as TMsg;
 
 /// 连接远程节点得到的 WebSocket（TLS 未启用，只有明文流）
 pub type WsClient = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 pub const DEFAULT_PORT: u16 = 8730;
+
+/// 一次性读入内存的对端响应上限（流式下载不走这里）
+const RESPONSE_LIMIT: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Peer {
@@ -161,19 +164,25 @@ pub fn normalize_addr(s: &str) -> Result<String, String> {
     Ok(if has_port { a.to_string() } else { format!("{a}:{DEFAULT_PORT}") })
 }
 
-pub fn with_token(path: &str, token: &Option<String>) -> String {
-    match token.as_deref().filter(|t| !t.is_empty()) {
-        Some(t) => {
-            let sep = if path.contains('?') { '&' } else { '?' };
-            format!("{path}{sep}token={}", url_encode(t))
-        }
-        None => path.to_string(),
-    }
+/// 对端令牌（去掉空白与控制字符，避免写进请求头）
+fn bearer(token: &Option<String>) -> Option<&str> {
+    token.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+}
+
+/// 请求对端的认证头：令牌只放在头里，不写进 URL（明文 HTTP 的 URL 会留在日志中）
+fn auth_header(token: &Option<String>) -> String {
+    bearer(token).map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"))
 }
 
 /// 极简 HTTP/1.1 GET（对端是 DroidBridge，返回 JSON），返回 (状态码, body)
 pub async fn http_get(addr: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
     http_request(addr, "GET", path, &[], Duration::from_secs(8)).await
+}
+
+/// 带令牌的请求：令牌放在 Authorization 头里，不写进 URL
+pub async fn http_request_token(addr: &str, method: &str, path: &str, token: Option<&str>, body: &[u8], total: Duration) -> Result<(u16, Vec<u8>), String> {
+    let (code, _head, body) = send_request(addr, method, path, &auth_header(&token.map(String::from)), body, total).await?;
+    Ok((code, body))
 }
 
 pub async fn http_request(
@@ -208,7 +217,10 @@ async fn send_request(addr: &str, method: &str, path: &str, extra: &str, body: &
             s.write_all(body).await.map_err(|e| e.to_string())?;
         }
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+        (&mut s).take(RESPONSE_LIMIT + 1).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+        if buf.len() as u64 > RESPONSE_LIMIT {
+            return Err(tr!("对端响应超过 {} MB 上限", "Response exceeds the {} MB limit", RESPONSE_LIMIT >> 20));
+        }
         Ok::<_, String>(buf)
     };
     let buf = tokio::time::timeout(total, fut)
@@ -259,14 +271,14 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
 }
 
 pub async fn get_json(peer: &Peer, path: &str) -> Result<serde_json::Value, String> {
-    let (code, body) = http_get(&peer.addr, &with_token(path, &peer.token)).await?;
+    let (code, _head, body) = send_request(&peer.addr, "GET", path, &auth_header(&peer.token), b"", Duration::from_secs(8)).await?;
     parse_json_reply(code, &body)
 }
 
 /// 把文件转发到远程节点：endpoint 为 "/api/push"（安装 APK / 传到 Download）或 "/api/files/upload"（传到指定目录）
 pub async fn post_file(peer: &Peer, endpoint: &str, query: &str, body: &[u8]) -> Result<serde_json::Value, String> {
-    let path = with_token(&format!("{endpoint}?{query}"), &peer.token);
-    let (code, resp) = http_request(&peer.addr, "POST", &path, body, Duration::from_secs(600)).await?;
+    let path = format!("{endpoint}?{query}");
+    let (code, _head, resp) = send_request(&peer.addr, "POST", &path, &auth_header(&peer.token), body, Duration::from_secs(600)).await?;
     parse_json_reply(code, &resp)
 }
 
@@ -323,7 +335,10 @@ pub async fn save_body_to_file(body: axum::body::Body, dest: &std::path::Path, l
 /// 从已建立连接并写完请求体的 TcpStream 读取对端 HTTP 响应头与小响应体
 async fn read_http_reply(s: &mut TcpStream) -> Result<(u16, String, Vec<u8>), String> {
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    s.take(RESPONSE_LIMIT + 1).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    if buf.len() as u64 > RESPONSE_LIMIT {
+        return Err(tr!("对端响应超过 {} MB 上限", "Response exceeds the {} MB limit", RESPONSE_LIMIT >> 20));
+    }
     let split = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -351,8 +366,7 @@ pub async fn post_body_stream(
     total: Duration,
 ) -> Result<serde_json::Value, String> {
     let addr = &peer.addr;
-    let path = with_token(path_query, &peer.token);
-    let mut extra = String::new();
+    let mut extra = auth_header(&peer.token);
     for (k, v) in headers {
         extra.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -366,7 +380,7 @@ pub async fn post_body_stream(
             None => "Transfer-Encoding: chunked\r\n".to_string(),
         };
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nX-Lang: {}\r\n{extra}Content-Type: application/octet-stream\r\n{framing}Connection: close\r\n\r\n",
+            "POST {path_query} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nX-Lang: {}\r\n{extra}Content-Type: application/octet-stream\r\n{framing}Connection: close\r\n\r\n",
             crate::i18n::code(),
         );
         s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -411,8 +425,7 @@ pub async fn send_file_ex(
     total: Duration,
 ) -> Result<(u16, String, Vec<u8>), String> {
     let addr = &peer.addr;
-    let path = with_token(path_query, &peer.token);
-    let mut extra = String::new();
+    let mut extra = auth_header(&peer.token);
     for (k, v) in headers {
         extra.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -427,7 +440,7 @@ pub async fn send_file_ex(
             .map_err(|_| tr!("连接 {addr} 超时", "Connection to {addr} timed out"))?
             .map_err(|e| tr!("无法连接 {addr}：{e}", "Cannot connect to {addr}: {e}"))?;
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nX-Lang: {}\r\n{extra}Content-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+            "{method} {path_query} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nX-Lang: {}\r\n{extra}Content-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
             crate::i18n::code(),
         );
         s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -444,14 +457,14 @@ pub async fn send_file_ex(
 pub async fn forward_download_stream(peer: &Peer, path_query: &str, timeout: Duration) -> Result<axum::response::Response, String> {
     use axum::response::IntoResponse;
     let addr = &peer.addr;
-    let path = with_token(path_query, &peer.token);
+    let auth = auth_header(&peer.token);
     let (mut s, raw_head, prefix) = tokio::time::timeout(timeout, async {
         let mut s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
             .await
             .map_err(|_| tr!("连接 {addr} 超时", "Connection to {addr} timed out"))?
             .map_err(|e| tr!("无法连接 {addr}：{e}", "Cannot connect to {addr}: {e}"))?;
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nX-Lang: {}\r\nConnection: close\r\n\r\n",
+            "GET {path_query} HTTP/1.1\r\nHost: {addr}\r\nX-Lang: {}\r\n{auth}Connection: close\r\n\r\n",
             crate::i18n::code(),
         );
         s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -535,25 +548,37 @@ pub async fn forward_ex(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String, Vec<u8>), String> {
-    let mut extra = String::new();
+    let mut extra = auth_header(&peer.token);
     for (k, v) in headers {
         extra.push_str(&format!("{k}: {v}\r\n"));
     }
-    let path = with_token(path_query, &peer.token);
-    let (code, head, body) = send_request(&peer.addr, method, &path, &extra, body, timeout).await?;
+    let (code, head, body) = send_request(&peer.addr, method, path_query, &extra, body, timeout).await?;
     Ok((code, content_type_of(&head), body))
 }
 
 /// 把请求原样转发给远程节点（自动附加令牌），返回 (状态码, body)
 pub async fn forward(peer: &Peer, method: &str, path_query: &str, body: &[u8], timeout: Duration) -> Result<(u16, Vec<u8>), String> {
-    http_request(&peer.addr, method, &with_token(path_query, &peer.token), body, timeout).await
+    let (code, _head, body) = send_request(&peer.addr, method, path_query, &auth_header(&peer.token), body, timeout).await?;
+    Ok((code, body))
+}
+
+/// 连接远程节点的 WebSocket 请求（令牌放在 Authorization 头里，`path_query` 以 `/` 开头）
+fn ws_request(addr: &str, path_query: &str, token: &Option<String>) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = format!("ws://{addr}{path_query}");
+    let mut req = url.into_client_request().map_err(|e| tr!("连接远程电脑失败：{e}", "Cannot connect to remote computer: {e}"))?;
+    if let Some(t) = bearer(token) {
+        let v = axum::http::HeaderValue::from_str(&format!("Bearer {t}")).map_err(|_| tr!("令牌格式不正确", "Invalid token"))?;
+        req.headers_mut().insert(axum::http::header::AUTHORIZATION, v);
+    }
+    Ok(req)
 }
 
 /// 作为客户端连接远程节点的 WebSocket（自动附加令牌；`path_query` 以 `/` 开头）
 pub async fn ws_connect(peer: &Peer, path_query: &str) -> Result<WsClient, String> {
-    let url = format!("ws://{}{}", peer.addr, with_token(path_query, &peer.token));
+    let req = ws_request(&peer.addr, path_query, &peer.token)?;
     let n = &peer.name;
-    match tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)).await {
+    match tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async_with_config(req, None, true)).await {
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(e)) => Err(tr!("连接远程电脑 {n} 失败：{e}", "Cannot connect to remote computer {n}: {e}")),
         Err(_) => Err(tr!("连接远程电脑 {n} 超时", "Connection to remote computer {n} timed out")),
@@ -575,6 +600,82 @@ fn parse_json_reply(code: u16, body: &[u8]) -> Result<serde_json::Value, String>
 /// 把本地浏览器的 WebSocket 与远程节点的同名接口（/ws/stream、/ws/logcat）双向桥接
 pub async fn proxy_ws(socket: WebSocket, peer: Peer, path: &'static str, raw_query: Option<String>) {
     proxy_ws_with_ctl(socket, peer, path, raw_query, None).await;
+}
+
+/// 下游队列容量：积压到这么多条就丢视频帧
+const RELAY_QUEUE: usize = 32;
+/// 丢帧后请求关键帧的起始间隔
+const KEY_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// 丢帧后请求关键帧的最大间隔
+const KEY_BACKOFF_MAX: Duration = Duration::from_secs(16);
+/// 恢复正常后稳定多久才把退避时间重置
+const KEY_STABLE: Duration = Duration::from_secs(10);
+
+/// 下游收到的二进制消息类别（首字节 flags：bit0 配置包，bit1 关键帧，bit2 声音）
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Frame {
+    /// 配置包与关键帧：必须送达；`resume` 表示送达后可以结束视频丢帧
+    Config { resume: bool },
+    /// 声音数据：队列满时直接丢，与视频丢帧无关
+    Audio,
+    /// 视频非关键帧：跟不上时可以丢
+    Delta,
+}
+
+fn frame_kind(flags: u8) -> Frame {
+    if flags & 0x01 != 0 {
+        // 配置包丢失后解码器无法恢复（声音配置包也一样），必须可靠送达；
+        // 但只有视频配置包能结束视频丢帧
+        Frame::Config { resume: flags & 0x04 == 0 }
+    } else if flags & 0x02 != 0 {
+        Frame::Config { resume: true }
+    } else if flags & 0x04 != 0 {
+        Frame::Audio
+    } else {
+        Frame::Delta
+    }
+}
+
+/// 下游丢帧时请求关键帧的退避：1 秒起，每次请求翻倍，最多 16 秒；稳定 10 秒后回到 1 秒
+#[derive(Debug, Clone, Copy)]
+struct KeyBackoff {
+    next_at: Instant,
+    interval: Duration,
+    stable_since: Option<Instant>,
+}
+
+impl Default for KeyBackoff {
+    fn default() -> Self {
+        Self { next_at: Instant::now(), interval: KEY_BACKOFF_MIN, stable_since: None }
+    }
+}
+
+impl KeyBackoff {
+    /// 该不该请求关键帧：退避时间已到，且下游队列已经腾出空间
+    fn request(&mut self, now: Instant, capacity: usize) -> bool {
+        if now < self.next_at || capacity < RELAY_QUEUE / 2 {
+            return false;
+        }
+        self.next_at = now + self.interval;
+        self.interval = (self.interval * 2).min(KEY_BACKOFF_MAX);
+        self.stable_since = None;
+        true
+    }
+
+    /// 没有在丢帧：稳定一段时间后把退避时间重置
+    fn recovered(&mut self, now: Instant) {
+        let since = *self.stable_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= KEY_STABLE {
+            self.interval = KEY_BACKOFF_MIN;
+            self.next_at = now;
+            self.stable_since = None;
+        }
+    }
+}
+
+/// 向上游请求关键帧，请求体与浏览器发的一致
+fn request_key(tx: &mpsc::Sender<()>) {
+    let _ = tx.try_send(());
 }
 
 /// 双向桥接远程 WebSocket；当 `ctl_tap` 为 `Some((state, dev_id))` 时同步旁路捕获浏览器发往远程投屏的控制指令供本机插件监听
@@ -617,6 +718,27 @@ pub async fn proxy_ws_with_ctl(
         None => (None, None),
     };
 
+    // 下游写任务：远程 → 浏览器，每轮把已排队的消息一次性写出
+    let (dq_tx, mut dq_rx) = mpsc::channel::<AMsg>(RELAY_QUEUE);
+    let writer = tokio::spawn(async move {
+        'outer: while let Some(m) = dq_rx.recv().await {
+            if ctx.feed(m).await.is_err() {
+                break;
+            }
+            while let Ok(m) = dq_rx.try_recv() {
+                if ctx.feed(m).await.is_err() {
+                    break 'outer;
+                }
+            }
+            if ctx.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = ctx.close().await;
+    });
+    // 丢帧后由 up 向上游请求关键帧
+    let (key_tx, mut key_rx) = mpsc::channel::<()>(4);
+
     let up = async {
         loop {
             let m = tokio::select! {
@@ -629,6 +751,14 @@ pub async fn proxy_ws_with_ctl(
                     let ctl = match sz { Some((w, h)) => ctl.scale(w, h), None => continue };
                     let Ok(text) = serde_json::to_string(&ctl) else { continue };
                     if rtx.send(TMsg::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                // 下游丢了视频帧：请远程节点尽快给出关键帧
+                Some(_) = key_rx.recv() => {
+                    let req = serde_json::json!({"t":"cmd","name":"reset_video"}).to_string();
+                    if rtx.send(TMsg::Text(req.into())).await.is_err() {
                         break;
                     }
                     continue;
@@ -661,6 +791,9 @@ pub async fn proxy_ws_with_ctl(
         let _ = rtx.close().await;
     };
     let down = async {
+        // 浏览器跟不上时的丢帧状态：只丢非关键帧，视频关键帧或配置包送达后恢复
+        let mut lagging = false;
+        let mut backoff = KeyBackoff::default();
         while let Some(Ok(m)) = rrx.next().await {
             let am = match m {
                 TMsg::Text(t) => {
@@ -677,20 +810,66 @@ pub async fn proxy_ws_with_ctl(
                     }
                     AMsg::Text(t.as_str().into())
                 }
-                TMsg::Binary(b) => AMsg::Binary(b),
+                TMsg::Binary(b) => match frame_kind(b.first().copied().unwrap_or(0)) {
+                    // 声音数据：队列满时直接丢
+                    Frame::Audio => {
+                        let _ = dq_tx.try_send(AMsg::Binary(b));
+                        continue;
+                    }
+                    // 配置包与关键帧不能丢：等队列腾出空间
+                    Frame::Config { resume } => {
+                        if dq_tx.send(AMsg::Binary(b)).await.is_err() {
+                            break;
+                        }
+                        if resume {
+                            lagging = false;
+                            backoff.recovered(Instant::now());
+                        }
+                        continue;
+                    }
+                    // 视频非关键帧：跟不上就丢，并请上游给一个关键帧
+                    Frame::Delta => {
+                        let now = Instant::now();
+                        if lagging {
+                            if backoff.request(now, dq_tx.capacity()) {
+                                request_key(&key_tx);
+                            }
+                            continue;
+                        }
+                        match dq_tx.try_send(AMsg::Binary(b)) {
+                            Ok(()) => {
+                                backoff.recovered(now);
+                                continue;
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                // 队列刚满时容量为 0，等下一包再看有没有空间
+                                lagging = true;
+                                if backoff.request(now, dq_tx.capacity()) {
+                                    request_key(&key_tx);
+                                }
+                                continue;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                },
                 TMsg::Close(_) => break,
                 _ => continue,
             };
-            if ctx.send(am).await.is_err() {
+            // 文本等控制消息不丢：队列满时等一等
+            if dq_tx.send(am).await.is_err() {
                 break;
             }
         }
-        let _ = ctx.close().await;
     };
     tokio::select! {
         _ = up => {},
         _ = down => {},
     }
+    // 关闭下游队列：写任务把剩下的写完再关闭 WebSocket
+    drop(dq_tx);
+    drop(key_tx);
+    let _ = writer.await;
     if let (Some((st, dev_id)), Some(tx)) = (&ctl_tap, &relay_tx) {
         st.plugins.remote_detach(dev_id, tx);
     }
@@ -711,5 +890,69 @@ mod tests {
     #[test]
     fn chunked() {
         assert_eq!(dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), b"abcde");
+    }
+
+    #[test]
+    fn peer_token_goes_in_header() {
+        // 没有令牌时不加头
+        assert_eq!(auth_header(&None), "");
+        assert_eq!(auth_header(&Some("   ".into())), "");
+        // 控制字符不能写进头里
+        assert_eq!(auth_header(&Some("a\r\nX-Evil: 1".into())), "");
+        assert_eq!(auth_header(&Some("abc123".into())), "Authorization: Bearer abc123\r\n");
+        // WebSocket 请求：令牌在头里，URL 里没有
+        let req = ws_request("1.2.3.4:8730", "/ws/stream?serial=X", &Some("abc123".into())).unwrap();
+        assert_eq!(req.headers().get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()), Some("Bearer abc123"));
+        let uri = req.uri().to_string();
+        assert!(uri.contains("/ws/stream?serial=X"), "{uri}");
+        assert!(!uri.contains("token="), "令牌不应出现在 URL 里：{uri}");
+        // 没有令牌时不带认证头
+        let req = ws_request("1.2.3.4:8730", "/ws/api", &None).unwrap();
+        assert!(req.headers().get(axum::http::header::AUTHORIZATION).is_none());
+    }
+
+    #[test]
+    fn frame_flags() {
+        assert_eq!(frame_kind(0), Frame::Delta);
+        assert_eq!(frame_kind(0x01), Frame::Config { resume: true });
+        assert_eq!(frame_kind(0x02), Frame::Config { resume: true });
+        assert_eq!(frame_kind(0x03), Frame::Config { resume: true });
+        assert_eq!(frame_kind(0x04), Frame::Audio);
+        // 声音配置包不能丢，但也不能结束视频丢帧
+        assert_eq!(frame_kind(0x05), Frame::Config { resume: false });
+        assert_eq!(frame_kind(0x07), Frame::Config { resume: false });
+    }
+
+    #[test]
+    fn key_backoff() {
+        let mut b = KeyBackoff::default();
+        let t0 = Instant::now();
+        // 下游队列没腾出空间时不请求（送不到的关键帧没意义）
+        assert!(!b.request(t0, RELAY_QUEUE / 2 - 1));
+        assert!(b.request(t0, RELAY_QUEUE / 2));
+        assert!(!b.request(t0 + Duration::from_millis(900), RELAY_QUEUE));
+        // 1 秒 → 2 秒 → 4 秒 → 8 秒 → 16 秒封顶
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(b.request(t1, RELAY_QUEUE));
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(b.request(t2, RELAY_QUEUE));
+        let t3 = t2 + Duration::from_secs(4);
+        assert!(b.request(t3, RELAY_QUEUE));
+        let t4 = t3 + Duration::from_secs(8);
+        assert!(b.request(t4, RELAY_QUEUE));
+        assert!(!b.request(t4 + Duration::from_secs(15), RELAY_QUEUE));
+        assert!(b.request(t4 + Duration::from_secs(16), RELAY_QUEUE));
+        // 稳定 10 秒后回到 1 秒
+        b.recovered(t4 + Duration::from_secs(20));
+        b.recovered(t4 + Duration::from_secs(30));
+        assert!(b.request(t4 + Duration::from_secs(30), RELAY_QUEUE));
+        assert!(!b.request(t4 + Duration::from_secs(31) - Duration::from_millis(100), RELAY_QUEUE));
+        assert!(b.request(t4 + Duration::from_secs(31), RELAY_QUEUE));
+        // 稳定的时间不够 10 秒：退避时间不重置（仍是 4 秒）
+        b.recovered(t4 + Duration::from_secs(35));
+        b.recovered(t4 + Duration::from_secs(43));
+        assert!(b.request(t4 + Duration::from_secs(43), RELAY_QUEUE));
+        assert!(!b.request(t4 + Duration::from_secs(45), RELAY_QUEUE), "4 秒退避仍未到期");
+        assert!(b.request(t4 + Duration::from_secs(47), RELAY_QUEUE));
     }
 }

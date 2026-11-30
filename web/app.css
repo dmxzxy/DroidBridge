@@ -190,8 +190,8 @@ main{flex:1;min-width:0;min-height:calc(100vh - var(--sb-h));padding:12px 16px 1
 .lapp{position:relative;flex:1;min-width:0}
 .lapp .input{padding-right:30px}
 .lapp .ib{position:absolute;top:1px;right:1px;width:26px;height:26px}
-.lbody{flex:1;min-height:0;overflow:auto;padding:4px 0;background:var(--bg);font:11px/1.55 Consolas,"SF Mono",Menlo,monospace}
-.ll{padding:0 10px;white-space:pre-wrap;word-break:break-all;color:var(--text)}
+.lbody{flex:1;min-height:0;overflow:auto;padding:4px 0;background:var(--bg);font:11px/1.55 Consolas,"SF Mono",Menlo,monospace;contain:strict;overflow-anchor:none}
+.ll{padding:0 10px;white-space:pre-wrap;word-break:break-all;color:var(--text);content-visibility:auto;contain-intrinsic-size:auto 17px}
 .ll .lt{color:var(--faint)}
 .ll b{font-weight:700}
 .ll.l0,.ll.l1{color:var(--sub)}
@@ -298,6 +298,12 @@ dialog.clients{width:min(460px,calc(100vw - 32px))}
 .set-r .switch{margin-right:4px}
 .set-r .v{color:var(--sub);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .set-r .v.mono{font:12px Consolas,"SF Mono",monospace}
+.set-r .keys{display:inline-flex;gap:4px;align-items:center;border:0;background:none;padding:4px 6px;border-radius:6px;color:var(--faint);font:inherit;font-size:12px;cursor:pointer}
+.set-r .keys:hover{background:var(--hover);color:var(--sub)}
+.set-r .keys kbd{font:11px/1 Consolas,"SF Mono",monospace;padding:4px 6px;border:1px solid var(--line2);border-bottom-width:2px;border-radius:5px;background:var(--raised);color:var(--text)}
+.set-r .keys.rec{color:var(--accent)}
+.set-t.hk-t{display:flex;align-items:center;gap:8px}
+.set-t.hk-t .linkbtn{margin-left:auto;font-weight:400;letter-spacing:0}
 .set-r .v.path{flex:0 1 auto;max-width:55%;direction:rtl;text-align:left;font-size:12px}
 .set-n{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:8px;background:var(--active);color:var(--sub);font-size:12px}
 .set-n[hidden]{display:none}

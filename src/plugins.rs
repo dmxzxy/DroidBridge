@@ -1428,6 +1428,23 @@ async fn fetch_peer_devices(peer: crate::peers::Peer, peer_id: String, computer:
         .collect()
 }
 
+/// 安装 APK：前后对比第三方包名，返回新装上的包名。`install` 负责实际的安装动作。
+pub async fn install_new_package<E, F, Fut>(st: &AppState, serial: &str, install: F) -> Result<Option<String>, E>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+{
+    let before = third_party_packages(st, serial).await;
+    install().await?;
+    let after = third_party_packages(st, serial).await;
+    Ok(new_packages(&before, &after).into_iter().next())
+}
+
+/// 设备上已安装的第三方包（`pm list packages -3`），读不到时按空处理
+async fn third_party_packages(st: &AppState, serial: &str) -> String {
+    adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", "pm list packages -3"], std::time::Duration::from_secs(60)).await.unwrap_or_default()
+}
+
 /// 安装前后对比包名列表，找出新装的包（拿不到时返回空）
 pub fn new_packages(before: &str, after: &str) -> Vec<String> {
     let parse = |s: &str| -> HashSet<String> { s.lines().filter_map(|l| l.trim().strip_prefix("package:")).map(String::from).collect() };

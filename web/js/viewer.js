@@ -46,6 +46,14 @@ function setStage(k, v) {
   fitAllViewers();
 }
 
+// 窗口切到后台超过 3 秒就不再解码视频（声音照常），回到前台补一个关键帧
+let hiddenSince = document.hidden ? Date.now() : 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenSince = Date.now(); return; }
+  hiddenSince = 0;
+  for (const v of viewers.values()) if (v.needKey) v.requestKeyFrame();
+});
+
 let stageSig = '';
 /** 舞台工具条：多台设备时出现，只用图标 */
 function renderStageBar() {
@@ -126,7 +134,7 @@ class Viewer {
   build() {
     const key = (code) => () => this.pressKey(code);
     this.canvas = h('canvas', { tabindex: '0', width: '360', height: '720' });
-    this.ctx = this.canvas.getContext('2d');
+    this.ctx = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
     this.overlay = h('div', { class: 'overlay' });
     // 插件覆盖层：与画面同尺寸，按设备像素绘制；不接收鼠标事件
     this.pov = h('canvas', { class: 'pov', width: '1', height: '1' });
@@ -372,6 +380,8 @@ class Viewer {
     this.logWrap.hidden = !(open && this.activeDock === 'log');
     this.filesWrap.hidden = !(open && this.activeDock === 'files');
     this.plugWrap.hidden = !(open && this.activeDock === 'plug');
+    // 日志面板重新露出来时补一次刷新（收起来期间只攒不画）
+    if (this.log && !this.logWrap.hidden) this.log.wake();
     // 工具列的按钮就是页签：当前面板高亮，后台开着的面板带圆点
     for (const [btn, k, alive] of [[this.logBtn, 'log', this.log], [this.filesBtn, 'files', this.files], [this.plugBtn, 'plug', this.plugDock]]) {
       btn.classList.toggle('on', open && this.activeDock === k);
@@ -411,6 +421,8 @@ class Viewer {
     if (force === true || !this.log) {
       if (!this.log) { this.log = new LogPanel(this); this.logWrap.replaceChildren(this.log.el); }
       this.activateDock('log');
+      // 重新打开时补上收起期间积压的日志
+      this.log.wake();
       return;
     }
     if (this.activeDock === 'log' && !this.dockHidden) {
@@ -570,6 +582,8 @@ class Viewer {
     const pts = Number(dv.getBigUint64(1));
     let data = new Uint8Array(buf, 9);
     if (flags & 4) { if (this.audioOut) this.audioOut.packet(!!(flags & 1), pts, data); return; }
+    // 页面在后台超过 3 秒：视频不再解码（录屏时继续录），回前台重新要关键帧
+    if (hiddenSince && !this.recording && Date.now() - hiddenSince > 3000) { this.needKey = true; return; }
     if (flags & 1) {
       this.pendingConfig = data.slice();
       this.ensureDecoder();
@@ -945,17 +959,29 @@ class Viewer {
       if (pill) { clearTimeout(this.navTimer); this.nav.classList.add('open'); }
       if (!isMobile()) this.ime.focus({ preventScroll: true }); else c.focus({ preventScroll: true });
       c.setPointerCapture(e.pointerId);
+      flushMoves();
       this.pointers.set(e.pointerId, true);
       touch(e, 0);
     });
+    // 指针移动：每个指针只记住最后一个位置，每帧最多发一次
+    const moves = new Map();
+    let moveRaf = 0;
+    const flushMoves = () => {
+      if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
+      if (!moves.size) return;
+      const list = [...moves.values()];
+      moves.clear();
+      for (const ev of list) if (this.pointers.has(ev.pointerId)) touch(ev, 2);
+    };
     c.addEventListener('pointermove', e => {
       if (!this.pointers.has(e.pointerId)) return;
       e.preventDefault();
-      const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
-      for (const ev of (evs.length ? evs : [e])) touch(ev, 2);
+      moves.set(e.pointerId, e);
+      if (!moveRaf) moveRaf = requestAnimationFrame(flushMoves);
     });
     const up = e => {
       if (!this.pointers.has(e.pointerId)) return;
+      flushMoves();
       this.pointers.delete(e.pointerId); touch(e, 1);
       if (pill && !this.pointers.size) this.navRest();
     };
@@ -971,6 +997,7 @@ class Viewer {
     }, { passive: false });
     const down = (e) => {
       if (e.isComposing || e.keyCode === 229) return;   // 输入法正在组词
+      if (runHotkey(e, this)) return true;   // 设置里的快捷键
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); this.paste(); return; }
       if (e.key === 'Escape' && !document.fullscreenElement) { e.preventDefault(); this.pressKey(AKEY.BACK); return; }
       if (e.ctrlKey && /^[a-z]$/i.test(e.key)) { e.preventDefault(); this.pressKey(29 + e.key.toLowerCase().charCodeAt(0) - 97, 0x3000); return; }
@@ -994,6 +1021,8 @@ class Viewer {
       this.typeText(v);
     };
     c.addEventListener('keydown', e => { if (down(e) && !isMobile()) return; });
+    // 焦点落在工具栏按钮等地方时快捷键同样生效
+    this.root.addEventListener('keydown', e => { if (e.target !== c && e.target !== ime) runHotkey(e, this); });
     c.addEventListener('keyup', keyUp);
     const ime = this.ime;
     ime.addEventListener('keydown', down);

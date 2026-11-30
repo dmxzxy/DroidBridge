@@ -46,7 +46,7 @@ const SCRCPY_VERSION_RAW: &str = include_str!("../third_party/scrcpy-version.txt
 const INDEX_HTML: &str = include_str!("../web/index.html");
 
 /// 拆分出去的样式与脚本（路径, Content-Type, 内容）
-const ASSETS: &[(&str, &str, &str)] = &[
+pub(crate) const ASSETS: &[(&str, &str, &str)] = &[
     ("app.css", "text/css; charset=utf-8", include_str!("../web/app.css")),
     ("js/i18n.js", "text/javascript; charset=utf-8", include_str!("../web/js/i18n.js")),
     ("js/core.js", "text/javascript; charset=utf-8", include_str!("../web/js/core.js")),
@@ -55,6 +55,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("js/devices.js", "text/javascript; charset=utf-8", include_str!("../web/js/devices.js")),
     ("js/peers.js", "text/javascript; charset=utf-8", include_str!("../web/js/peers.js")),
     ("js/viewer.js", "text/javascript; charset=utf-8", include_str!("../web/js/viewer.js")),
+    ("js/hotkeys.js", "text/javascript; charset=utf-8", include_str!("../web/js/hotkeys.js")),
     ("js/logcat.js", "text/javascript; charset=utf-8", include_str!("../web/js/logcat.js")),
     ("js/audio.js", "text/javascript; charset=utf-8", include_str!("../web/js/audio.js")),
     ("js/gallery.js", "text/javascript; charset=utf-8", include_str!("../web/js/gallery.js")),
@@ -67,20 +68,50 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("js/plugin-sources.js", "text/javascript; charset=utf-8", include_str!("../web/js/plugin-sources.js")),
 ];
 
-async fn asset_root(Path(file): Path<String>) -> Response {
-    asset(Path(file)).await
+async fn asset_root(Path(file): Path<String>, headers: HeaderMap) -> Response {
+    asset(Path(file), headers).await
 }
 
-async fn asset_js(Path(file): Path<String>) -> Response {
-    asset(Path(format!("js/{file}"))).await
+async fn asset_js(Path(file): Path<String>, headers: HeaderMap) -> Response {
+    asset(Path(format!("js/{file}")), headers).await
+}
+
+/// 静态资源的 ETag：版本 + 构建指纹，内容不变时浏览器只做一次 304 校验
+fn etag() -> &'static str {
+    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| format!("\"{}-{}\"", env!("CARGO_PKG_VERSION"), remote::build_id()))
+}
+
+/// 请求带的 If-None-Match 是否命中当前 ETag
+fn etag_matches(headers: &HeaderMap) -> bool {
+    let tag = etag();
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').map(str::trim).any(|t| t == tag || t == "*" || t.strip_prefix("W/").is_some_and(|t| t == tag)))
+}
+
+/// 304：内容没变，body 为空
+fn not_modified() -> Response {
+    let mut h = HeaderMap::new();
+    h.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+    h.insert(header::ETAG, etag().parse().unwrap());
+    (StatusCode::NOT_MODIFIED, h).into_response()
 }
 
 /// 静态资源：内容随程序一起编译，每次都用 no-cache 返回最新版本
-async fn asset(Path(path): Path<String>) -> Response {
-    match ASSETS.iter().find(|(p, _, _)| *p == path) {
-        Some((_, ct, body)) => ([(header::CONTENT_TYPE, *ct), (header::CACHE_CONTROL, "no-cache")], *body).into_response(),
-        None => err(StatusCode::NOT_FOUND, "Not found"),
+async fn asset(Path(path): Path<String>, headers: HeaderMap) -> Response {
+    let Some((_, ct, body)) = ASSETS.iter().find(|(p, _, _)| *p == path) else {
+        return err(StatusCode::NOT_FOUND, "Not found");
+    };
+    if etag_matches(&headers) {
+        return not_modified();
     }
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, (*ct).parse().unwrap());
+    h.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+    h.insert(header::ETAG, etag().parse().unwrap());
+    (h, *body).into_response()
 }
 
 pub fn scrcpy_version() -> &'static str {
@@ -236,7 +267,7 @@ pub fn authorize_cli(args: Vec<String>) -> Option<i32> {
         eprintln!("{e}");
         return Some(1);
     }
-    let token = access::Access::load(&data, vec![], &[]).issue(name, "SSH");
+    let token = access::Access::load(&data, vec![], &[]).issue(name, "SSH", "manage");
     println!("TOKEN={token}");
     Some(0)
 }
@@ -266,7 +297,6 @@ pub fn default_data_dir() -> PathBuf {
 pub struct AppState {
     pub cfg: Config,
     pub peers: peers::PeerStore,
-    pub start_lock: tokio::sync::Mutex<()>,
     pub jobs: std::sync::Mutex<HashMap<String, remote::Job>>,
     pub discovery: discovery::Discovery,
     pub wireless: wireless::Wireless,
@@ -336,7 +366,6 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
     let plugins = plugins::Plugins::new(&cfg.data_dir);
     let state = Arc::new(AppState {
         peers: peers::PeerStore::load(cfg.data_dir.join("peers.json")),
-        start_lock: tokio::sync::Mutex::new(()),
         jobs: std::sync::Mutex::new(HashMap::new()),
         discovery: discovery::Discovery::new(),
         wireless: wireless::Wireless::load(cfg.data_dir.join("wireless.json")),
@@ -407,11 +436,7 @@ pub fn set_show_hook(f: impl Fn() + Send + Sync + 'static) {
 
 /// 请求本机已在运行的 DroidBridge 桌面版显示窗口；对方是服务版或旧版本时返回 false
 pub async fn request_show(addr: &str, token: Option<&str>) -> bool {
-    let path = match token {
-        Some(t) => format!("/api/app/show?token={}", util::url_encode(t)),
-        None => "/api/app/show".to_string(),
-    };
-    match peers::http_request(addr, "POST", &path, b"{}", std::time::Duration::from_secs(3)).await {
+    match peers::http_request_token(addr, "POST", "/api/app/show", token, b"{}", std::time::Duration::from_secs(3)).await {
         Ok((200, body)) => serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("shown").and_then(|s| s.as_bool())).unwrap_or(false),
         _ => false,
     }
@@ -449,8 +474,12 @@ fn router(state: Shared) -> Router {
         .route("/api/pair/request/{id}", get(pair_poll).delete(pair_cancel))
         .route("/api/pair/pending", get(pair_pending))
         .route("/api/pair/pending/{id}", post(pair_decide))
+        .route("/api/pair/invite", post(pair_invite))
+        .route("/api/pair/invite/{code}", axum::routing::delete(pair_invite_cancel))
+        .route("/api/pair/redeem", post(pair_redeem))
+        .route("/api/me", get(me))
         .route("/api/clients", get(clients_list).post(clients_issue))
-        .route("/api/clients/{id}", axum::routing::delete(clients_revoke))
+        .route("/api/clients/{id}", axum::routing::delete(clients_revoke).patch(clients_patch))
         .route("/api/access", get(access_get).put(access_put))
         .route("/api/install", post(install_start))
         .route("/api/peers/{id}/update", post(peer_update))
@@ -539,6 +568,11 @@ async fn tls_config(
         let ck = rcgen::generate_simple_self_signed(sans).map_err(|e| e.to_string())?;
         std::fs::write(&cert_p, ck.cert.pem()).map_err(|e| e.to_string())?;
         std::fs::write(&key_p, ck.signing_key.serialize_pem()).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_p, std::fs::Permissions::from_mode(0o600));
+        }
     }
     axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_p, &key_p)
         .await
@@ -549,11 +583,34 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({"error": msg.into()}))).into_response()
 }
 
+/// 带错误码的错误响应（界面据此区分“需要授权”“需要管理权限”等情况）
+fn err_code(code: StatusCode, msg: impl Into<String>, ecode: &str) -> Response {
+    (code, Json(json!({"error": msg.into(), "code": ecode}))).into_response()
+}
+
+/// 管理类操作需要管理权限：本机、--token，或配对时给了 manage 的授权
+fn require_manage(ident: &Option<axum::Extension<access::Ident>>) -> Result<(), Response> {
+    if ident.as_ref().is_some_and(|e| e.0.manage) {
+        return Ok(());
+    }
+    Err(err_code(StatusCode::FORBIDDEN, tr!("需要这台电脑的管理权限", "Management permission on this computer is required"), "manage_required"))
+}
+
 /// 把远程电脑的回复转给浏览器。对方的 401 表示“对方未授权本机 / 令牌失效”，
 /// 不能原样转发：浏览器会当成本机要令牌而反复弹出口令框。
 pub(crate) fn peer_reply(code: u16, content_type: String, body: Vec<u8>) -> Response {
     if code == 401 {
-        return err(StatusCode::BAD_GATEWAY, tr!("对方电脑尚未授权本机（或令牌错误）", "Not authorized by the remote computer (or wrong token)"));
+        // 对方的错误码（local_only / token_invalid …）原样带给界面，方便提示正确的原因
+        let peer_code = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("code").and_then(|c| c.as_str()).map(String::from));
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": tr!("对方电脑尚未授权本机（或令牌错误）", "Not authorized by the remote computer (or wrong token)"),
+                "code": "peer_unauthorized",
+                "peer_code": peer_code,
+            })),
+        )
+            .into_response();
     }
     (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
@@ -570,9 +627,12 @@ async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
     i18n::REQUEST_EN.scope(lang_en, auth_inner(st, req, next)).await
 }
 
-/// 不需要授权的接口：页面与静态资源、基本信息、发起配对
+/// 不需要授权的接口：页面与静态资源、基本信息、发起配对、兑换邀请码
 fn is_public(path: &str) -> bool {
-    !(path.starts_with("/api/") || path.starts_with("/ws/") || path == "/mcp") || path == "/api/info" || path.starts_with("/api/pair/request")
+    !(path.starts_with("/api/") || path.starts_with("/ws/") || path == "/mcp")
+        || path == "/api/info"
+        || path.starts_with("/api/pair/request")
+        || path == "/api/pair/redeem"
 }
 
 async fn auth_inner(st: Shared, req: Request, next: Next) -> Response {
@@ -584,50 +644,67 @@ async fn auth_inner(st: Shared, req: Request, next: Next) -> Response {
         tracing::warn!("blocked cross-site request: {path} (Origin: {:?})", headers.get(header::ORIGIN));
         return err(StatusCode::FORBIDDEN, tr!("已拦截来自其他网站的请求", "Blocked a request from another website"));
     }
-    if !is_api || is_public(&path) {
+    if !is_api {
         return next.run(req).await;
     }
-    // 2. 带有效令牌：启动参数 --token，或配对得到的专属令牌
     let q = util::parse_query(req.uri().query());
     let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let ip_s = peer_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+    let local = is_local_request(&st, headers, peer_ip, &q);
+    // 2. 仅本机模式：其他电脑 / 浏览器一律拒绝，即使带着有效令牌；配对与邀请码兑换也不例外
+    //    （--open 明确要求局域网开放，优先于保存的模式）
+    if st.access.mode() == access::Mode::Local && !st.cfg.open && !local && path != "/api/info" {
+        return err_code(StatusCode::FORBIDDEN, tr!("这台电脑只允许本机访问", "This computer only accepts local access"), "local_only");
+    }
+    if is_public(&path) {
+        return next.run(req).await;
+    }
+    // 3. 带有效令牌：启动参数 --token（管理权限），或配对得到的专属令牌
+    let mut token_invalid = false;
     if let Some(given) = access::token_from(headers, &q) {
         let global = st.cfg.token.as_deref().is_some_and(|t| access::token_matches(&given, t));
-        let client = if global { None } else { st.access.verify(&given) };
-        if global || client.is_some() {
-            let ident = match client {
-                Some(id) => access::Ident {
-                    name: st.access.client_name(&id).unwrap_or_else(|| ip_s.clone()),
-                    key: format!("c:{id}"),
-                    addr: ip_s.clone(),
-                },
-                None if is_local_request(&st, req.headers(), peer_ip, &q) => local_ident(&st),
-                None => access::Ident { key: format!("ip:{ip_s}"), name: ip_s.clone(), addr: ip_s.clone() },
+        if global {
+            let ident = if local {
+                local_ident(&st)
+            } else {
+                access::Ident { key: format!("ip:{ip_s}"), name: ip_s.clone(), addr: ip_s.clone(), manage: true }
             };
             return run_as(&st, ident, req, next).await;
         }
+        match st.access.verify(&given) {
+            Some(id) => {
+                let (name, role) = st.access.client_info(&id).unwrap_or_else(|| (ip_s.clone(), "use".into()));
+                let ident = access::Ident { name, key: format!("c:{id}"), addr: ip_s.clone(), manage: role == "manage" };
+                return run_as(&st, ident, req, next).await;
+            }
+            None => token_invalid = true,
+        }
     }
-    // 3. 本机访问（经反向代理转发的除外；设置了 --token 时本机也需要令牌），或 --open：
+    // 4. 本机访问（经反向代理转发的除外；设置了 --token 时本机也需要令牌），或局域网开放：
     //    不需要令牌，但 Host 必须可信（防 DNS 重绑定）
-    let local = is_local_request(&st, headers, peer_ip, &q);
     if local || is_open(&st) {
         if !st.access.local_host_ok(headers) {
             let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
             tracing::warn!("blocked request with untrusted Host: {host} {path}");
             return err(StatusCode::FORBIDDEN, tr!("不允许通过 {host} 访问（可用 --allow-host 允许）", "Access through {host} is not allowed (allow it with --allow-host)"));
         }
-        let ident = if local { local_ident(&st) } else { access::Ident { key: format!("ip:{ip_s}"), name: ip_s.clone(), addr: ip_s } };
+        let ident = if local {
+            local_ident(&st)
+        } else {
+            access::Ident { key: format!("ip:{ip_s}"), name: ip_s.clone(), addr: ip_s, manage: false }
+        };
         return run_as(&st, ident, req, next).await;
     }
+    let code = if token_invalid { "token_invalid" } else { "unauthorized" };
     (
         StatusCode::UNAUTHORIZED,
-        Json(json!({"error": tr!("需要对方授权才能访问", "Authorization required"), "pair": true})),
+        Json(json!({"error": tr!("需要对方授权才能访问", "Authorization required"), "pair": true, "code": code})),
     )
         .into_response()
 }
 
 fn local_ident(st: &AppState) -> access::Ident {
-    access::Ident { key: "local".into(), name: st.cfg.name.clone(), addr: String::new() }
+    access::Ident { key: "local".into(), name: st.cfg.name.clone(), addr: String::new(), manage: true }
 }
 
 /// 记下这次访问是谁发起的（“谁连着这台电脑”），并把身份交给后面的处理函数
@@ -688,10 +765,14 @@ pub fn is_local_request(st: &AppState, headers: &HeaderMap, ip: Option<std::net:
     }
 }
 
-async fn index() -> impl IntoResponse {
+async fn index(headers: HeaderMap) -> Response {
+    if etag_matches(&headers) {
+        return not_modified();
+    }
     let mut h = HeaderMap::new();
     h.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
-    (h, Html(INDEX_HTML))
+    h.insert(header::ETAG, etag().parse().unwrap());
+    (h, Html(INDEX_HTML)).into_response()
 }
 
 async fn info(State(st): State<Shared>, req: Request) -> Json<serde_json::Value> {
@@ -716,6 +797,8 @@ fn info_json(st: &AppState, req: &Request, q: &HashMap<String, String>) -> Json<
         "lang": i18n::code(),
         "scrcpy": scrcpy_version(),
         "auth": !is_open(st) || st.cfg.token.is_some(),
+        // --open 时对外报告实际生效的模式
+        "mode": if st.cfg.open { "open" } else { st.access.mode().as_str() },
         "pairing": true,
         "ips": if show_ips { util::local_ips() } else { Vec::<String>::new() },
         "port": st.cfg.port,
@@ -727,6 +810,11 @@ fn remote_id(q: &HashMap<String, String>) -> Option<&str> {
     q.get("peer").map(String::as_str).filter(|p| !p.is_empty() && *p != "local")
 }
 
+/// 按 id 取远程电脑，不存在时返回 404
+pub(crate) async fn peer_or_404(st: &AppState, id: &str) -> Result<peers::Peer, Response> {
+    st.peers.get(id).await.ok_or_else(|| err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found")))
+}
+
 async fn devices(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
     match remote_id(&q) {
         None => match local_devices(&st).await {
@@ -734,8 +822,9 @@ async fn devices(State(st): State<Shared>, Query(q): Query<HashMap<String, Strin
             Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
         },
         Some(id) => {
-            let Some(peer) = st.peers.get(id).await else {
-                return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+            let peer = match peer_or_404(&st, id).await {
+                Ok(p) => p,
+                Err(r) => return r,
             };
             match peers::get_json(&peer, "/api/devices").await {
                 Ok(v) => Json(v).into_response(),
@@ -827,16 +916,22 @@ pub fn need_pair_msg() -> String {
 fn save_peer_reply(r: Result<serde_json::Value, String>) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
-        Err(e) if e == need_pair_msg() => (StatusCode::FORBIDDEN, Json(json!({"error": e, "need_pair": true}))).into_response(),
+        Err(e) if e == need_pair_msg() => (StatusCode::FORBIDDEN, Json(json!({"error": e, "need_pair": true, "code": "need_pair"}))).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
-async fn add_peer(State(st): State<Shared>, Json(np): Json<NewPeer>) -> Response {
+async fn add_peer(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Json(np): Json<NewPeer>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     save_peer_reply(save_peer(&st, None, &np.addr, &np.name, np.token).await)
 }
 
-async fn edit_peer(State(st): State<Shared>, Path(id): Path<String>, Json(np): Json<NewPeer>) -> Response {
+async fn edit_peer(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(id): Path<String>, Json(np): Json<NewPeer>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     save_peer_reply(save_peer(&st, Some(id), &np.addr, &np.name, np.token).await)
 }
 
@@ -860,6 +955,8 @@ async fn pair_request(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<S
             tracing::info!("authorization request from {} ({ip})", r.name);
             Json(json!({"id": id, "code": code, "name": st.cfg.name})).into_response()
         }
+        // 被拒绝过的地址返回 403（不再反复弹请求），其余错误（请求太多）仍是 429
+        Err(e) if st.access.is_blocked(&ip) => err_code(StatusCode::FORBIDDEN, e, "blocked"),
         Err(e) => err(StatusCode::TOO_MANY_REQUESTS, e),
     }
 }
@@ -874,7 +971,10 @@ async fn pair_cancel(State(st): State<Shared>, Path(id): Path<String>) -> Json<s
 }
 
 /// 等待批准的请求（本机或 ?peer= 指定的远程电脑）
-async fn pair_pending(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn pair_pending(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     let st2 = st.clone();
     local_or_peer(&st, &q, "GET", "/api/pair/pending", b"", || async move { Ok(json!({"list": st2.access.pending_list()})) }).await
 }
@@ -882,41 +982,167 @@ async fn pair_pending(State(st): State<Shared>, Query(q): Query<HashMap<String, 
 #[derive(Deserialize)]
 struct Decide {
     allow: bool,
+    /// 允许时给对方的权限（默认只用设备）
+    #[serde(default)]
+    manage: bool,
+    /// 拒绝时记住这个地址，之后不再弹请求
+    #[serde(default)]
+    block: bool,
 }
 
-async fn pair_decide(State(st): State<Shared>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+async fn pair_decide(
+    State(st): State<Shared>,
+    ident: Option<axum::Extension<access::Ident>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     let st2 = st.clone();
     let b = body.clone();
     let path = format!("/api/pair/pending/{}", util::url_encode(&id));
     local_or_peer(&st, &q, "POST", &path, &body, || async move {
         let d: Decide = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
-        st2.access.pair_decide(&id, d.allow)?;
+        st2.access.pair_decide(&id, d.allow, d.manage, d.block)?;
         Ok(json!({"ok": true}))
     })
     .await
 }
 
-async fn clients_list(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn clients_list(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     let st2 = st.clone();
     local_or_peer(&st, &q, "GET", "/api/clients", b"", || async move { Ok(json!({"list": st2.access.list()})) }).await
 }
 
+#[derive(Deserialize)]
+struct IssueReq {
+    #[serde(default)]
+    name: String,
+    /// 需要管理权限时传 "manage"
+    #[serde(default)]
+    role: Option<String>,
+}
+
 /// 手动生成访问令牌（给旧版本、脚本、AI 客户端用）；令牌只返回这一次。只能在本机直连（不含反向代理）生成
-async fn clients_issue(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, Json(r): Json<PairReq>) -> Response {
+async fn clients_issue(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, Json(r): Json<IssueReq>) -> Response {
     if !is_local_request(&st, &headers, Some(addr.ip()), &q) {
         return err(StatusCode::FORBIDDEN, tr!("只能在本机生成访问令牌", "Access tokens can only be created on the computer itself"));
     }
     let name = if r.name.trim().is_empty() { tr!("访问令牌", "Access token") } else { r.name };
-    Json(json!({"token": st.access.issue(&name, "")})).into_response()
+    let role = if r.role.as_deref() == Some("manage") { "manage" } else { "use" };
+    Json(json!({"token": st.access.issue(&name, "", role)})).into_response()
 }
 
-async fn clients_revoke(State(st): State<Shared>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn clients_revoke(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     let st2 = st.clone();
     let path = format!("/api/clients/{}", util::url_encode(&id));
     local_or_peer(&st, &q, "DELETE", &path, b"", || async move {
         if st2.access.revoke(&id) { Ok(json!({"ok": true})) } else { Err(tr!("授权不存在", "Authorization not found")) }
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct ClientPatch {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+/// 修改授权记录的名称 / 权限（需要管理权限）
+async fn clients_patch(
+    State(st): State<Shared>,
+    ident: Option<axum::Extension<access::Ident>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let st2 = st.clone();
+    let b = body.clone();
+    let path = format!("/api/clients/{}", util::url_encode(&id));
+    local_or_peer(&st, &q, "PATCH", &path, &body, || async move {
+        let r: ClientPatch = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+        if st2.access.update_client(&id, r.name.as_deref(), r.role.as_deref())? {
+            Ok(json!({"ok": true}))
+        } else {
+            Err(tr!("授权不存在", "Authorization not found"))
+        }
+    })
+    .await
+}
+
+/// 当前请求的身份与权限
+async fn me(ident: Option<axum::Extension<access::Ident>>) -> Json<serde_json::Value> {
+    match ident {
+        Some(e) => {
+            let i = e.0;
+            Json(json!({"key": i.key, "name": i.name, "manage": i.manage, "local": i.key == "local"}))
+        }
+        None => Json(json!({"key": "", "name": "", "manage": false, "local": false})),
+    }
+}
+
+/// 一次性邀请码：对方扫码后直接兑换访问令牌（需要管理权限）
+async fn pair_invite(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let code = st.access.new_invite();
+    let ip = util::local_ips().into_iter().next().unwrap_or_else(|| "127.0.0.1".into());
+    let url = if st.cfg.https_port != 0 {
+        format!("https://{ip}:{}/#invite={code}", st.cfg.https_port)
+    } else {
+        format!("http://{ip}:{}/#invite={code}", st.cfg.port)
+    };
+    let svg = match wireless::qr_svg(&url) {
+        Ok(s) => s,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    Json(json!({"code": code, "expires_in": 300, "url": url, "svg": svg})).into_response()
+}
+
+/// 撤销还没被扫的邀请码（需要管理权限）
+async fn pair_invite_cancel(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(code): Path<String>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    st.access.cancel_invite(&code);
+    Json(json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct RedeemReq {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// 用邀请码兑换访问令牌（公共接口，只给“使用”权限）
+async fn pair_redeem(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(r): Json<RedeemReq>) -> Response {
+    let ip = client_ip(addr);
+    if st.access.redeem_blocked(&ip) {
+        return err_code(StatusCode::TOO_MANY_REQUESTS, tr!("尝试次数过多，请稍后再试", "Too many attempts; try again later"), "too_many");
+    }
+    let code = r.code.trim();
+    if code.is_empty() || !st.access.redeem_invite(code) {
+        st.access.redeem_failed(&ip);
+        return err_code(StatusCode::FORBIDDEN, tr!("邀请码无效或已过期", "The invite is invalid or has expired"), "invite_invalid");
+    }
+    let name = if r.name.trim().is_empty() { ip.clone() } else { r.name };
+    Json(json!({"token": st.access.issue(&name, &ip, "use")})).into_response()
 }
 
 /// 局域网内无需授权即可访问：启动参数 --open，或界面里打开了这项设置
@@ -928,6 +1154,8 @@ fn access_json(st: &AppState) -> serde_json::Value {
     json!({
         "discoverable": st.access.is_discoverable(),
         "discovery": st.cfg.discovery,
+        "mode": if st.cfg.open { "open" } else { st.access.mode().as_str() },
+        "mode_forced": st.cfg.open,
         "open": is_open(st),
         "open_forced": st.cfg.open,
         "fixed_token": st.cfg.token.is_some(),
@@ -943,20 +1171,24 @@ async fn access_get(State(st): State<Shared>, Query(q): Query<HashMap<String, St
 struct AccessPut {
     #[serde(default)]
     discoverable: Option<bool>,
+    /// 旧字段：open = true 等同于 mode = "open"，false 等同于 "approve"
     #[serde(default)]
     open: Option<bool>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
-/// 修改“允许被局域网发现”“无需授权”。本机、已授权的电脑 / 浏览器（它们本来就能批准新的连接）
-/// 或持有 --token 的人可以修改；因 --open 而未经授权进来的请求不行。
+/// 修改“允许被局域网发现”“访问模式”（需要管理权限）。
 /// 带 ?peer= 时转发给远程电脑（例如用 SSH 安装、没有界面的电脑）。
 async fn access_put(
     State(st): State<Shared>,
     ident: Option<axum::Extension<access::Ident>>,
-    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     if remote_id(&q).is_some() {
         return local_or_peer(&st, &q, "PUT", "/api/access", &body, || async { Ok(json!({})) }).await;
     }
@@ -964,15 +1196,25 @@ async fn access_put(
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let key = ident.map(|e| e.0.key).unwrap_or_default();
-    let global = st.cfg.token.as_deref().is_some_and(|t| access::token_from(&headers, &q).is_some_and(|g| access::token_matches(&g, t)));
-    if !(key == "local" || key.starts_with("c:") || global) {
-        return err(StatusCode::FORBIDDEN, tr!("需要先获得这台电脑的授权", "Authorization from this computer is required"));
-    }
-    if r.open == Some(false) && st.cfg.open {
+    let mode = match r.mode.as_deref() {
+        Some(m) => match access::Mode::parse(m) {
+            Some(m) => Some(m),
+            None => return err(StatusCode::BAD_REQUEST, tr!("访问模式不正确", "Invalid access mode")),
+        },
+        None => None,
+    };
+    // 以 --open 启动时不能改成别的模式；旧字段 open=false 同理
+    if st.cfg.open && (mode.is_some_and(|m| m != access::Mode::Open) || r.open == Some(false)) {
         return err(StatusCode::BAD_REQUEST, tr!("这台电脑以 --open 启动，需去掉该参数后重启", "This computer was started with --open; remove it and restart"));
     }
-    let res = r.discoverable.map_or(Ok(()), |d| st.access.set_discoverable(d)).and_then(|_| r.open.map_or(Ok(()), |o| st.access.set_open(o)));
+    let res = r
+        .discoverable
+        .map_or(Ok(()), |d| st.access.set_discoverable(d))
+        .and_then(|_| match (mode, r.open) {
+            (Some(m), _) => st.access.set_mode(m),
+            (None, Some(o)) => st.access.set_open(o),
+            (None, None) => Ok(()),
+        });
     match res {
         Ok(()) => Json(access_json(&st)).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -990,7 +1232,10 @@ struct PairStart {
 }
 
 /// 添加远程电脑时向对方请求授权
-async fn peer_pair_start(State(st): State<Shared>, Json(r): Json<PairStart>) -> Response {
+async fn peer_pair_start(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Json(r): Json<PairStart>) -> Response {
+    if let Err(resp) = require_manage(&ident) {
+        return resp;
+    }
     let addr = match peers::normalize_addr(&r.addr) {
         Ok(a) => a,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
@@ -1045,16 +1290,28 @@ async fn peer_pair_status(State(st): State<Shared>, Path(job): Path<String>) -> 
     }
 }
 
-async fn peer_pair_cancel(State(st): State<Shared>, Path(job): Path<String>) -> Json<serde_json::Value> {
+async fn peer_pair_cancel(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(job): Path<String>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     let o = st.access.outgoing.lock().unwrap().remove(&job);
     if let Some(o) = o {
         let path = format!("/api/pair/request/{}", util::url_encode(&o.remote_id));
         let _ = peers::http_request(&o.addr, "DELETE", &path, b"", std::time::Duration::from_secs(5)).await;
     }
-    Json(json!({"ok": true}))
+    Json(json!({"ok": true})).into_response()
 }
 
-async fn install_start(State(st): State<Shared>, Json(req): Json<remote::InstallReq>) -> Response {
+async fn install_start(
+    State(st): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(req): Json<remote::InstallReq>,
+) -> Response {
+    if !is_local_request(&st, &headers, Some(addr.ip()), &q) {
+        return err(StatusCode::FORBIDDEN, tr!("只能在这台电脑上操作", "This can only be done on the computer itself"));
+    }
     match remote::start(st, req) {
         Ok(id) => Json(json!({"job": id})).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e),
@@ -1062,9 +1319,19 @@ async fn install_start(State(st): State<Shared>, Json(req): Json<remote::Install
 }
 
 /// 一键更新：用保存的 SSH 登录方式把本机版本装到远程电脑
-async fn peer_update(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    let Some(peer) = st.peers.get(&id).await else {
-        return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+async fn peer_update(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_local_request(&st, &headers, Some(addr.ip()), &q) {
+        return err(StatusCode::FORBIDDEN, tr!("只能在这台电脑上操作", "This can only be done on the computer itself"));
+    }
+    let peer = match peer_or_404(&st, &id).await {
+        Ok(p) => p,
+        Err(r) => return r,
     };
     let req = match remote::InstallReq::for_update(&peer) {
         Ok(r) => r,
@@ -1081,8 +1348,9 @@ async fn node_info(State(st): State<Shared>, Query(q): Query<HashMap<String, Str
     match remote_id(&q) {
         None => info_json(&st, &req, &q).into_response(),
         Some(id) => {
-            let Some(peer) = st.peers.get(id).await else {
-                return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+            let peer = match peer_or_404(&st, id).await {
+                Ok(p) => p,
+                Err(r) => return r,
             };
             match peers::get_json(&peer, "/api/info").await {
                 Ok(v) => Json(v).into_response(),
@@ -1104,7 +1372,10 @@ async fn install_status(
     }
 }
 
-async fn remove_peer(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+async fn remove_peer(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(id): Path<String>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
     match st.peers.remove(&id).await {
         Ok(true) => Json(json!({"ok": true})).into_response(),
         Ok(false) => err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found")),
@@ -1128,8 +1399,9 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
     let name = if name.trim().is_empty() { "file".to_string() } else { name };
 
     if let Some(id) = remote_id(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         let path = format!("/api/push?serial={}&name={}", util::url_encode(&serial), util::url_encode(&name));
         let clen = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
@@ -1151,18 +1423,19 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
     let tmp_s = tmp.to_string_lossy().into_owned();
     let result = if is_apk {
         // 安装前后对比包名，拿到包名时通知插件 app.installed
-        let before = adb::run(&st.cfg.adb, &["-s", &serial, "shell", "pm list packages -3"]).await.unwrap_or_default();
-        let r = adb::run(&st.cfg.adb, &["-s", &serial, "install", "-r", "-t", &tmp_s]).await;
-        if r.is_ok() {
-            let after = adb::run(&st.cfg.adb, &["-s", &serial, "shell", "pm list packages -3"]).await.unwrap_or_default();
-            for pkg in plugins::new_packages(&before, &after).iter().take(1) {
-                plugins::on_installed(&st, &serial, pkg);
+        plugins::install_new_package(&st, &serial, || async {
+            adb::run_timeout(&st.cfg.adb, &["-s", &serial, "install", "-r", "-t", &tmp_s], std::time::Duration::from_secs(600)).await.map(|_| ())
+        })
+        .await
+        .map(|pkg| {
+            if let Some(pkg) = pkg {
+                plugins::on_installed(&st, &serial, &pkg);
             }
-        }
-        r.map(|_| tr!("已安装 {name}", "Installed {name}"))
+            tr!("已安装 {name}", "Installed {name}")
+        })
     } else {
         let dest = format!("/sdcard/Download/{name}");
-        adb::run(&st.cfg.adb, &["-s", &serial, "push", &tmp_s, &dest])
+        adb::run_timeout(&st.cfg.adb, &["-s", &serial, "push", &tmp_s, &dest], std::time::Duration::from_secs(600))
             .await
             .map(|_| tr!("已传到手机 Download/{name}", "Copied to Download/{name} on the device"))
     };
@@ -1173,36 +1446,34 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
     }
 }
 
-async fn ws_logcat(State(st): State<Shared>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
+/// 设备日志 / 性能浮层的 WebSocket：带 ?peer= 时桥接到远程电脑，否则在本机用 `run` 运行
+async fn ws_device_stream<F, Fut>(st: Shared, ws: WebSocketUpgrade, req_uri: axum::http::Uri, path: &'static str, run: F) -> Response
+where
+    F: FnOnce(Shared, String, axum::extract::ws::WebSocket) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let raw_query = req_uri.query().map(String::from);
     let q = util::parse_query(raw_query.as_deref());
     let Some(serial) = q.get("serial").cloned().filter(|s| !s.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, tr!("缺少 serial 参数", "Missing serial parameter"));
     };
     if let Some(id) = remote_id(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
-        return ws.on_upgrade(move |socket| peers::proxy_ws(socket, peer, "/ws/logcat", raw_query));
+        return ws.on_upgrade(move |socket| peers::proxy_ws(socket, peer, path, raw_query));
     }
     let en = i18n::is_en();
-    ws.on_upgrade(move |socket| i18n::REQUEST_EN.scope(en, logcat::run(st, serial, socket)))
+    ws.on_upgrade(move |socket| i18n::REQUEST_EN.scope(en, run(st, serial, socket)))
+}
+
+async fn ws_logcat(State(st): State<Shared>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
+    ws_device_stream(st, ws, req_uri, "/ws/logcat", logcat::run).await
 }
 
 async fn ws_perf(State(st): State<Shared>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
-    let raw_query = req_uri.query().map(String::from);
-    let q = util::parse_query(raw_query.as_deref());
-    let Some(serial) = q.get("serial").cloned().filter(|s| !s.is_empty()) else {
-        return err(StatusCode::BAD_REQUEST, tr!("缺少 serial 参数", "Missing serial parameter"));
-    };
-    if let Some(id) = remote_id(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
-        };
-        return ws.on_upgrade(move |socket| peers::proxy_ws(socket, peer, "/ws/perf", raw_query));
-    }
-    let en = i18n::is_en();
-    ws.on_upgrade(move |socket| i18n::REQUEST_EN.scope(en, perf::run(st, serial, socket)))
+    ws_device_stream(st, ws, req_uri, "/ws/perf", perf::run).await
 }
 
 async fn ws_stream(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
@@ -1214,8 +1485,9 @@ async fn ws_stream(State(st): State<Shared>, ident: Option<axum::Extension<acces
     let ws = ws.max_message_size(64 << 20).max_frame_size(64 << 20);
 
     if let Some(id) = remote_id(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         let dev_id = format!("{id}/{serial}");
         let tap = Some((st.clone(), dev_id));
@@ -1267,11 +1539,47 @@ async fn fill_uids(st: &AppState, list: &mut [adb::Device]) {
     }
 }
 
-/// 本机设备列表：补上无线设备的 uid，并把同一台设备的 USB 和无线连接合并成一条
+/// 缓存的设备列表：`adb devices -l` 的结果，短时间内供所有调用方共用
+struct DeviceCache {
+    adb: PathBuf,
+    epoch: u64,
+    at: std::time::Instant,
+    val: Result<Vec<adb::Device>, String>,
+}
+
+/// 设备列表世代：设备可能已变化时递增，缓存随之失效
+static DEVICES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 让下一次设备列表查询重新执行 adb（无线连接 / 断开 / 配对等操作后调用）
+pub(crate) fn invalidate_devices() {
+    DEVICES_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 本机设备列表：补上无线设备的 uid，并把同一台设备的 USB 和无线连接合并成一条。
+/// 结果缓存 1.5 秒（出错时 0.5 秒），并发的调用共用同一次刷新。
 pub(crate) async fn local_devices(st: &AppState) -> Result<Vec<adb::Device>, String> {
-    let mut list = adb::list_devices(&st.cfg.adb).await?;
-    fill_uids(st, &mut list).await;
-    Ok(adb::merge_same(list))
+    const TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+    const TTL_ERR: std::time::Duration = std::time::Duration::from_millis(500);
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<DeviceCache>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    // 锁一直持有到刷新结束：刷新期间的调用方等同一个结果，而不是各自再执行一次 adb
+    let mut guard = cache.lock().await;
+    let epoch = DEVICES_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(c) = guard.as_ref() {
+        let ttl = if c.val.is_ok() { TTL } else { TTL_ERR };
+        if c.epoch == epoch && c.adb == st.cfg.adb && c.at.elapsed() < ttl {
+            return c.val.clone();
+        }
+    }
+    let val = match adb::list_devices(&st.cfg.adb).await {
+        Ok(mut list) => {
+            fill_uids(st, &mut list).await;
+            Ok(adb::merge_same(list))
+        }
+        Err(e) => Err(e),
+    };
+    *guard = Some(DeviceCache { adb: st.cfg.adb.clone(), epoch, at: std::time::Instant::now(), val: val.clone() });
+    val
 }
 
 /// 局域网中发现的其他节点（已添加的电脑和本机除外）。
@@ -1298,8 +1606,9 @@ where
     Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
 {
     if let Some(id) = remote_id(q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match peer_or_404(st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         return match peers::forward(&peer, method, path, body, std::time::Duration::from_secs(60)).await {
             Ok((code, b)) => peer_reply(code, "application/json".into(), b),
@@ -1344,8 +1653,9 @@ async fn files_upload(State(st): State<Shared>, headers: HeaderMap, Query(q): Qu
     };
     let name = q.get("name").map(String::as_str).unwrap_or("file").to_string();
     if let Some(id) = remote_id(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         let path = format!(
             "/api/files/upload?serial={}&path={}&name={}",
@@ -1375,8 +1685,9 @@ async fn files_download(State(st): State<Shared>, Query(q): Query<HashMap<String
         return err(StatusCode::BAD_REQUEST, tr!("缺少 path 参数", "Missing path parameter"));
     };
     if let Some(id) = remote_id(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         let target = format!("/api/files/download?serial={}&path={}", util::url_encode(serial), util::url_encode(path));
         return match peers::forward_download_stream(&peer, &target, std::time::Duration::from_secs(900)).await {
@@ -1399,8 +1710,9 @@ async fn files_preview(State(st): State<Shared>, Query(q): Query<HashMap<String,
         return err(StatusCode::BAD_REQUEST, tr!("缺少 path 参数", "Missing path parameter"));
     };
     if let Some(id) = remote_id(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         let query: Vec<String> = util::parse_query(uri.query()).into_iter().filter(|(k, _)| k != "peer" && k != "token").map(|(k, v)| format!("{}={}", util::url_encode(&k), util::url_encode(&v))).collect();
         return match peers::forward_raw(&peer, &format!("/api/files/preview?{}", query.join("&")), std::time::Duration::from_secs(90)).await {
@@ -1475,8 +1787,13 @@ async fn update_check(State(st): State<Shared>, Query(q): Query<HashMap<String, 
 }
 
 /// 下载并安装更新：只在本机执行（远程电脑用 SSH 更新）
-async fn update_apply(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
-    if !addr.ip().is_loopback() {
+async fn update_apply(
+    State(st): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_local_request(&st, &headers, Some(addr.ip()), &q) {
         return err(StatusCode::FORBIDDEN, tr!("只允许在本机执行更新", "Updates can only be started on the computer itself"));
     }
     match update::apply(&st).await {
@@ -1485,9 +1802,12 @@ async fn update_apply(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<S
     }
 }
 
-/// 本机 ~/.ssh 下可用的私钥文件
-async fn ssh_keys() -> Json<serde_json::Value> {
-    Json(json!({ "keys": remote::list_keys() }))
+/// 本机 ~/.ssh 下可用的私钥文件（只列本机，不读远程）
+async fn ssh_keys(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !is_local_request(&st, &headers, Some(addr.ip()), &q) {
+        return err(StatusCode::FORBIDDEN, tr!("只能在这台电脑上操作", "This can only be done on the computer itself"));
+    }
+    Json(json!({ "keys": remote::list_keys() })).into_response()
 }
 
 #[cfg(test)]
@@ -1525,8 +1845,7 @@ mod tests {
         };
         Arc::new(AppState {
             peers: peers::PeerStore::load(cfg.data_dir.join("peers.json")),
-            start_lock: tokio::sync::Mutex::new(()),
-            jobs: std::sync::Mutex::new(HashMap::new()),
+                jobs: std::sync::Mutex::new(HashMap::new()),
             discovery: discovery::Discovery::new(),
             wireless: wireless::Wireless::load(cfg.data_dir.join("wireless.json")),
             uids: std::sync::Mutex::new(HashMap::new()),
@@ -1585,7 +1904,7 @@ mod tests {
         assert_eq!(call(&app, lan, "/", &[("sec-fetch-site", "cross-site")]).await, 200);
         assert_eq!(call(&app, lan, "/api/pair/request/nope", &[]).await, 200);
         // 授权后可访问；撤销后不能
-        let token = st.access.issue("PC", "192.0.2.10");
+        let token = st.access.issue("PC", "192.0.2.10", "use");
         assert_eq!(call(&app, lan, &format!("/api/access?token={token}"), &[]).await, 200);
         assert_eq!(call(&app, lan, "/api/access", &[("authorization", &format!("Bearer {token}"))]).await, 200);
         let id = st.access.list()[0].id.clone();
@@ -1598,7 +1917,7 @@ mod tests {
     async fn presence_lists_connected_clients() {
         let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-presence-{:08x}", util::random_scid())), "Host");
         let app = router(st.clone());
-        let token = st.access.issue("Office Mac", "192.0.2.30");
+        let token = st.access.issue("Office Mac", "192.0.2.30", "use");
         assert_eq!(call(&app, "192.0.2.30:5000", &format!("/api/access?token={token}"), &[]).await, 200);
         let (code, v) = call_json(&app, "GET", "/api/presence", json!({})).await;
         assert_eq!(code, 200, "{v}");
@@ -1636,6 +1955,187 @@ mod tests {
         (code, serde_json::from_slice(&b).unwrap_or_default())
     }
 
+    /// 从指定地址、带可选 Bearer 令牌发请求
+    async fn from_addr(app: &Router, method: &str, from: &str, uri: &str, token: Option<&str>, body: serde_json::Value) -> (u16, serde_json::Value) {
+        use tower::Service;
+        let mut b = axum::http::Request::builder().method(method).uri(uri).header("host", "127.0.0.1:8730").header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let mut req = b.body(axum::body::Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(ConnectInfo(from.parse::<SocketAddr>().unwrap()));
+        let res = app.clone().call(req).await.unwrap();
+        let code = res.status().as_u16();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (code, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// 权限等级：use 只能用设备，manage 才能管理授权与访问设置
+    #[tokio::test]
+    async fn use_role_cannot_manage() {
+        let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-role-{:08x}", util::random_scid())), "HostRole");
+        let app = router(st.clone());
+        let (uip, mip) = ("192.0.2.40:5000", "192.0.2.41:5000");
+        let use_tok = st.access.issue("Phone", "192.0.2.40", "use");
+        let mgr_tok = st.access.issue("Admin", "192.0.2.41", "manage");
+
+        // use：能看自己的身份，也能用普通接口
+        let (code, v) = from_addr(&app, "GET", uip, "/api/me", Some(&use_tok), json!({})).await;
+        assert_eq!((code, v["manage"].as_bool(), v["local"].as_bool()), (200, Some(false), Some(false)), "{v}");
+        let (code, v) = from_addr(&app, "GET", uip, "/api/presence", Some(&use_tok), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        // use：管理接口一律 403 manage_required
+        for uri in ["/api/clients", "/api/pair/pending"] {
+            let (code, v) = from_addr(&app, "GET", uip, uri, Some(&use_tok), json!({})).await;
+            assert_eq!((code, v["code"].as_str()), (403, Some("manage_required")), "{uri}: {v}");
+        }
+        let (code, v) = from_addr(&app, "PUT", uip, "/api/access", Some(&use_tok), json!({"mode": "open"})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("manage_required")), "{v}");
+        let (code, v) = from_addr(&app, "POST", uip, "/api/pair/pending/x", Some(&use_tok), json!({"allow": true})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("manage_required")), "{v}");
+        let (code, v) = from_addr(&app, "POST", uip, "/api/peers", Some(&use_tok), json!({"addr": "127.0.0.1:1"})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("manage_required")), "{v}");
+
+        // manage：通过
+        let (code, v) = from_addr(&app, "GET", mip, "/api/me", Some(&mgr_tok), json!({})).await;
+        assert_eq!((code, v["manage"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = from_addr(&app, "GET", mip, "/api/clients", Some(&mgr_tok), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["list"].as_array().unwrap().len(), 2, "{v}");
+        assert!(v["list"].as_array().unwrap().iter().any(|c| c["role"] == "use"));
+        let (code, _v) = from_addr(&app, "GET", mip, "/api/pair/pending", Some(&mgr_tok), json!({})).await;
+        assert_eq!(code, 200);
+        // 改权限：use → manage
+        let id = st.access.list().iter().find(|c| c.name == "Phone").unwrap().id.clone();
+        let (code, v) = from_addr(&app, "PATCH", mip, &format!("/api/clients/{id}"), Some(&mgr_tok), json!({"role": "manage", "name": "Phone 2"})).await;
+        assert_eq!((code, v["ok"].as_bool()), (200, Some(true)), "{v}");
+        assert_eq!(st.access.client_info(&id).unwrap(), ("Phone 2".to_string(), "manage".to_string()));
+        let (code, v) = from_addr(&app, "PATCH", mip, "/api/clients/nope", Some(&mgr_tok), json!({"role": "use"})).await;
+        assert_eq!(code, 400, "{v}");
+    }
+
+    /// 仅本机模式：局域网请求即使带有效令牌也被拒绝，本机照常
+    #[tokio::test]
+    async fn local_mode_refuses_lan_even_with_token() {
+        let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-localmode-{:08x}", util::random_scid())), "HostLocal");
+        let app = router(st.clone());
+        let tok = st.access.issue("LAN Mac", "192.0.2.50", "manage");
+        st.access.set_mode(access::Mode::Local).unwrap();
+        let lan = "192.0.2.50:5000";
+        // 普通接口：403 local_only
+        let (code, v) = from_addr(&app, "GET", lan, "/api/devices", Some(&tok), json!({})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("local_only")), "{v}");
+        // 配对请求与邀请码兑换也一样
+        let (code, v) = from_addr(&app, "POST", lan, "/api/pair/request", None, json!({"name": "X"})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("local_only")), "{v}");
+        let (code, v) = from_addr(&app, "POST", lan, "/api/pair/redeem", None, json!({"code": "0123456789abcdef0123"})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("local_only")), "{v}");
+        // /api/info 仍然公开并报告模式
+        let (code, v) = from_addr(&app, "GET", lan, "/api/info", None, json!({})).await;
+        assert_eq!((code, v["mode"].as_str()), (200, Some("local")), "{v}");
+        // 本机照常
+        let (code, v) = from_addr(&app, "GET", "127.0.0.1:5000", "/api/access", None, json!({})).await;
+        assert_eq!((code, v["mode"].as_str(), v["mode_forced"].as_bool()), (200, Some("local"), Some(false)), "{v}");
+    }
+
+    /// 401 的 code 区分“没带令牌”和“令牌无效”
+    #[tokio::test]
+    async fn auth_error_codes() {
+        let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-errcode-{:08x}", util::random_scid())), "HostErr");
+        let app = router(st);
+        let lan = "192.0.2.60:5000";
+        let (code, v) = from_addr(&app, "GET", lan, "/api/access", None, json!({})).await;
+        assert_eq!((code, v["code"].as_str(), v["pair"].as_bool()), (401, Some("unauthorized"), Some(true)), "{v}");
+        let (code, v) = from_addr(&app, "GET", lan, "/api/access", Some("wrong"), json!({})).await;
+        assert_eq!((code, v["code"].as_str()), (401, Some("token_invalid")), "{v}");
+    }
+
+    /// 邀请码：本机生成，对方兑换一次，只有使用权限
+    #[tokio::test]
+    async fn invite_qr_flow() {
+        let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-invite-{:08x}", util::random_scid())), "HostInvite");
+        let app = router(st.clone());
+        // 局域网 use 令牌不能生成邀请码
+        let use_tok = st.access.issue("Phone", "192.0.2.69", "use");
+        let (code, v) = from_addr(&app, "POST", "192.0.2.69:5000", "/api/pair/invite", Some(&use_tok), json!({})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("manage_required")), "{v}");
+        // 本机生成
+        let (code, v) = from_addr(&app, "POST", "127.0.0.1:5000", "/api/pair/invite", None, json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let code_s = v["code"].as_str().unwrap().to_string();
+        assert_eq!((code_s.len(), v["expires_in"].as_u64()), (20, Some(300)));
+        assert!(v["url"].as_str().unwrap().contains(&format!("#invite={code_s}")));
+        assert!(v["svg"].as_str().unwrap().contains("<svg"));
+        // 兑换一次，再兑换就无效
+        let lan = "192.0.2.70:5000";
+        let (code, v) = from_addr(&app, "POST", lan, "/api/pair/redeem", None, json!({"code": code_s, "name": "Phone"})).await;
+        assert_eq!(code, 200, "{v}");
+        let tok = v["token"].as_str().unwrap().to_string();
+        let (code, v) = from_addr(&app, "POST", lan, "/api/pair/redeem", None, json!({"code": code_s})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("invite_invalid")), "{v}");
+        // 兑换来的是 use 权限
+        let (code, v) = from_addr(&app, "GET", lan, "/api/me", Some(&tok), json!({})).await;
+        assert_eq!((code, v["manage"].as_bool()), (200, Some(false)), "{v}");
+        let (code, _v) = from_addr(&app, "GET", lan, "/api/presence", Some(&tok), json!({})).await;
+        assert_eq!(code, 200);
+        // 过期
+        let (_, v) = from_addr(&app, "POST", "127.0.0.1:5000", "/api/pair/invite", None, json!({})).await;
+        let c2 = v["code"].as_str().unwrap().to_string();
+        st.access.expire_invites();
+        let (code, v) = from_addr(&app, "POST", "192.0.2.71:5000", "/api/pair/redeem", None, json!({"code": c2})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("invite_invalid")), "{v}");
+        // 撤销
+        let (_, v) = from_addr(&app, "POST", "127.0.0.1:5000", "/api/pair/invite", None, json!({})).await;
+        let c3 = v["code"].as_str().unwrap().to_string();
+        let (code, _v) = from_addr(&app, "DELETE", "127.0.0.1:5000", &format!("/api/pair/invite/{c3}"), None, json!({})).await;
+        assert_eq!(code, 200);
+        let (code, v) = from_addr(&app, "POST", "192.0.2.72:5000", "/api/pair/redeem", None, json!({"code": c3})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("invite_invalid")), "{v}");
+    }
+
+    /// 拒绝并记住：该地址之后的配对请求直接 403 blocked
+    #[tokio::test]
+    async fn blocked_requester_is_refused() {
+        let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-block-{:08x}", util::random_scid())), "HostBlock");
+        let app = router(st.clone());
+        let ip = "192.0.2.90:5000";
+        let (code, v) = from_addr(&app, "POST", ip, "/api/pair/request", None, json!({"name": "X"})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = from_addr(&app, "POST", "127.0.0.1:5000", &format!("/api/pair/pending/{id}"), None, json!({"allow": false, "block": true})).await;
+        assert_eq!((code, v["ok"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = from_addr(&app, "POST", ip, "/api/pair/request", None, json!({"name": "X"})).await;
+        assert_eq!((code, v["code"].as_str()), (403, Some("blocked")), "{v}");
+    }
+
+    /// 同一 IP 连续兑换失败 10 次后返回 429
+    #[tokio::test]
+    async fn invite_redeem_rate_limit() {
+        let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-redeem-{:08x}", util::random_scid())), "HostRedeem");
+        let app = router(st);
+        let lan = "192.0.2.80:5000";
+        for i in 0..10 {
+            let (code, v) = from_addr(&app, "POST", lan, "/api/pair/redeem", None, json!({"code": "fedcba9876543210fedc"})).await;
+            assert_eq!((code, v["code"].as_str()), (403, Some("invite_invalid")), "第 {i} 次: {v}");
+        }
+        let (code, v) = from_addr(&app, "POST", lan, "/api/pair/redeem", None, json!({"code": "fedcba9876543210fedc"})).await;
+        assert_eq!((code, v["code"].as_str()), (429, Some("too_many")), "{v}");
+    }
+
+    /// PUT /api/access 接受 mode 与旧的 open，非法值 400
+    #[tokio::test]
+    async fn access_mode_api() {
+        let st = test_state_in(std::env::temp_dir().join(format!("droidbridge-modeapi-{:08x}", util::random_scid())), "HostMode");
+        let app = router(st.clone());
+        let (code, v) = from_addr(&app, "PUT", "127.0.0.1:5000", "/api/access", None, json!({"mode": "open"})).await;
+        assert_eq!((code, v["mode"].as_str(), v["open"].as_bool()), (200, Some("open"), Some(true)), "{v}");
+        let (code, v) = from_addr(&app, "PUT", "127.0.0.1:5000", "/api/access", None, json!({"open": false})).await;
+        assert_eq!((code, v["mode"].as_str()), (200, Some("approve")), "{v}");
+        let (code, _v) = from_addr(&app, "PUT", "127.0.0.1:5000", "/api/access", None, json!({"mode": "everyone"})).await;
+        assert_eq!(code, 400);
+        assert_eq!(st.access.mode(), access::Mode::Approve);
+    }
+
     /// 完整流程：A 添加 B → B 要求授权 → A 发起请求 → B 允许 → A 保存专属令牌并能访问 B；B 撤销后 A 不能再访问
     #[tokio::test]
     async fn pairing_end_to_end() {
@@ -1667,7 +2167,7 @@ mod tests {
 
         let (_, v) = call_json(&a_app, "GET", &format!("/api/peers/pair/{job}"), json!({})).await;
         assert_eq!(v["state"], "pending");
-        b.access.pair_decide(pending[0]["id"].as_str().unwrap(), true).unwrap();
+        b.access.pair_decide(pending[0]["id"].as_str().unwrap(), true, true, false).unwrap();
         let (_, v) = call_json(&a_app, "GET", &format!("/api/peers/pair/{job}"), json!({})).await;
         assert_eq!(v["state"], "done", "{v}");
         let pid = v["peer"]["id"].as_str().unwrap().to_string();
@@ -1711,7 +2211,7 @@ mod tests {
         assert_eq!(v["ips"], json!([]));
 
         // 2) 授权令牌访问 /api/info：允许读取 ips
-        let tok = st.access.issue("Trusted", "192.0.2.55");
+        let tok = st.access.issue("Trusted", "192.0.2.55", "use");
         let mut req2 = axum::http::Request::builder()
             .uri(format!("/api/info?token={tok}"))
             .header("host", "192.0.2.1:8730")
@@ -1759,6 +2259,75 @@ mod tests {
         };
         assert_eq!(call("/api/clients?token=s3cret").await.unwrap().status(), StatusCode::OK);
         assert_ne!(call("/api/clients?token=wrong").await.unwrap().status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SSH 私钥列表只给本机：局域网（即使令牌有效）403，回环地址 200
+    #[tokio::test]
+    async fn ssh_keys_are_local_only() {
+        use tower::Service;
+        let dir = std::env::temp_dir().join(format!("droidbridge-sshkeys-{:08x}", util::random_scid()));
+        let st = test_state_in(dir.clone(), "HostSsh");
+        let tok = st.access.issue("LAN", "192.0.2.66", "use");
+        let app = router(st);
+        let call = |from: &str, auth: Option<String>| {
+            let mut b = axum::http::Request::builder().method("GET").uri("/api/ssh/keys").header("host", "127.0.0.1:8730");
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(from.parse::<SocketAddr>().unwrap()));
+            app.clone().call(req)
+        };
+        let lan = call("192.0.2.66:5000", Some(format!("Bearer {tok}"))).await.unwrap();
+        assert_eq!(lan.status(), StatusCode::FORBIDDEN, "局域网不能读本机私钥");
+        let local = call("127.0.0.1:5000", None).await.unwrap();
+        assert_eq!(local.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCP 的传文件 / 安装工具用的是本机路径：局域网调用被拒绝，本机调用能通过这层检查
+    #[tokio::test]
+    async fn mcp_file_tools_need_manage() {
+        use tower::Service;
+        let dir = std::env::temp_dir().join(format!("droidbridge-mcp-{:08x}", util::random_scid()));
+        let st = test_state_in(dir.clone(), "HostMcp");
+        let use_tok = st.access.issue("LAN", "192.0.2.77", "use");
+        let manage_tok = st.access.issue("Boss", "192.0.2.78", "manage");
+        let app = router(st);
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "pull_file", "arguments": {"remote": "/sdcard/a.jpg", "local": "/tmp/a.jpg"}}
+        })
+        .to_string();
+        let call = |from: &str, auth: Option<String>| {
+            let mut b = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:8730")
+                .header("content-type", "application/json");
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            let mut req = b.body(axum::body::Body::from(body.clone())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(from.parse::<SocketAddr>().unwrap()));
+            app.clone().call(req)
+        };
+        let text = |v: &serde_json::Value| v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+        let denied = |t: &str| t.contains("管理权限") || t.contains("Managing this computer");
+        // 只有“使用”权限的电脑：不能传文件 / 装 APK
+        let lan = call("192.0.2.77:5000", Some(format!("Bearer {use_tok}"))).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(lan.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert!(denied(&text(&v)), "{}", text(&v));
+        // 有“管理”权限的远程电脑：照常可用（没有设备，报“没有设备”而不是权限不足）
+        let lan = call("192.0.2.78:5000", Some(format!("Bearer {manage_tok}"))).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(lan.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(!denied(&text(&v)), "{}", text(&v));
+        // 本机不需要令牌
+        let local = call("127.0.0.1:5000", None).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(local.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(!denied(&text(&v)), "{}", text(&v));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1848,7 +2417,7 @@ mod tests {
         let a = test_state_in(base.join("a"), "NodeA");
         let b = test_state_with_adb(base.join("b"), "NodeB", fake_adb);
 
-        let b_token = b.access.issue("NodeA", "127.0.0.1");
+        let b_token = b.access.issue("NodeA", "127.0.0.1", "manage");
         let b_app = router(b.clone()).layer(axum::middleware::map_request(|mut req: Request| async move {
             req.extensions_mut().insert(ConnectInfo("192.0.2.88:41000".parse::<SocketAddr>().unwrap()));
             req
@@ -1899,5 +2468,24 @@ mod tests {
         assert_eq!(dl_bytes.as_ref(), expected_dl.as_slice(), "流式代理下载的文件内容应完整无损");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn etag_revalidation() {
+        let mut h = HeaderMap::new();
+        assert!(!etag_matches(&h), "没有 If-None-Match");
+        assert_eq!(etag().matches('"').count(), 2, "ETag 带引号");
+        h.insert(header::IF_NONE_MATCH, etag().parse().unwrap());
+        assert!(etag_matches(&h));
+        h.insert(header::IF_NONE_MATCH, format!("W/{}", etag()).parse().unwrap());
+        assert!(etag_matches(&h), "弱校验值同样命中");
+        h.insert(header::IF_NONE_MATCH, format!("\"other\", {}", etag()).parse().unwrap());
+        assert!(etag_matches(&h), "列表里有一个命中即可");
+        h.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+        assert!(etag_matches(&h));
+        h.insert(header::IF_NONE_MATCH, "\"other\"".parse().unwrap());
+        assert!(!etag_matches(&h));
+        h.insert(header::IF_NONE_MATCH, format!("\"{}-x\"", env!("CARGO_PKG_VERSION")).parse().unwrap());
+        assert!(!etag_matches(&h), "版本相同但构建不同");
     }
 }

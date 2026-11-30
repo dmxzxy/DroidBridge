@@ -6,6 +6,17 @@
     { id: 'pB', name: 'Lab-Mac', addr: '192.168.1.20:8730', has_token: true },
     { id: 'pC', name: 'Build-Linux', addr: '192.168.1.30:8730', has_token: false },
   ];
+  // 访问控制：?me=use 模拟只有“使用”权限的调用者，?pending=1 模拟有一条等待批准的连接请求
+  const QS = new URLSearchParams(location.search);
+  const ACCESS = { discoverable: true, discovery: true, mode: 'approve', mode_forced: false, open: false, open_forced: false, fixed_token: false };
+  const ME_INFO = QS.get('me') === 'use' ? { key: 'c:a1', name: 'Lab-Mac', manage: false, local: false } : { key: 'local', name: 'Studio-PC', manage: true, local: true };
+  const CLIENTS = [
+    { id: 'a1', name: 'Lab-Mac', role: 'use', addr: '192.168.1.20', created: 1, last_seen: Math.floor(Date.now() / 1000) - 60 },
+    { id: 'b2', name: 'OPD2407 上的浏览器', role: 'manage', addr: '192.168.1.41', created: 1, last_seen: Math.floor(Date.now() / 1000) - 120 },
+  ];
+  const PAIR = [{ id: 'r1', name: 'QA-Phone', ip: '192.168.1.77', code: '314159', age: 3, expires: 177 }];
+  window.__access = ACCESS;
+  window.__clients = CLIENTS;
   const d = (serial, state, model) => ({ serial, state, model, product: '', device: '', transport_id: '1', wireless: serial.includes(':'), uid: serial });
   const DEV = {
     local: [d('R5CT20ABCDE', 'device', 'SM S9180'), d('7HX5T19B28', 'unauthorized', '')],
@@ -60,6 +71,7 @@
     }
     // 截图保存与复制到系统剪贴板（界面测试用）
     if (u.pathname === '/api/media/shot') {
+      window.__shots = (window.__shots || 0) + 1;
       const item = { name: 'Shot_' + Date.now() + '.png', kind: 'shot', device: u.searchParams.get('device') || 'Pixel 7', size: 1000, time: Math.floor(Date.now() / 1000), url: null };
       SHOTS.unshift(item);
       return json(item);
@@ -89,6 +101,50 @@
       asset: 'DroidBridge-0.8.0-windows-x64.zip', page: 'https://github.com/dmxzxy/DroidBridge/releases/tag/v0.8.0',
       download: 'https://github.com/dmxzxy/DroidBridge/releases/download/v0.8.0/DroidBridge-0.8.0-windows-x64.zip' });
     if (u.pathname === '/api/settings') return json({ media_dir: 'C:\\DroidBridge\\data\\media' });
+    // ---- 访问控制（界面测试用） ----
+    if (u.pathname === '/api/me') return json(ME_INFO);
+    if (u.pathname === '/api/access') {
+      if (opts && opts.method === 'PUT') {
+        (window.__accessPuts = window.__accessPuts || []).push(post);
+        if (post.mode) ACCESS.mode = post.mode;
+        if (typeof post.open === 'boolean') ACCESS.mode = post.open ? 'open' : 'approve';
+        if (typeof post.discoverable === 'boolean') ACCESS.discoverable = post.discoverable;
+        ACCESS.open = ACCESS.mode === 'open';
+      }
+      return json(ACCESS);
+    }
+    if (u.pathname === '/api/clients') {
+      if (opts && opts.method === 'POST') {
+        CLIENTS.push({ id: 'n' + (CLIENTS.length + 1), name: post.name || 'Token', role: post.role === 'manage' ? 'manage' : 'use', addr: '', created: 1, last_seen: 1 });
+        return json({ token: 'demo-token' });
+      }
+      return json({ list: CLIENTS });
+    }
+    if (u.pathname.startsWith('/api/clients/')) {
+      const id = u.pathname.split('/').pop();
+      const c = CLIENTS.find(x => x.id === id);
+      if (opts && opts.method === 'DELETE') { const i = CLIENTS.indexOf(c); if (i >= 0) CLIENTS.splice(i, 1); return json({ ok: true }); }
+      if (opts && opts.method === 'PATCH' && c) {
+        if (post.role) c.role = post.role;
+        if (post.name) c.name = post.name;
+        (window.__clientPatches = window.__clientPatches || []).push(Object.assign({ id }, post));
+        return json({ ok: true });
+      }
+      return json({ error: 'not found' }, 404);
+    }
+    if (u.pathname === '/api/pair/pending') {
+      window.__pairPolls = (window.__pairPolls || 0) + 1;
+      const peer = u.searchParams.get('peer');
+      return json({ list: QS.get('pending') === '1' && (!peer || peer === 'local') ? PAIR : [] });
+    }
+    if (u.pathname.startsWith('/api/pair/pending/')) {
+      (window.__pairDecisions = window.__pairDecisions || []).push(post);
+      PAIR.length = 0;   // 处理过就不再出现
+      return json({ ok: true });
+    }
+    if (u.pathname.startsWith('/api/pair/invite/') && opts && opts.method === 'DELETE') { window.__inviteDeleted = true; return json({ ok: true }); }
+    if (u.pathname === '/api/pair/invite') return json({ code: 'abcdef0123456789abcd', expires_in: 300, url: 'https://192.168.1.10:8731/#invite=abcdef0123456789abcd', svg: fakeQr() });
+    if (u.pathname === '/api/pair/redeem') { window.__redeemed = post; return json({ token: 'invite-token' }); }
     return json({ error: 'not found' }, 404);
   };
   if (!window.VideoDecoder) window.VideoDecoder = function () {};

@@ -64,7 +64,7 @@ document.addEventListener('contextmenu', (e) => {
     let el = e.target;
     while (el && el !== document && !el._ctx) el = el.parentNode;
     if (el && el._ctx) {
-      const items = (el._ctx() || []).filter(Boolean);
+      const items = (el._ctx(e.target) || []).filter(Boolean);
       // 去掉开头、结尾和连续的分隔线
       const clean = items.filter((it, i, a) => it !== '-' || (i > 0 && i < a.length - 1 && a[i - 1] !== '-'));
       if (clean.length) {

@@ -14,29 +14,62 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 设备端采集脚本（变量 SINCE：上次统计到的帧时间戳；PSS=1 时读取应用 PSS，较慢）
-const SCRIPT: &str = r#"
+/// 慢速采集脚本：前台应用、电量、温度、图层列表（每 3 次采样执行一次）
+const SCRIPT_SLOW: &str = r#"
 P=$(dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | sed -nE 's/.* ([A-Za-z0-9_.]+)\/.*/\1/p' | head -1)
 echo "P $P"
-echo "N $(nproc 2>/dev/null)"
-head -1 /proc/stat
-grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
 dumpsys battery 2>/dev/null | grep -E '^  (level|temperature|status):'
 dumpsys thermalservice 2>/dev/null | sed -n '/Current temperatures from HAL/,/^[^ \t]/p' | grep -m12 'Temperature{'
 if [ -n "$P" ]; then
-  PID=$(pidof $P | cut -d' ' -f1)
+  dumpsys SurfaceFlinger --list 2>/dev/null | sed -E 's/^RequestedLayerState\{//; s/ parentId=.*$//' | grep -F "$P/" | grep -vE 'ActivityRecord|InputSink|Background for' | head -8 | while IFS= read -r L; do echo "L $L"; done
+fi
+"#;
+
+/// 快速采集脚本（变量 PKG / SINCE / PSS，位置参数为要统计帧率的图层）
+const SCRIPT_FAST: &str = r#"
+echo "N $(nproc 2>/dev/null)"
+head -1 /proc/stat
+grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+if [ -n "$PKG" ]; then
+  PID=$(pidof $PKG | cut -d' ' -f1)
   if [ -n "$PID" ]; then
     echo "T $PID $(cut -d' ' -f14,15 /proc/$PID/stat)"
     echo "R $(sed -nE 's/^VmRSS:[^0-9]*([0-9]+).*/\1/p' /proc/$PID/status)"
     [ "$PSS" = 1 ] && echo "S $(dumpsys meminfo $PID 2>/dev/null | sed -nE 's/.*TOTAL PSS:[^0-9]*([0-9]+).*/\1/p;s/^ *TOTAL:? +([0-9]+).*/\1/p' | head -1)"
   fi
-  dumpsys gfxinfo $P 2>/dev/null | grep -m1 'Total frames rendered' | sed -nE 's/.*: ([0-9]+).*/G \1/p'
+  dumpsys gfxinfo $PKG 2>/dev/null | grep -m1 'Total frames rendered' | sed -nE 's/.*: ([0-9]+).*/G \1/p'
   echo "U $(cut -d' ' -f1 /proc/uptime)"
-  dumpsys SurfaceFlinger --list 2>/dev/null | sed -E 's/^RequestedLayerState\{//; s/ parentId=.*$//' | grep -F "$P/" | grep -vE 'ActivityRecord|InputSink|Background for' | head -8 | while IFS= read -r L; do
+  for L in "$@"; do
     dumpsys SurfaceFlinger --latency "$L" 2>/dev/null | awk -v s="$SINCE" 'NR>1 && $2>s && $2<9e18 {c++; if(!a||$2<a)a=$2; if($2>m)m=$2} END{printf "F %d %.0f %.0f\n", c, a, m}'
   done
 fi
 "#;
+
+/// 给设备端 sh 用的单引号字符串
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// 慢速采样结果里的图层列表（`L 图层名` 行）
+fn layers_of(slow: &str) -> Vec<String> {
+    slow.lines()
+        .filter_map(|l| l.strip_prefix("L "))
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// 快速采样命令：包名与图层列表沿用上一次慢速采样
+fn fast_cmd(slow: &str, since: f64, pss: bool) -> String {
+    let pkg = slow.lines().find_map(|l| l.strip_prefix("P ")).unwrap_or("").trim();
+    let layers: Vec<String> = layers_of(slow).iter().map(|l| sh_quote(l)).collect();
+    format!(
+        "SINCE={since:.0}; PSS={}; PKG={}; set -- {}; {SCRIPT_FAST}",
+        u8::from(pss),
+        sh_quote(pkg),
+        layers.join(" ")
+    )
+}
 
 /// 一次采样的原始结果
 #[derive(Debug, Default, PartialEq)]
@@ -187,10 +220,11 @@ fn compute(s: &Sample, p: &mut Prev) -> serde_json::Value {
 pub async fn snapshot(st: &AppState, serial: &str) -> Result<serde_json::Value, String> {
     let mut prev = Prev::default();
     let mut last = serde_json::Value::Null;
+    let slow = adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", SCRIPT_SLOW], Duration::from_secs(8)).await?;
     for round in 0..2 {
-        let cmd = format!("SINCE={:.0}; PSS={}; {SCRIPT}", prev.since.max(0.0), round);
+        let cmd = fast_cmd(&slow, prev.since.max(0.0), round == 0);
         let out = adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", &cmd], Duration::from_secs(8)).await?;
-        last = compute(&parse(&out), &mut prev);
+        last = compute(&parse(&format!("{slow}{out}")), &mut prev);
         if round == 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -203,15 +237,22 @@ pub async fn run(st: Arc<AppState>, serial: String, socket: WebSocket) {
     let sampler = async {
         let mut prev = Prev::default();
         let mut fails = 0;
+        // 慢速部分（前台应用、电量、温度、图层列表）每 3 次采样刷新一次，其余沿用
+        let mut slow = String::new();
         for round in 0u64.. {
             let started = Instant::now();
+            if round % 3 == 0 {
+                if let Ok(out) = adb::run_timeout(&st.cfg.adb, &["-s", &serial, "shell", SCRIPT_SLOW], Duration::from_secs(8)).await {
+                    slow = out;
+                }
+            }
             // PSS 较慢（约 0.3 秒），每 5 次读一次，其余时间沿用上次结果
-            let pss = if round % 5 == 0 { 1 } else { 0 };
-            let cmd = format!("SINCE={:.0}; PSS={pss}; {SCRIPT}", prev.since.max(0.0));
+            let pss = round % 5 == 0;
+            let cmd = fast_cmd(&slow, prev.since.max(0.0), pss);
             match adb::run_timeout(&st.cfg.adb, &["-s", &serial, "shell", &cmd], Duration::from_secs(8)).await {
                 Ok(out) => {
                     fails = 0;
-                    let v = compute(&parse(&out), &mut prev);
+                    let v = compute(&parse(&format!("{slow}{out}")), &mut prev);
                     if tx.send(Message::Text(v.to_string().into())).await.is_err() {
                         return;
                     }
@@ -273,6 +314,25 @@ mod tests {
         assert_eq!(v2["app_cpu"], 5.0); // 80 tick / 100 / 2s / 8 核
         assert_eq!(v2["app_mem"], 372, "PSS 沿用上次结果");
         assert_eq!(v2["charging"], false);
+    }
+
+    #[test]
+    fn slow_fast_split() {
+        let slow = "P com.x.y\r\n  level: 64\n\tTemperature{mValue=43.2, mType=0, mName=CPU, mStatus=0}\nL SurfaceView[com.x.y/com.x.y.Main]#0\nL layer two\n";
+        assert_eq!(layers_of(slow), vec!["SurfaceView[com.x.y/com.x.y.Main]#0".to_string(), "layer two".to_string()]);
+        // 慢速部分的字段照常解析，拼接后一次 parse 即可
+        let s = parse(&format!("{slow}N 8\nU 1000.00\n"));
+        assert_eq!(s.pkg, "com.x.y");
+        assert_eq!(s.level, Some(64));
+        assert_eq!(s.cpu_temp, Some(43.2));
+        assert_eq!(s.ncpu, 8);
+        let cmd = fast_cmd(slow, 12.0, true);
+        assert!(cmd.contains("SINCE=12; PSS=1; PKG='com.x.y';"), "{cmd}");
+        assert!(cmd.contains("set -- 'SurfaceView[com.x.y/com.x.y.Main]#0' 'layer two';"), "{cmd}");
+        // 没有慢速结果时包名与图层为空
+        let cmd = fast_cmd("", 0.0, false);
+        assert!(cmd.contains("SINCE=0; PSS=0; PKG=''; set -- ;"), "{cmd}");
+        assert_eq!(sh_quote("a'b"), r"'a'\''b'");
     }
 
     #[test]

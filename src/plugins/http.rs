@@ -374,8 +374,9 @@ pub async fn plugins_dialog(State(st): State<Shared>, Query(q): Query<HashMap<St
 pub async fn plugins_upload(State(st): State<Shared>, headers: axum::http::HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {
     let path = fwd_path("/api/plugins/upload", &q);
     if let Some(id) = peer_of(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match crate::peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         let clen = headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
         return match peers::post_body_stream(&peer, &path, &[], clen, body, std::time::Duration::from_secs(600)).await {
@@ -431,8 +432,9 @@ pub async fn plugins_ws(
     let client = q.get("client").cloned();
     let raw_query = uri.query().map(String::from);
     if let Some(id) = peer_of(&q) {
-        let Some(peer) = st.peers.get(id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match crate::peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         return ws.on_upgrade(move |socket| peers::proxy_ws(socket, peer, "/ws/plugins", raw_query));
     }
@@ -482,8 +484,9 @@ pub async fn plugin_web_file(State(st): State<Shared>, Path((id, path)): Path<(S
             Some((p, r)) => (p.to_string(), r.to_string()),
             None => (path.clone(), String::new()),
         };
-        let Some(peer) = st.peers.get(peer_id).await else {
-            return err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found"));
+        let peer = match crate::peer_or_404(&st, peer_id).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
         let target = format!("/plugin-web/{}/{}", util::url_encode(&plugin), rest);
         return match peers::forward_raw(&peer, &target, std::time::Duration::from_secs(60)).await {

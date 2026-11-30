@@ -37,6 +37,12 @@ const IDLE_RELEASE: Duration = Duration::from_secs(3);
 const SAFETY_RELEASE: Duration = Duration::from_secs(15);
 /// reset_video 按会话限速
 const RESET_INTERVAL: Duration = Duration::from_secs(1);
+/// 丢帧后请求关键帧的起始间隔
+const RESET_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// 丢帧后请求关键帧的最大间隔
+const RESET_BACKOFF_MAX: Duration = Duration::from_secs(16);
+/// 恢复正常后稳定多久才把退避时间重置
+const RESET_STABLE: Duration = Duration::from_secs(10);
 /// busy 提示按观看者限速
 const BUSY_INTERVAL: Duration = Duration::from_secs(1);
 /// 观看者 id 最长长度（字符）
@@ -235,9 +241,21 @@ impl Arbiter {
 // ---------------------------------------------------------------- 丢帧恢复
 
 /// 观看者队列满后的丢帧状态：丢掉后续非关键帧，直到关键帧或配置包才恢复
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct LagState {
     lagging: bool,
+    /// 下一次允许为该观看者请求关键帧的时刻
+    next_reset_at: Instant,
+    /// 当前请求关键帧的间隔（每次请求后翻倍，恢复正常并稳定后回到 1 秒）
+    backoff: Duration,
+    /// 恢复正常后的开始时刻；稳定 RESET_STABLE 后把退避重置
+    stable_since: Option<Instant>,
+}
+
+impl Default for LagState {
+    fn default() -> Self {
+        Self { lagging: false, next_reset_at: Instant::now(), backoff: RESET_BACKOFF_MIN, stable_since: None }
+    }
 }
 
 impl LagState {
@@ -251,15 +269,36 @@ impl LagState {
     }
 
     /// 发送成功：关键帧或配置包后恢复正常
-    pub fn sent(&mut self, config: bool, key: bool) {
+    pub fn sent(&mut self, config: bool, key: bool, now: Instant) {
         if config || key {
+            if self.lagging {
+                self.stable_since = Some(now);
+            }
             self.lagging = false;
+        } else if let Some(t) = self.stable_since {
+            // 稳定一段时间没有再丢帧：退避时间回到最小值
+            if now.saturating_duration_since(t) >= RESET_STABLE {
+                self.backoff = RESET_BACKOFF_MIN;
+                self.next_reset_at = now;
+                self.stable_since = None;
+            }
         }
+    }
+
+    /// 掉帧后是否该为这个观看者请求关键帧：退避时间已过，且它的队列已经腾出空间
+    pub fn wants_reset(&mut self, now: Instant, capacity: usize) -> bool {
+        if !self.lagging || now < self.next_reset_at || capacity < QUEUE / 2 {
+            return false;
+        }
+        self.next_reset_at = now + self.backoff;
+        self.backoff = (self.backoff * 2).min(RESET_BACKOFF_MAX);
+        true
     }
 
     /// 发送失败（队列满 / 已关闭）：进入丢帧状态
     pub fn failed(&mut self) {
         self.lagging = true;
+        self.stable_since = None;
     }
 }
 
@@ -546,14 +585,16 @@ impl Mirror {
         let mut lagging = false;
         for v in st.viewers.iter_mut() {
             if !v.lag.wants(config, key) {
+                // 丢帧中：队列腾出空间后按各自的退避时间请求关键帧，不影响其他观看者
+                let capacity = v.tx.capacity();
+                if v.lag.wants_reset(now, capacity) {
+                    lagging = true;
+                }
                 continue;
             }
             match v.tx.try_send(Message::Binary(pkt.clone())) {
-                Ok(()) => v.lag.sent(config, key),
-                Err(_) => {
-                    v.lag.failed();
-                    lagging = true;
-                }
+                Ok(()) => v.lag.sent(config, key, now),
+                Err(_) => v.lag.failed(),
             }
         }
         // 有人跟不上：请设备尽快给出关键帧（限速，避免反复请求）
@@ -1067,6 +1108,12 @@ impl Drop for Forward {
     }
 }
 
+/// 同时启动的设备数上限：不同设备并行启动，同一台设备由 `Mirror.life` 串行化
+fn start_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
 /// 启动阶段拿到的通道
 struct Parts {
     child: tokio::process::Child,
@@ -1084,11 +1131,12 @@ async fn setup(mirror: &Arc<Mirror>, state: &Arc<AppState>, serial: &str, opts: 
     // 和启动并行：设备屏幕上是否自带导航按键
     let nav = tokio::spawn(adb::nav_buttons(adb.clone(), serial.to_string()));
 
-    // 启动阶段串行化，避免并发推送同一个 jar
-    let start_guard = state.start_lock.lock().await;
+    // 限制同时启动的设备数；同一台设备的重入由 Mirror.life 挡住
+    let slot = start_slots().acquire().await;
 
     mirror.broadcast_status(&tr!("推送 scrcpy-server…", "Pushing scrcpy-server…"));
-    adb::run(adb, &["-s", serial, "push", &jar, DEVICE_JAR])
+    // 慢速链路（USB 2.0）推送可能需要较长时间
+    adb::run_timeout(adb, &["-s", serial, "push", &jar, DEVICE_JAR], Duration::from_secs(120))
         .await
         .map_err(|e| tr!("推送 scrcpy-server 失败：{e}", "Failed to push scrcpy-server: {e}"))?;
 
@@ -1205,7 +1253,7 @@ async fn setup(mirror: &Arc<Mirror>, state: &Arc<AppState>, serial: &str, opts: 
         .map_err(|e| tr!("连接控制通道失败：{e}", "Failed to open control channel: {e}"))?;
     let _ = video.set_nodelay(true);
     let _ = control.set_nodelay(true);
-    drop(start_guard);
+    drop(slot);
 
     // 设备名（64 字节，\0 结尾）+ 视频编码 ID
     let mut name = [0u8; 64];
@@ -1310,7 +1358,9 @@ async fn run_loop(
 }
 
 /// 声音流：编码 ID，然后是带 12 字节头的数据包。转发给浏览器时 flags 置 bit2（0x04）
-async fn read_audio(mirror: Arc<Mirror>, mut s: TcpStream) {
+async fn read_audio(mirror: Arc<Mirror>, s: TcpStream) {
+    // 一次读入多个包，避免每个包头 / 包体各触发一次系统调用
+    let mut s = BufReader::with_capacity(256 * 1024, s);
     let mut cid = [0u8; 4];
     if s.read_exact(&mut cid).await.is_err() {
         return;
@@ -1353,7 +1403,9 @@ async fn read_audio(mirror: Arc<Mirror>, mut s: TcpStream) {
 }
 
 /// 视频流：session 包更新画面尺寸，其余转发给观看者
-async fn read_video(mirror: Arc<Mirror>, mut s: TcpStream) -> Result<(), String> {
+async fn read_video(mirror: Arc<Mirror>, s: TcpStream) -> Result<(), String> {
+    // 一次读入多个包，避免每个包头 / 包体各触发一次系统调用
+    let mut s = BufReader::with_capacity(256 * 1024, s);
     let mut hdr = [0u8; 12];
     loop {
         s.read_exact(&mut hdr).await.map_err(|_| tr!("视频流已断开", "Video stream disconnected"))?;
@@ -1459,9 +1511,18 @@ async fn idle_ticker(mirror: Arc<Mirror>) {
 pub async fn run_session(state: Arc<AppState>, serial: String, opts: StreamOpts, guest: Guest, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(QUEUE);
+    // 每轮把已排队的消息一次性写出，只 flush 一次
     let writer = tokio::spawn(async move {
-        while let Some(m) = out_rx.recv().await {
-            if ws_tx.send(m).await.is_err() {
+        'outer: while let Some(m) = out_rx.recv().await {
+            if ws_tx.feed(m).await.is_err() {
+                break;
+            }
+            while let Ok(m) = out_rx.try_recv() {
+                if ws_tx.feed(m).await.is_err() {
+                    break 'outer;
+                }
+            }
+            if ws_tx.flush().await.is_err() {
                 break;
             }
         }
@@ -1573,6 +1634,7 @@ mod tests {
 
     #[test]
     fn lag_drop_recovery() {
+        let now = Instant::now();
         let mut l = LagState::default();
         assert!(!l.lagging());
         assert!(l.wants(false, false));
@@ -1583,16 +1645,66 @@ mod tests {
         assert!(l.wants(false, true));
         assert!(l.wants(true, false));
         // 非关键帧即使发送成功也不恢复
-        l.sent(false, false);
+        l.sent(false, false, now);
         assert!(l.lagging());
         // 关键帧发送成功后恢复
-        l.sent(false, true);
+        l.sent(false, true, now);
         assert!(!l.lagging());
         assert!(l.wants(false, false));
         // 配置包同样能恢复
         l.failed();
-        l.sent(true, false);
+        l.sent(true, false, now);
         assert!(!l.lagging());
+    }
+
+    #[test]
+    fn reset_backoff() {
+        let mut l = LagState::default();
+        let t0 = Instant::now();
+        // 没掉帧不请求
+        assert!(!l.wants_reset(t0, QUEUE));
+        l.failed();
+        // 队列腾出空间之前请求关键帧也没用
+        assert!(!l.wants_reset(t0, QUEUE / 2 - 1));
+        assert!(l.wants_reset(t0, QUEUE / 2));
+        // 各观看者独立退避：1 秒 → 2 秒 → 4 秒 → 8 秒 → 16 秒封顶
+        assert!(!l.wants_reset(t0 + Duration::from_millis(900), QUEUE));
+        let t1 = t0 + Duration::from_millis(1000);
+        assert!(l.wants_reset(t1, QUEUE), "1 秒后再次请求");
+        let t2 = t1 + Duration::from_millis(1999);
+        assert!(!l.wants_reset(t2, QUEUE));
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(l.wants_reset(t2, QUEUE), "2 秒后再次请求");
+        let t3 = t2 + Duration::from_secs(4);
+        assert!(l.wants_reset(t3, QUEUE), "4 秒后再次请求");
+        let t4 = t3 + Duration::from_secs(8);
+        assert!(l.wants_reset(t4, QUEUE), "8 秒后再次请求");
+        // 封顶 16 秒
+        let t5 = t4 + Duration::from_secs(15);
+        assert!(!l.wants_reset(t5, QUEUE));
+        let t5 = t4 + Duration::from_secs(16);
+        assert!(l.wants_reset(t5, QUEUE));
+        assert!(!l.wants_reset(t5 + Duration::from_secs(15), QUEUE));
+        assert!(l.wants_reset(t5 + Duration::from_secs(16), QUEUE));
+    }
+
+    #[test]
+    fn reset_backoff_recovers_after_keyframe() {
+        let mut l = LagState::default();
+        let t0 = Instant::now();
+        l.failed();
+        assert!(l.wants_reset(t0, QUEUE));
+        assert!(l.wants_reset(t0 + Duration::from_secs(1), QUEUE));
+        // 关键帧送达：恢复正常并开始计时
+        l.sent(false, true, t0 + Duration::from_secs(2));
+        assert!(!l.lagging());
+        // 稳定 10 秒（总共 12 秒后）：退避回到 1 秒
+        l.sent(false, false, t0 + Duration::from_secs(12));
+        l.failed();
+        assert!(l.wants_reset(t0 + Duration::from_secs(12), QUEUE));
+        // 不到 1 秒不能再次请求（说明退避确实回到了 1 秒）
+        assert!(!l.wants_reset(t0 + Duration::from_millis(12900), QUEUE));
+        assert!(l.wants_reset(t0 + Duration::from_secs(13), QUEUE));
     }
 
     #[test]

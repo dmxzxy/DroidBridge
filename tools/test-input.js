@@ -49,8 +49,15 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
 
   await send('Runtime.enable');
   await send('Page.navigate', { url: 'http://127.0.0.1:8894/input.html?s=mview&lang=zh' });
-  await sleep(2600);
-  const rect = JSON.parse(await ev(`JSON.stringify((() => { const r = [...viewers.values()][0].canvas.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })())`));
+  // 等投屏窗口建好（固定等待在慢机器上偶发失败），最多 60 秒
+  let rect = null;
+  for (let i = 0; i < 240 && !rect; i++) {
+    await sleep(250);
+    const r = await ev(`(() => { const v = [...viewers.values()][0]; const c = v && v.canvas; if (!c || !c.isConnected) return ''; const b = c.getBoundingClientRect(); if (b.width < 100 || b.height < 100) return ''; return JSON.stringify({ x: b.left + b.width / 2, y: b.top + b.height / 2 }); })()`);
+    if (r && !String(r).startsWith('EXC') && r !== '') rect = JSON.parse(r);
+  }
+  if (!rect) { console.error('投屏窗口没有创建'); p.kill(); process.exit(4); }
+  await sleep(400);
 
   // 1. 真实鼠标点击画面
   await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });

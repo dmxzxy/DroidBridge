@@ -1658,11 +1658,16 @@ function pluginOverlayFit(v) {
 function pluginOverlayPaint(v) {
   const cv = v.pov;
   if (!cv) return;
-  pluginOverlayFit(v);
   const key = pluginDevId(v.host, v.dev.serial);
   const list = pluginOverlayMaps.get(key) || [];
+  // 没有覆盖层、上次也没有：不必量位置和清屏
+  const empty = !list.length;
+  if (empty && v.povEmpty) return;
+  v.povEmpty = empty;
+  pluginOverlayFit(v);
   const ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
+  if (empty) return;
   for (const item of list) {
     // size：插件声明的坐标空间（如设备分辨率），画面可能被缩小过（max_size）
     const sz = item.size;

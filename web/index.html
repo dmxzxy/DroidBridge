@@ -45,6 +45,7 @@
 <script src="js/devices.js"></script>
 <script src="js/peers.js"></script>
 <script src="js/viewer.js"></script>
+<script src="js/hotkeys.js"></script>
 <script src="js/logcat.js"></script>
 <script src="js/audio.js"></script>
 <script src="js/gallery.js"></script>
@@ -78,11 +79,14 @@ addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer && e.data
 addEventListener('beforeunload', () => { for (const v of viewers.values()) if (v.recording) v.stopRecord(); });
 
 (async function init() {
+  // 邀请码：必须在可能弹出授权框的第一次请求之前处理
+  await redeemInviteFromHash();
   try {
     INFO = await api('/api/info');
     document.title = 'DroidBridge · ' + INFO.name;
     setTitlebarVersion();
   } catch (e) { toast(t('无法连接 DroidBridge：') + e.message, { kind: 'bad', ms: 5000 }); }
+  await loadMe();
   if (!window.VideoDecoder || !isSecureContext) showNotice();
   await refreshAll();
   pluginsInit();
@@ -92,6 +96,8 @@ addEventListener('beforeunload', () => { for (const v of viewers.values()) if (v
     if (hst) openViewer(hst, (hst.devices || []).find(d => d.serial === serial) || { serial, model: '', state: 'device' });
   }
   setInterval(() => { if (!document.hidden) refreshAll(); }, 4000);
+  // 窗口在后台时也要处理连接请求（只轮询请求，不刷新整个界面）
+  setInterval(pollPairRequests, 4000);
   if (isLocalHost()) {
     checkUpdate();
     // 一直开着的窗口也能收到新版本提示：每 6 小时再检查一次

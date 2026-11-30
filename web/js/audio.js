@@ -51,7 +51,7 @@ class AudioOut {
   schedule(buf) {
     const now = this.ctx.currentTime;
     if (this.next < now + 0.02) this.next = now + 0.06;   // 欠载：留一点缓冲
-    else if (this.next > now + 0.4) return;               // 积压：丢弃以控制延迟
+    else if (this.next > now + 0.18) { this.next = now + 0.06; return; }   // 积压：丢掉这包，延迟拉回 60ms
     const src = this.ctx.createBufferSource();
     src.buffer = buf; src.connect(this.gain); src.start(this.next);
     this.next += buf.duration;

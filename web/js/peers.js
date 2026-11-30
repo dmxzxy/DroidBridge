@@ -9,7 +9,7 @@ function hostItems(r) {
     { icon: 'wifi', label: t('无线连接设备…'), fn: () => wirelessDialog(r) },
     { icon: 'refresh', label: t('刷新'), fn: async () => { await refreshHost(r); renderSide(); if (r.error) toast(r.error, { kind: 'bad', ms: 4000 }); } },
     { icon: 'edit', label: t('编辑'), fn: () => peerDialog(r) },
-    r.error ? null : { icon: 'lock', label: t('访问设置…'), fn: () => clientsDialog(r) },
+    r.error || (ME && !ME.manage) ? null : { icon: 'lock', label: t('访问设置…'), fn: () => clientsDialog(r) },
     { icon: 'download', label: t('通过 SSH 重新安装…'), fn: () => peerDialog(r, { install: true }) },
     { icon: 'copy', label: t('复制地址'), fn: () => copyText(r.addr) },
     '-',
@@ -96,7 +96,7 @@ function peerDialog(p, opts = {}) {
       toast(t('已添加 ') + res.name, { kind: 'ok' });
       refreshAll();
     } catch (e) {
-      if (e.body && e.body.need_pair) { dlg.close(); requestPeerAuth({ addr: f.addr, name: f.name }); }
+      if (e.body && (e.body.need_pair || e.body.code === 'need_pair')) { dlg.close(); requestPeerAuth({ addr: f.addr, name: f.name }); }
       else err.textContent = e.message;
     }
     adding = null; if (dlg.open) renderFound();
@@ -186,7 +186,7 @@ function peerDialog(p, opts = {}) {
       refreshAll();
     } catch (e) {
       ok.disabled = false; ok.textContent = label;
-      if (e.body && e.body.need_pair) {
+      if (e.body && (e.body.need_pair || e.body.code === 'need_pair')) {
         dlg.close();
         requestPeerAuth({ addr: addr.value, name: name.value, id: editing ? p.id : null });
         return;
@@ -456,6 +456,7 @@ function settingsDialog(tab) {
         ...(ips.length ? ips : ['—']).map((a, i) => row(i ? '' : t('地址'), h('span', { class: 'v mono' }, a), a === '—' ? null : ib('copy', t('复制'), () => copyText(a))))),
     ] },
     plugins: { icon: 'puzzle', label: t('插件'), build: () => [pluginSettingsPane()] },
+    hotkeys: { icon: 'keyboard', label: t('快捷键'), build: () => [hotkeySettingsPane()] },
   };
   let cur = typeof tab === 'string' && pages[tab] ? tab : pref.get('settab', 'general');
   if (!pages[cur]) cur = 'general';

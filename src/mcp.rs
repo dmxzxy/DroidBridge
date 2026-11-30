@@ -205,7 +205,7 @@ async fn plugin_device(st: &AppState, device: Option<&str>) -> Result<Option<Str
     }
 }
 
-async fn call(st: &AppState, name: &str, mut args: Value) -> Value {
+async fn call(st: &AppState, name: &str, mut args: Value, manage: bool) -> Value {
     let err = |msg: String| json!({"content": [{"type": "text", "text": msg}], "isError": true});
     if !args.is_object() {
         args = json!({});
@@ -247,16 +247,25 @@ async fn call(st: &AppState, name: &str, mut args: Value) -> Value {
     if !tools().as_array().unwrap().iter().any(|t| t["name"] == name) {
         return err(format!("Unknown tool: {name}"));
     }
+    // 传文件 / 安装工具用的是这台电脑上的路径：需要这台电脑的管理权限（本机、--token、管理级授权）
+    if needs_host_paths(name) && !manage {
+        return err(tr!("需要这台电脑的管理权限才能传文件 / 安装 APK", "Managing this computer is required to transfer files or install APKs"));
+    }
     let device = args.get("device").and_then(|v| v.as_str()).map(String::from);
     let (peer, serial) = match resolve(st, device.as_deref()).await {
         Ok(v) => v,
         Err(e) => return err(e),
     };
     args["serial"] = json!(serial);
-    if matches!(name, "install_apk" | "push_file" | "pull_file") {
+    if needs_host_paths(name) {
         return file_tool(st, peer, &serial, name, &args).await;
     }
     run_on(st, peer, name, &args).await
+}
+
+/// 需要这台电脑上路径的工具（安装 / 传文件）
+fn needs_host_paths(name: &str) -> bool {
+    matches!(name, "install_apk" | "push_file" | "pull_file")
 }
 
 /// 安装 / 传文件：文件在这台电脑上，由这里直接传给设备（远程设备经对方电脑转发）
@@ -317,7 +326,7 @@ async fn run_on(st: &AppState, peer: Option<String>, name: &str, args: &Value) -
     }
 }
 
-async fn rpc(st: &AppState, msg: &Value) -> Option<Value> {
+async fn rpc(st: &AppState, msg: &Value, manage: bool) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     // 通知（没有 id）不需要回复
@@ -340,7 +349,7 @@ async fn rpc(st: &AppState, msg: &Value) -> Option<Value> {
         "tools/call" => {
             let p = &msg["params"];
             let name = p["name"].as_str().unwrap_or("");
-            ok(call(st, name, p.get("arguments").cloned().unwrap_or(json!({}))).await)
+            ok(call(st, name, p.get("arguments").cloned().unwrap_or(json!({})), manage).await)
         }
         "resources/list" => ok(json!({"resources": []})),
         "prompts/list" => ok(json!({"prompts": []})),
@@ -348,20 +357,21 @@ async fn rpc(st: &AppState, msg: &Value) -> Option<Value> {
     })
 }
 
-pub async fn handle(State(st): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+pub async fn handle(State(st): State<Arc<AppState>>, ident: Option<axum::Extension<crate::access::Ident>>, body: axum::body::Bytes) -> Response {
+    let manage = ident.as_ref().is_some_and(|e| e.0.manage);
     let Ok(v) = serde_json::from_slice::<Value>(&body) else {
         return Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}})).into_response();
     };
     let reply = if let Some(batch) = v.as_array() {
         let mut out = Vec::new();
         for m in batch {
-            if let Some(r) = rpc(&st, m).await {
+            if let Some(r) = rpc(&st, m, manage).await {
                 out.push(r);
             }
         }
         (!out.is_empty()).then_some(Value::Array(out))
     } else {
-        rpc(&st, &v).await
+        rpc(&st, &v, manage).await
     };
     match reply {
         Some(r) => ([(header::CONTENT_TYPE, "application/json")], r.to_string()).into_response(),
@@ -377,6 +387,12 @@ pub async fn handle_get() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_path_tools_need_manage() {
+        assert!(needs_host_paths("install_apk") && needs_host_paths("push_file") && needs_host_paths("pull_file"));
+        assert!(!needs_host_paths("tap") && !needs_host_paths("list_devices") && !needs_host_paths("read_screen"));
+    }
 
     #[test]
     fn tool_schemas() {

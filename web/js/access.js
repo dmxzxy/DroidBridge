@@ -1,10 +1,47 @@
-// 授权：其他电脑 / 浏览器请求连接、批准请求、管理已授权的电脑
+// 授权：访问模式、其他电脑 / 浏览器请求连接、批准请求、管理已授权的电脑与邀请
 // 经典脚本，按 index.html 中的顺序加载，共享全局作用域。
 'use strict';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 /** 6 位验证码显示为 123 456 */
 const fmtCode = (c) => String(c || '').replace(/^(\d{3})(\d{3})$/, '$1 $2');
+
+/** 当前请求的身份与权限：{key, name, manage, local} */
+let ME = null;
+/** 暂时不处理的连接请求：key → {key, hst, q} */
+const pairDismissed = new Map();
+
+/** 这台浏览器 / 手机的默认设备名 */
+function defaultClientName() {
+  const ua = navigator.userAgent;
+  const guess = /iPhone|iPad/.test(ua) ? 'iPhone / iPad' : /Android/.test(ua) ? t('安卓手机') : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : t('浏览器');
+  return pref.get('client_name', t('{0} 上的浏览器', guess));
+}
+
+/** 读取当前身份与权限；旧版本没有这个接口时按本机推测，保持原来的行为 */
+async function loadMe() {
+  try { ME = await api('/api/me'); }
+  catch (e) { ME = { key: '', name: '', manage: e.status === 404 || isLocalHost(), local: isLocalHost() }; }
+  return ME;
+}
+
+/** 页面带 #invite=<code> 打开：先用邀请码换令牌，再正常启动 */
+async function redeemInviteFromHash() {
+  const m = (location.hash || '').match(/^#invite=([0-9a-f]+)$/i);
+  if (!m) return;
+  const code = m[1];
+  history.replaceState(null, '', location.pathname + location.search);
+  try {
+    const r = await fetch('/api/pair/redeem', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-lang': LANG },
+      body: JSON.stringify({ code, name: defaultClientName() }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || ('HTTP ' + r.status));
+    pref.set('token', body.token);
+    toast(t('已获得授权'), { kind: 'ok' });
+  } catch (e) { toast(e.message, { kind: 'bad', ms: 5000 }); }
+}
 
 /**
  * 等待对方批准的对话框。poll() 返回 {state, ...}：pending 继续等；其他状态结束。
@@ -41,16 +78,15 @@ function pairWaitDialog({ title, target, code, poll, cancel }) {
   });
 }
 
-/** 浏览器直接访问另一台电脑（如手机打开 https://IP:8731）：请求授权，返回令牌；取消返回 null */
-async function browserPairDialog() {
-  const ua = navigator.userAgent;
-  const guess = /iPhone|iPad/.test(ua) ? 'iPhone / iPad' : /Android/.test(ua) ? t('安卓手机') : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : t('浏览器');
-  const name = h('input', { class: 'input', value: pref.get('client_name', t('{0} 上的浏览器', guess)), autocomplete: 'off', required: true });
+/** 浏览器直接访问另一台电脑（如手机打开 https://IP:8731）：请求授权，返回令牌；取消返回 null。desc 说明为什么弹出来 */
+async function browserPairDialog(desc) {
+  const name = h('input', { class: 'input', value: pref.get('client_name', defaultClientName()), autocomplete: 'off', required: true });
   const err = h('div', { class: 'dlg-err' });
   let mode = null; // 'pair' | 'token' | null
   const tokenLink = h('button', { class: 'linkbtn', type: 'button', onclick: () => { mode = 'token'; dlg.close(); } }, t('已有访问令牌？'));
   const dlg = dialog({
     title: t('需要授权'),
+    desc: desc || null,
     body: [field(t('本设备名称'), name), h('div', {}, tokenLink), err],
     actions: [h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, t('取消')), h('button', { class: 'btn primary', type: 'submit' }, t('请求连接'))],
     onsubmit: () => { mode = 'pair'; dlg.close(); },
@@ -104,7 +140,7 @@ let pairShown = null;
 let pairPolling = false;
 
 async function pollPairRequests() {
-  if (pairPolling) return;
+  if (pairPolling || !ME || !ME.manage) return;
   pairPolling = true;
   try {
     const live = new Set();
@@ -112,18 +148,38 @@ async function pollPairRequests() {
     await Promise.all(targets.map(async hst => {
       let r;
       try { r = await api('/api/pair/pending?peer=' + encodeURIComponent(hst.id)); }
-      catch (e) { if (hst.remote && /404|405|non-JSON|非 JSON/.test(e.message)) hst.noPair = true; return; }
+      catch (e) {
+        // 对方只让有管理权限的请求看请求列表，旧版本则没有这个接口：都不再轮询
+        const code = e.body && e.body.code;
+        if (hst.remote && (code === 'manage_required' || /404|405|non-JSON|非 JSON/.test(e.message))) hst.noPair = true;
+        return;
+      }
       for (const q of r.list || []) {
         const key = hst.id + '|' + q.id;
         live.add(key);
-        if ((!pairShown || pairShown.key !== key) && !pairQueue.some(x => x.key === key)) pairQueue.push({ key, hst, q });
+        if (pairDismissed.has(key) || (pairShown && pairShown.key === key) || pairQueue.some(x => x.key === key)) continue;
+        pairQueue.push({ key, hst, q });
+        if (document.hidden) notifyPairRequest(q);
       }
     }));
     // 已在别处处理或过期的请求
     for (let i = pairQueue.length - 1; i >= 0; i--) if (!live.has(pairQueue[i].key)) pairQueue.splice(i, 1);
+    for (const k of [...pairDismissed.keys()]) if (!live.has(k)) pairDismissed.delete(k);
     if (pairShown && !live.has(pairShown.key)) pairShown.dlg.close();
+    updatePairDot();
     showNextPair();
   } finally { pairPolling = false; }
+}
+
+/** 窗口在后台时提醒有新请求：桌面版让窗口出来，浏览器发一条系统通知 */
+function notifyPairRequest(q) {
+  if (window.ipc && window.__DB_CHROME) {
+    try { window.ipc.postMessage('attention'); } catch {}
+    return;
+  }
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    try { new Notification(t('连接请求'), { body: q.name }); } catch {}
+  }
 }
 
 function showNextPair() {
@@ -132,23 +188,79 @@ function showNextPair() {
   const { hst, q } = item;
   const local = !hst.remote;
   const target = local ? t('本机') : t('「{0}」', hst.name);
-  const decide = async (allow) => {
+  let decided = false;
+  const manageBox = h('input', { type: 'checkbox' });
+  const decide = async (allow, block) => {
+    decided = true;
+    pairDismissed.delete(item.key);
+    const body = block ? { allow: false, block: true } : { allow, manage: allow && manageBox.checked };
     try {
-      await api('/api/pair/pending/' + encodeURIComponent(q.id) + '?peer=' + encodeURIComponent(hst.id), { method: 'POST', body: JSON.stringify({ allow }) });
+      await api('/api/pair/pending/' + encodeURIComponent(q.id) + '?peer=' + encodeURIComponent(hst.id), { method: 'POST', body: JSON.stringify(body) });
       if (allow) toast(t('已允许「{0}」连接{1}', q.name, target), { kind: 'ok' });
+      else if (block) toast(t('已拒绝，不再提示'), { kind: 'ok' });
     } catch (e) { toast(e.message, { kind: 'bad', ms: 5000 }); }
     dlg.close();
+    finish();
   };
   const dlg = dialog({
     title: t('连接请求'),
     desc: t('{0}（{1}）想连接{2}，请核对验证码', q.name, q.ip, target),
-    body: [h('div', { class: 'pair-code' }, fmtCode(q.code))],
+    body: [h('div', { class: 'pair-code' }, fmtCode(q.code)),
+      h('label', { class: 'check' }, manageBox, h('span', {}, t('允许管理这台电脑')))],
     actions: [h('button', { class: 'btn', type: 'button', onclick: () => decide(false) }, t('拒绝')),
+      h('button', { class: 'linkbtn', type: 'button', onclick: () => decide(false, true) }, t('不再提示')),
       h('button', { class: 'btn primary', type: 'button', onclick: () => decide(true) }, t('允许'))],
   });
-  // Esc 关闭只是暂不处理，请求仍在，下次刷新会再弹出
+  // Esc 关闭只是暂时不处理：记住它，设置按钮上留一个小点，点开再看
   pairShown = { key: item.key, dlg };
-  dlg.addEventListener('close', () => { pairShown = null; setTimeout(showNextPair, 300); });
+  // 收尾只做一次；Esc 在有些浏览器里只发 cancel，两种结束方式都要处理
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    pairShown = null;
+    if (!decided) pairDismissed.set(item.key, item);
+    updatePairDot();
+    setTimeout(() => { pollPairRequests(); showNextPair(); }, 300);
+  };
+  dlg.addEventListener('cancel', finish);
+  dlg.addEventListener('close', finish);
+}
+
+/** 设置按钮上的小点：有暂时没处理的连接请求；点按钮重新打开 */
+function updatePairDot() {
+  const on = pairDismissed.size > 0;
+  for (const id of ['gear', 'mGear', 'tbGear']) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    let dot = btn.querySelector('.pair-dot');
+    if (on && !dot) {
+      btn.style.position = 'relative';
+      btn.append(h('span', { class: 'pair-dot', style: 'position:absolute;inset-inline-end:4px;top:4px;width:7px;height:7px;border-radius:50%;background:var(--accent);pointer-events:none' }));
+      btn.title = t('有等待处理的连接请求');
+    } else if (!on && dot) {
+      dot.remove();
+      btn.title = t('设置');
+    }
+    if (!btn.dataset.pairHook) {
+      btn.dataset.pairHook = '1';
+      btn.addEventListener('click', (e) => {
+        if (!pairDismissed.size) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        reopenDismissedPairs();
+      }, true);
+    }
+  }
+}
+
+/** 重新打开暂时忽略的请求 */
+function reopenDismissedPairs() {
+  const items = [...pairDismissed.values()];
+  pairDismissed.clear();
+  updatePairDot();
+  for (const it of items.reverse()) if (!pairQueue.some(x => x.key === it.key)) pairQueue.unshift(it);
+  showNextPair();
 }
 
 // ---------------- 已授权的电脑 ----------------
@@ -168,24 +280,49 @@ function clientsDialog(hst) {
       const r = await api('/api/clients' + peerQ);
       const items = r.list || [];
       list.replaceChildren(...(items.length ? items.map(c => h('div', { class: 'cl' },
-        h('div', { class: 't' }, h('b', {}, c.name), h('small', {}, [c.addr, fmtWhen(c.last_seen)].filter(Boolean).join(' · '))),
+        h('div', { class: 't' },
+          h('b', { title: t('双击改名'), ondblclick: () => rename(c) }, c.name,
+            ME && ME.key === 'c:' + c.id ? h('span', { class: 'meta-tag' }, t('本设备')) : null),
+          h('small', {}, [c.addr, fmtWhen(c.last_seen)].filter(Boolean).join(' · '))),
+        roleSelect(c),
         h('button', { class: 'btn sm danger', type: 'button', onclick: () => revoke(c) }, t('撤销'))))
         : [h('div', { class: 'empty' }, t('还没有授权任何电脑或浏览器'))]));
     } catch (e) { list.replaceChildren(h('div', { class: 'empty' }, e.message)); }
+  }
+  async function rename(c) {
+    const v = await promptDialog(t('重命名'), c.addr || null, { value: c.name, okText: t('保存') });
+    if (v === null || !v.trim() || v.trim() === c.name) return;
+    try { await api('/api/clients/' + encodeURIComponent(c.id) + peerQ, { method: 'PATCH', body: JSON.stringify({ name: v.trim() }) }); }
+    catch (e) { toast(e.message, { kind: 'bad', ms: 5000 }); }
+    load();
+  }
+  /** 权限：使用 / 管理 */
+  function roleSelect(c) {
+    const s = h('select', { class: 'select', 'aria-label': t('权限等级'), style: 'width:86px;height:26px;flex:none;font-size:12px' },
+      h('option', { value: 'use' }, t('使用')), h('option', { value: 'manage' }, t('管理')));
+    s.value = c.role === 'manage' ? 'manage' : 'use';
+    s.title = s.value === 'manage' ? t('可以使用和管理这台电脑') : t('可以使用设备');
+    s.onchange = async () => {
+      s.title = s.value === 'manage' ? t('可以使用和管理这台电脑') : t('可以使用设备');
+      try { await api('/api/clients/' + encodeURIComponent(c.id) + peerQ, { method: 'PATCH', body: JSON.stringify({ role: s.value }) }); }
+      catch (e) { s.value = c.role === 'manage' ? 'manage' : 'use'; toast(e.message, { kind: 'bad', ms: 5000 }); }
+    };
+    return s;
   }
   async function revoke(c) {
     if (!await confirmDialog(t('撤销授权'), t('「{0}」将不能再访问{1}，需要重新请求授权。', c.name, local ? t('本机') : t('「{0}」', hst.name)), t('撤销'), true)) return;
     try { await api('/api/clients/' + encodeURIComponent(c.id) + peerQ, { method: 'DELETE' }); toast(t('已撤销'), { kind: 'ok' }); } catch (e) { toast(e.message, { kind: 'bad' }); }
     load();
   }
-  const gen = local && isLocalHost() ? h('button', { class: 'btn', type: 'button', onclick: issueTokenDialog }, t('生成访问令牌…')) : null;
-  // 远程电脑：访问开关放在授权列表上面（SSH 安装、没有界面的电脑只能在这里改）
+  const canManage = !ME || ME.manage;
+  const gen = local && isLocalHost() && canManage ? h('button', { class: 'btn', type: 'button', onclick: issueTokenDialog }, t('生成访问令牌…')) : null;
+  const inv = local && canManage ? h('button', { class: 'btn', type: 'button', onclick: inviteDialog }, t('邀请设备…')) : null;
   const row = (label, ...right) => h('div', { class: 'set-r' }, h('span', { class: 'k' }, label), ...right);
   const top = local ? [] : [h('div', { class: 'set-c' }, accessRows(row, hst)), h('div', { class: 'set-t' }, t('授权的电脑和浏览器'))];
   const dlg = dialog({
     title: local ? t('已授权的电脑和浏览器') : t('「{0}」的访问设置', hst.name),
-    body: [...top, list], cls: 'clients',
-    actions: [gen, h('span', { class: 'grow' }), h('button', { class: 'btn primary', type: 'button', onclick: () => dlg.close() }, t('完成'))],
+    body: [...(canManage ? top : []), list], cls: 'clients',
+    actions: [gen, inv, h('span', { class: 'grow' }), h('button', { class: 'btn primary', type: 'button', onclick: () => dlg.close() }, t('完成'))],
   });
   load();
 }
@@ -206,37 +343,87 @@ async function issueTokenDialog() {
   });
 }
 
-/** “可被发现”“无需授权”两个开关。hst 为空表示本机；远程电脑经 ?peer= 转发（没有界面的电脑也能在这里改） */
+/** 邀请设备：显示二维码，对方扫码后直接得到“使用”权限；关闭时撤销邀请码 */
+async function inviteDialog() {
+  let inv;
+  try { inv = await api('/api/pair/invite', { method: 'POST', body: '{}' }); }
+  catch (e) { toast(e.message, { kind: 'bad', ms: 5000 }); return; }
+  let base = new Set();
+  try { base = new Set(((await api('/api/clients')).list || []).map(c => c.id)); } catch {}
+  const qr = h('div', { class: 'qrbox', html: inv.svg || '' });
+  let left = Math.max(0, inv.expires_in || 300);
+  const state = h('div', { class: 'qrstate' }, t('{0} 秒后失效', left));
+  const tick = setInterval(() => {
+    if (!dlg.open) { cleanup(); return; }
+    left--;
+    if (left <= 0) { clearInterval(tick); state.textContent = t('邀请码已失效'); state.className = 'qrstate err'; }
+    else state.textContent = t('{0} 秒后失效', left);
+  }, 1000);
+  let poll = setInterval(async () => {
+    if (left <= 0) return;
+    let r;
+    try { r = await api('/api/clients'); } catch { return; }
+    const added = (r.list || []).find(c => !base.has(c.id));
+    if (added) { stop(); dlg.close(); toast(t('已授权 {0}', added.name), { kind: 'ok' }); }
+  }, 2000);
+  const stop = () => { clearInterval(tick); clearInterval(poll); };
+  // 关闭只撤销一次；有的情况下只发 cancel 不发 close，两种都处理，tick 里再兜底
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    stop();
+    api('/api/pair/invite/' + encodeURIComponent(inv.code), { method: 'DELETE' }).catch(() => {});
+  };
+  const dlg = dialog({
+    title: t('邀请设备'),
+    body: [qr, state],
+    actions: [h('button', { class: 'btn', type: 'button', onclick: () => copyText(inv.url) }, t('复制链接')),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => dlg.close() }, t('完成'))],
+  });
+  dlg.addEventListener('cancel', cleanup);
+  dlg.addEventListener('close', cleanup);
+}
+
+/** “谁可以连接”“允许被发现”。hst 为空表示本机；远程电脑经 ?peer= 转发（没有界面的电脑也能在这里改） */
 function accessRows(row, hst) {
   const remote = !!(hst && hst.remote);
   const peerQ = '?peer=' + encodeURIComponent(remote ? hst.id : 'local');
   const mk = () => { const i = h('input', { type: 'checkbox', disabled: true }); return [i, h('label', { class: 'switch' }, i, h('i'))]; };
   const [disc, discSw] = mk();
-  const [open, openSw] = mk();
+  const MODES = [['local', t('仅本机')], ['approve', t('需要我批准')], ['open', t('局域网内任何人')]];
+  const mode = h('select', { class: 'select', 'aria-label': t('谁可以连接') }, MODES.map(([v, l]) => h('option', { value: v }, l)));
+  let cur = 'approve';
   const show = (a) => {
+    cur = a.mode || 'approve';
+    mode.value = cur;
+    mode.disabled = !!a.mode_forced;
+    mode.title = a.mode_forced ? t('已用 --open 打开') : '';
     disc.checked = a.discoverable && a.discovery; disc.disabled = !a.discovery;
     discSw.title = a.discovery ? '' : t('已用 --no-discovery 关闭');
-    open.checked = !!a.open; open.disabled = !!a.open_forced;
-    openSw.title = a.open_forced ? t('已用 --open 打开') : t('局域网内任何人都能控制它的设备');
   };
-  const put = async (body, sw) => {
+  const put = async (body, revert) => {
     try { show(await api('/api/access' + peerQ, { method: 'PUT', body: JSON.stringify(body) })); }
-    catch (e) { sw.checked = !sw.checked; toast(e.message, { kind: 'bad', ms: 5000 }); }
+    catch (e) { revert(); toast(e.message, { kind: 'bad', ms: 5000 }); }
   };
   api('/api/access' + peerQ).then(show).catch(() => {});
-  disc.onchange = () => put({ discoverable: disc.checked }, disc);
-  open.onchange = async () => {
-    if (open.checked && !await confirmDialog(t('无需授权即可访问'), t('局域网内任何人都能控制它的设备'), t('打开'), true)) { open.checked = false; return; }
-    put({ open: open.checked }, open);
+  disc.onchange = () => put({ discoverable: disc.checked }, () => { disc.checked = !disc.checked; });
+  mode.onchange = async () => {
+    const v = mode.value;
+    if (v === 'open' && !await confirmDialog(t('无需授权即可访问'), t('局域网内任何人都能控制它的设备'), t('打开'), true)) { mode.value = cur; return; }
+    // 远程电脑改成“仅本机”后，本机就改不回来了
+    if (v === 'local' && remote && !await confirmDialog(t('只允许本机访问'), t('之后只能在那台电脑上改回来'), t('确定'), true)) { mode.value = cur; return; }
+    put({ mode: v }, () => { mode.value = cur; });
   };
   return [
+    row(t('谁可以连接'), mode),
     row(remote ? t('允许局域网内的电脑发现它') : t('允许局域网内的电脑发现本机'), discSw),
-    row(t('无需授权即可访问'), openSw),
   ];
 }
 
-/** 设置里的“安全”分组 */
+/** 设置里的“安全”分组：没有管理权限时不显示 */
 function securityGroup(group, row) {
+  if (ME && !ME.manage) return null;
   return group(t('安全'),
     ...accessRows(row, null),
     row(t('已授权的电脑和浏览器'), h('button', { class: 'btn sm', type: 'button', onclick: () => clientsDialog(null) }, t('管理…'))));

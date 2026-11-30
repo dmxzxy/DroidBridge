@@ -89,6 +89,7 @@ const SOURCES: &[(&str, &[u8])] = &[
     src!("web/js/devices.js"),
     src!("web/js/peers.js"),
     src!("web/js/viewer.js"),
+    src!("web/js/hotkeys.js"),
     src!("web/js/logcat.js"),
     src!("web/js/audio.js"),
     src!("web/js/gallery.js"),
@@ -1070,5 +1071,35 @@ mod tests {
         }
         check_dir(root, &root.join("src"), &listed);
         check_dir(root, &root.join("web"), &listed);
+    }
+
+    /// 每个网页脚本都必须同时出现在 index.html、lib.rs 的资源表和 remote.rs 的源码清单里
+    #[test]
+    fn web_scripts_registered_everywhere() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let index = std::fs::read_to_string(root.join("web").join("index.html")).expect("读取 web/index.html");
+        let mut files: Vec<String> = std::fs::read_dir(root.join("web").join("js"))
+            .expect("读取 web/js")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".js"))
+            .collect();
+        files.sort();
+        assert!(files.len() > 10, "web/js 里没有找到脚本：{files:?}");
+        let mut missing = Vec::new();
+        for name in files {
+            let rel = format!("js/{name}");
+            if !index.contains(&rel) {
+                missing.push(format!("web/index.html 缺少 {rel}"));
+            }
+            if !crate::ASSETS.iter().any(|(p, _, _)| *p == rel) {
+                missing.push(format!("src/lib.rs 的 ASSETS 缺少 {rel}"));
+            }
+            let src = format!("web/{rel}");
+            if !SOURCES.iter().any(|(p, _)| *p == src) {
+                missing.push(format!("src/remote.rs 的 SOURCES 缺少 {src}"));
+            }
+        }
+        assert!(missing.is_empty(), "{}", missing.join("；"));
     }
 }

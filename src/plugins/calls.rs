@@ -1147,7 +1147,6 @@ async fn install_apk(app: &AppState, path: &str, serial: &str, p: &Value) -> Res
     let replace = p.get("replace").and_then(|v| v.as_bool()).unwrap_or(true);
     let grant = p.get("grant").and_then(|v| v.as_bool()).unwrap_or(false);
     let downgrade = p.get("downgrade").and_then(|v| v.as_bool()).unwrap_or(false);
-    let before = shell_out(app, serial, "pm list packages -3", Duration::from_secs(60)).await.map(|(o, _)| o).unwrap_or_default();
     let mut args: Vec<&str> = vec!["-s", serial, "install"];
     if replace {
         args.push("-r");
@@ -1159,12 +1158,13 @@ async fn install_apk(app: &AppState, path: &str, serial: &str, p: &Value) -> Res
         args.push("-d");
     }
     args.push(path);
-    adb::run_timeout(&app.cfg.adb, &args, Duration::from_secs(900)).await.map_err(|e| {
-        let path = path.to_string();
-        tr!("安装 {path} 失败：{e}", "Failed to install {path}: {e}")
-    })?;
-    let after = shell_out(app, serial, "pm list packages -3", Duration::from_secs(60)).await.map(|(o, _)| o).unwrap_or_default();
-    Ok(new_packages(&before, &after).first().cloned())
+    install_new_package(app, serial, || async {
+        adb::run_timeout(&app.cfg.adb, &args, Duration::from_secs(900)).await.map(|_| ()).map_err(|e| {
+            let path = path.to_string();
+            tr!("安装 {path} 失败：{e}", "Failed to install {path}: {e}")
+        })
+    })
+    .await
 }
 // ---------------------------------------------------------------- logwatch
 

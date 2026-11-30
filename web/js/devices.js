@@ -124,8 +124,8 @@ async function refreshHost(hst) {
   }, () => {});
   // 谁连着这台电脑：旧版本没有这个接口时为 null（不显示）
   const presence = api('/api/presence?peer=' + encodeURIComponent(hst.id)).then(r => { hst.presence = (r && r.list) || []; }, () => { hst.presence = null; });
-  try { hst.devices = await api('/api/devices?peer=' + encodeURIComponent(hst.id)); hst.error = null; }
-  catch (e) { hst.error = e.message; hst.devices = []; }
+  try { hst.devices = await api('/api/devices?peer=' + encodeURIComponent(hst.id)); hst.error = null; hst.errCode = null; }
+  catch (e) { hst.error = e.message; hst.errCode = (e.body && (e.body.peer_code || e.body.code)) || null; hst.devices = []; }
   hst.loaded = true;
   // 远程电脑的版本信息：每 60 秒取一次，用于显示“可更新”
   if (hst.remote && !hst.error && (!hst.infoAt || Date.now() - hst.infoAt > 60000)) {
@@ -227,8 +227,11 @@ function findViewer(hst, dev) {
   return null;
 }
 
-/** 远程电脑的错误是否表示“未授权本机 / 令牌错误” */
-const needsAuth = (msg) => /授权|令牌|token|authoriz/i.test(msg || '');
+/** 授权相关的错误码；旧版本没有错误码时才看文字 */
+const AUTH_ERROR_CODES = new Set(['peer_unauthorized', 'need_pair', 'token_invalid', 'local_only']);
+
+/** 远程电脑的错误是否表示“未授权本机 / 令牌错误 / 只允许本机” */
+const needsAuth = (msg, code) => code ? AUTH_ERROR_CODES.has(code) : /授权|令牌|token|authoriz/i.test(msg || '');
 
 /** 设备行悬停提示：备注 + 型号 + 连接方式 + 序列号 */
 function devTip(d) {
@@ -253,9 +256,15 @@ function devMatches(hst, d) {
 function devRows(hst, emptyEl) {
   if (!hst.loaded) return [h('div', { class: 'empty' }, t('正在读取…'))];
   // 详细错误放在标题行的提示里，这里只给出处理入口
-  if (hst.error && hst.remote && needsAuth(hst.error)) return [h('div', { class: 'empty' },
-    h('button', { class: 'linkbtn', type: 'button', onclick: () => requestPeerAuth({ id: hst.id, addr: hst.addr, name: hst.name }) }, t('请求授权')),
-    ' · ', h('button', { class: 'linkbtn', type: 'button', onclick: () => peerDialog(hst) }, t('填写令牌')))];
+  if (hst.error && hst.remote && needsAuth(hst.error, hst.errCode)) {
+    // 令牌被对方撤销：重新请求授权；对方只允许本机访问：没有可用的入口
+    if (hst.errCode === 'token_invalid') return [h('div', { class: 'empty' },
+      h('button', { class: 'linkbtn', type: 'button', onclick: () => requestPeerAuth({ id: hst.id, addr: hst.addr, name: hst.name }) }, t('授权已失效 · 重新请求授权')))];
+    if (hst.errCode === 'local_only') return [h('div', { class: 'empty' }, t('对方只允许本机访问'))];
+    return [h('div', { class: 'empty' },
+      h('button', { class: 'linkbtn', type: 'button', onclick: () => requestPeerAuth({ id: hst.id, addr: hst.addr, name: hst.name }) }, t('请求授权')),
+      ' · ', h('button', { class: 'linkbtn', type: 'button', onclick: () => peerDialog(hst) }, t('填写令牌')))];
+  }
   if (hst.error) return [h('div', { class: 'empty' },
     h('button', { class: 'linkbtn', type: 'button', onclick: async () => { await refreshHost(hst); renderSide(); if (hst.error) toast(hst.error, { kind: 'bad', ms: 5000 }); } }, t('重试')),
     hst.remote ? [' · ', h('button', { class: 'linkbtn', type: 'button', onclick: () => peerDialog(hst) }, t('编辑'))] : null)];
@@ -312,6 +321,7 @@ function deviceMenu(anchor, hst, dev) {
   ]);
 }
 
+let sideHTML = '';
 function renderSide() {
   // 有展开的菜单时先不刷新（菜单可能挂在设备行上，刷新会让它指向旧元素），关闭菜单后再补上
   if (openMenu) { renderPending = true; return; }
@@ -321,7 +331,13 @@ function renderSide() {
   const out = [];
   if (local) out.push(hostGroup(local, h('div', { class: 'empty' }, t('未检测到设备 · '), h('a', { href: '#', onclick: e => { e.preventDefault(); helpDialog(); } }, t('如何连接')))));
   for (const r of remotes) out.push(hostGroup(r, h('div', { class: 'empty' }, t('没有设备'))));
-  $('#lists').replaceChildren(...out);
+  // 内容没变就不重建：定时刷新不再打断悬停、点击和展开状态
+  const box = h('div');
+  box.replaceChildren(...out);
+  if (box.innerHTML !== sideHTML) {
+    sideHTML = box.innerHTML;
+    $('#lists').replaceChildren(...[...box.childNodes]);
+  }
   renderSideFoot();
   const total = [...hosts.values()].reduce((n, x) => n + (x.devices || []).length, 0);
   $('#sideSearch').hidden = total < SIDE_SEARCH_MIN && !sideQuery;
