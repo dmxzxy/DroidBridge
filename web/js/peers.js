@@ -419,6 +419,13 @@ function settingsDialog(tab) {
       } catch (e) { toast(e.message, { kind: 'bad', ms: 4000 }); }
     }),
   ] : [];
+  // 截屏后自动复制到剪贴板：本机走系统剪贴板，远程浏览器需要 HTTPS
+  const shotCopy = sw('shotcopy', '0');
+  const shotCopyRow = row(t('截屏后复制到剪贴板'), shotCopy);
+  if (!canCopyMedia({ kind: 'shot' })) {
+    shotCopy.querySelector('input').disabled = true;
+    shotCopyRow.title = t('需要 HTTPS，或在本机浏览器里打开');
+  }
 
   const ips = INFO ? (INFO.ips || []).map(ip => `${ip}:${INFO.port}`) : [];
   const mcpUrl = /^https?:$/.test(location.protocol) && !isLocalHost() ? `${location.protocol}//${location.host}/mcp` : `http://127.0.0.1:${INFO ? INFO.port : 8730}/mcp`;
@@ -435,6 +442,7 @@ function settingsDialog(tab) {
         row(LANG === 'zh' ? req('语言', 'Language') : req('Language', '语言'), lang),
         row(LANG === 'zh' ? req('外观', 'Appearance') : req('Appearance', '外观'), theme),
         row(t('截图保存位置'), dirEl, ...dirTools),
+        shotCopyRow,
         closePrefRow(row)),
       note,
     ] },

@@ -14,7 +14,7 @@ function canCopyMedia(item) {
   return item.kind === 'shot' && isSecureContext && !!(navigator.clipboard && navigator.clipboard.write) && typeof ClipboardItem !== 'undefined';
 }
 
-async function copyMedia(item) {
+async function copyMedia(item, quiet) {
   try {
     if (isLocalHost()) {
       await api('/api/media/copy?name=' + encodeURIComponent(item.name), { method: 'POST', body: '{}' });
@@ -24,8 +24,10 @@ async function copyMedia(item) {
         .then(b => b.type === 'image/png' ? b : new Blob([b], { type: 'image/png' }));
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
     }
-    toast(t('已复制，可直接粘贴发送'), { kind: 'ok' });
+    if (!quiet) toast(t('已复制，可直接粘贴发送'), { kind: 'ok' });
+    return true;
   } catch (e) { toast(t('复制失败：') + e.message, { kind: 'bad', ms: 4000 }); }
+  return false;
 }
 
 // 相册入口上的“有新内容”小点，打开相册后消失
@@ -54,11 +56,12 @@ function galleryFly(blob, from) {
 }
 
 // 截图 / 录屏完成后的提示：带“复制”“查看”按钮；from/blob 给出时播放飞入相册的动画
-function galleryHint(item, from, blob) {
+async function galleryHint(item, from, blob) {
   galleryMarkNew(true);
   galleryFly(blob, from);
-  const msg = item.kind === 'rec' ? t('录屏已保存') : t('已保存到相册');
-  toast(msg, { kind: 'ok', sticky: true });
+  // 设置里开了“截屏后复制到剪贴板”：保存后直接复制，剪贴板里只留最新这一张
+  const copied = item.kind === 'shot' && pref.get('shotcopy', '0') === '1' && canCopyMedia(item) && await copyMedia(item, true);
+  toast(item.kind === 'rec' ? t('录屏已保存') : copied ? t('已截图并复制到剪贴板') : t('已保存到相册'), { kind: 'ok', sticky: true });
   const el = $('#toasts').lastElementChild;
   if (el) {
     if (canCopyMedia(item)) el.append(h('button', { class: 'linkbtn', type: 'button', onclick: () => { el.remove(); copyMedia(item); } }, t('复制')));

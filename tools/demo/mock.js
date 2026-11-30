@@ -58,6 +58,16 @@
       SHOTS.forEach((s, i) => { if (!s.url) s.url = thumb(i, s.device); });
       return json({ dir: 'C:\\DroidBridge\\data\\media', items: SHOTS });
     }
+    // 截图保存与复制到系统剪贴板（界面测试用）
+    if (u.pathname === '/api/media/shot') {
+      const item = { name: 'Shot_' + Date.now() + '.png', kind: 'shot', device: u.searchParams.get('device') || 'Pixel 7', size: 1000, time: Math.floor(Date.now() / 1000), url: null };
+      SHOTS.unshift(item);
+      return json(item);
+    }
+    if (u.pathname === '/api/media/copy') {
+      (window.__copies = window.__copies || []).push(u.searchParams.get('name'));
+      return json({ ok: true });
+    }
     if (u.pathname === '/api/apps') return json({ named: true, apps: APPS() });
     if (u.pathname === '/api/apps/action') return json({ ok: true, msg: LANG === 'en' ? 'Done' : '完成' });
     if (u.pathname === '/api/files/preview') {

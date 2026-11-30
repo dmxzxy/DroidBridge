@@ -101,6 +101,22 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   ts = JSON.parse(await toasts());
   check('间隔足够后再次提示', ts.length === 2 && ts.some(x => x.includes('小林')), JSON.stringify(ts));
 
+  // 6. 设置“截屏后复制到剪贴板”：关着时只保存；开着时保存后自动复制（本机走 /api/media/copy），提示文字不同
+  const shot = async () => {
+    await ev(`document.querySelector('#toasts').replaceChildren(); [...viewers.values()][0].screenshot(); 1`);
+    for (let i = 0; i < 20 && !(await ev(`document.querySelector('#toasts .toast')`)); i++) await sleep(150);
+    await sleep(300);
+    return JSON.stringify([JSON.parse(await toasts()), JSON.parse(await ev(`JSON.stringify(window.__copies || [])`))]);
+  };
+  await ev(`pref.set('shotcopy', '0'); 1`);
+  let s = JSON.parse(await shot());
+  check('截屏（设置关闭）：只保存到相册', s[0].length === 1 && s[0][0].includes('已保存到相册') && s[1].length === 0, JSON.stringify(s));
+  await ev(`pref.set('shotcopy', '1'); 1`);
+  s = JSON.parse(await shot());
+  check('截屏（设置打开）：保存后自动复制到剪贴板', s[0].length === 1 && s[0][0].includes('已截图并复制到剪贴板') && s[1].length === 1 && s[1][0].startsWith('Shot_'), JSON.stringify(s));
+  check('设置页里有“截屏后复制到剪贴板”开关', (await ev(`(() => { settingsDialog(); const i = [...document.querySelectorAll('.set-r')].find(r => r.textContent.includes('截屏后复制到剪贴板'))?.querySelector('input'); const on = !!i && i.checked && !i.disabled; document.querySelector('dialog.settings').close(); return on; })()`)) === true);
+  await ev(`pref.set('shotcopy', '0'); 1`);
+
   // 7. 侧栏电脑标题行：连着这台电脑的其他人
   const ppl = await ev(`(() => { const b = document.querySelector('.host.local .ppl'); return b ? JSON.stringify({ n: b.textContent.trim(), title: b.title }) : ''; })()`);
   const pp = ppl ? JSON.parse(ppl) : null;
