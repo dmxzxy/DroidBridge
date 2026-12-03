@@ -117,6 +117,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('设置页里有“截屏后复制到剪贴板”开关', (await ev(`(() => { settingsDialog(); const i = [...document.querySelectorAll('.set-r')].find(r => r.textContent.includes('截屏后复制到剪贴板'))?.querySelector('input'); const on = !!i && i.checked && !i.disabled; document.querySelector('dialog.settings').close(); return on; })()`)) === true);
   await ev(`pref.set('shotcopy', '0'); 1`);
 
+  await ev(`window.__keys = []; document.addEventListener('keydown', e => window.__keys.push({ key: e.key, ctrl: e.ctrlKey, shift: e.shiftKey, t: e.target.tagName + '.' + e.target.className, def: e.defaultPrevented }), true); 1`);
   // 6b. 快捷键：投屏有焦点时 Ctrl+Shift+S 截屏（按键不发给手机）；设置里点一下按键再按组合键即可改
   const key = async (k, code, vk, mods) => {
     await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: k, code, windowsVirtualKeyCode: vk, modifiers: mods });
@@ -129,6 +130,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   const shotsBefore = await ev(`window.__shots || 0`);
   await key('S', 'KeyS', 83, 10);
   await sleep(600);
+  const kdbg = await ev(`JSON.stringify({ active: document.activeElement && (document.activeElement.tagName + '.' + document.activeElement.className), hasFocus: document.hasFocus(), hidden: document.hidden, hoverNone: matchMedia('(hover: none)').matches, at: (() => { const e = document.elementFromPoint(${box.x}, ${box.y}); return e && (e.tagName + '.' + e.className); })(), rect: JSON.stringify([...viewers.values()][0].canvas.getBoundingClientRect()), w: innerWidth + 'x' + innerHeight, ime: (() => { const i = [...viewers.values()][0].ime; const r = i.getBoundingClientRect(); return JSON.stringify({ d: getComputedStyle(i).display, vis: getComputedStyle(i).visibility, w: r.width, h: r.height, ti: i.tabIndex }); })(), keys: window.__keys, hotkeys: JSON.stringify(hotkeys().map(a => a.id + '=' + a.key)) })`); console.log('DBG ' + kdbg);
   const hk = JSON.parse(await ev(`JSON.stringify({ shots: (window.__shots || 0) - ${shotsBefore}, sent: [...viewers.values()][0].ws.sent.filter(s => !String(s).includes('"touch"')).length })`));
   check('Ctrl+Shift+S 截屏，按键不发给手机', hk.shots === 1 && hk.sent === 0, JSON.stringify(hk));
   const hkOpen = JSON.parse(await ev(`(() => { settingsDialog('hotkeys'); const rows = [...document.querySelectorAll('.set-page .set-r')]; rows.find(r => r.textContent.includes('下拉通知栏')).querySelector('.keys').click(); return JSON.stringify({ rows: rows.length, want: HOTKEYS.length, rec: (document.querySelector('.keys.rec') || {}).textContent || '' }); })()`));
@@ -143,6 +145,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('投屏里按 Ctrl+Shift+K 发出下拉通知栏', (await ev(`[...viewers.values()][0].ws.sent.some(s => s.includes('"notif"'))`)) === true);
   await ev(`pref.set('hotkeys', '{}'); 1`);
 
+  console.log('DBG3 ' + await ev(`JSON.stringify({ keys: window.__keys })`));
   // 6c. 日志面板：打开就有这台设备之前的日志；滚上去接着取更早的；过滤交给服务端；滚上去时新日志不跳动
   // 无头标签页的 document.hidden 可能自己变，这里先固定成“可见”，测完还原
   const logChecks = JSON.parse(await ev(`(async () => {
