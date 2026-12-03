@@ -190,13 +190,18 @@ class Viewer {
       ib('back', pill ? t('返回') : t('返回 (右键 / Esc)'), key(AKEY.BACK)),
       ib('home', pill ? t('主页') : t('主页 (中键)'), key(AKEY.HOME)),
       ib('recent', t('最近任务'), key(AKEY.APP_SWITCH)));
+    // 拖文件进来时提示“松开以安装”，松开后在同一块地方显示进度和结果
+    this.dropTxt = h('span', { class: 'drop-txt' }, t('松开以安装 APK 或传到手机'));
+    this.dropIco = h('span', { class: 'drop-ico', html: svg('check') });
+    this.dropEl = h('div', { class: 'drop' }, h('span', { class: 'spin' }), this.dropIco, this.dropTxt);
+    this.dropEl.addEventListener('click', () => { if (this.dropEl.classList.contains('bad')) this.dropShow(''); });
     this.root = h('div', { class: 'viewer' + (pill ? ' nav-pill' : '') },
       ctxMenu(h('div', { class: 'vhead' }, this.dot, this.nameEl, this.recEl, h('span', { class: 'sub' }, this.host.remote ? this.host.name : ''), this.statEl, this.eyeEl,
         this.plugPins, ib('max', t('全屏'), () => this.fullscreen()), ib('x', t('关闭'), () => this.close())), () => this.moreItems()),
       h('div', { class: 'vmain' },
       h('div', { class: 'vbody' },
         h('div', { class: 'vcol' },
-          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, h('div', { class: 'drop' }, t('松开以安装 APK 或传到手机'))),
+          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, this.dropEl),
           this.nav,
           this.typing),
         h('div', { class: 'vtools' },
@@ -885,19 +890,38 @@ class Viewer {
     api('/api/media/rec/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
   }
 
-  async upload(files) {
+  /** 松开后的安装 / 传输一个接一个进行，进度和结果都显示在画面上 */
+  upload(files) {
+    const run = () => this.sendFiles(files);
+    this.uploadChain = (this.uploadChain || Promise.resolve()).then(run, run);
+  }
+  async sendFiles(files) {
     for (const f of files) {
       const apk = /\.apk$/i.test(f.name);
-      const tt = toast((apk ? t('正在安装 ') : t('正在传输 ')) + f.name + '…', { sticky: true });
+      this.dropShow('busy', (apk ? t('正在安装 ') : t('正在传输 ')) + f.name + '…');
+      // 有的手机要在设备上点“安装”，稍久时提醒一句
+      const hint = setTimeout(() => { if (apk && this.dropEl.classList.contains('busy')) this.dropTxt.textContent = t('设备上如出现安装提示，请点“允许”'); }, 10000);
       try {
         const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.host.id, name: f.name, lang: LANG });
         const r = await fetch(withToken('/api/push?' + qs), { method: 'POST', body: f });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-        tt.set(j.msg || t('完成'), 'ok');
-      } catch (e) { tt.set((apk ? t('安装失败：') : t('传输失败：')) + e.message, 'bad'); }
-      tt.close(4500);
+        this.dropShow('ok', j.msg || t('完成'));
+      } catch (e) {
+        this.dropShow('bad', apk ? installError(e.message) : t('传输失败：') + e.message, e.message);
+      }
+      clearTimeout(hint);
     }
+  }
+  /** 画面上的提示：state 为 busy（进行中）/ ok / bad，空字符串为隐藏；失败时多留一会儿，点一下关掉 */
+  dropShow(state, text, title) {
+    clearTimeout(this.dropTimer);
+    this.dropEl.className = 'drop' + (state ? ' on ' + state : '');
+    this.dropEl.title = title || '';
+    if (text) this.dropTxt.textContent = text;
+    this.dropIco.innerHTML = svg(state === 'bad' ? 'alert' : 'check');
+    const ms = state === 'ok' ? 2500 : state === 'bad' ? 12000 : 0;
+    if (ms) this.dropTimer = setTimeout(() => this.dropShow(''), ms);
   }
   bindDrop() {
     // 只有拖到画面区域才是“安装 APK / 传到手机”；拖到文件面板等其他区域由它们自己处理

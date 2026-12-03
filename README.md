@@ -12,7 +12,7 @@ See and control Android devices from your computer — not only the ones plugged
 - **Auto-reconnect** — after a cable is re-plugged, the device reboots or Wi-Fi drops, mirroring resumes by itself (and falls back to USB / Wi-Fi if the same phone is reachable another way)
 - **Audio forwarding** — hear the device on your computer (Android 11+)
 - **One-click SSH deployment** — when adding a macOS / Linux computer, DroidBridge can install itself over SSH and register a login service
-- **Device logs** — live logcat next to the screen, filterable by level, text and app
+- **Device logs** — logcat next to the screen, recorded in the background while a device is connected; filter by level, tag, text and app, scroll up for earlier lines
 - **Performance overlay** — FPS, CPU, memory, temperature and battery of the foreground app, on top of the screen
 - **App manager** — list installed apps; launch, force stop, clear data, uninstall
 - **Files** — fast storage browser next to the screen or in its own window: thumbnails, preview, multi-select, upload, download, rename, delete, install APKs
@@ -115,9 +115,13 @@ Click the **gallery** icon next to the sidebar gear to browse everything: filter
 
 Click **Logs** in the side toolbar. The panel docks to the right when there is room, otherwise below.
 
-- Filter by level and text (space-separated words must all match; `-word` excludes)
-- Enter a package name, or click ⊙ to pick the foreground app, to show only that app (tracked across restarts)
-- Pause, clear, save to a text file
+DroidBridge records the log in the background whenever a device is connected (in `devlogs/` under the data directory, one folder per device, capped at 100 MB, removed after 7 days without a connection). So the panel shows what happened **before** you opened it: come back after an error and the history is still there.
+
+- Scroll up to load earlier lines, down to return to the latest; new lines never pull the view away while you are reading history — click **Jump to latest** to follow again
+- Filter by level; by text (space-separated words must all match; `-word` excludes); `tag:Unity` for one tag. Filtering runs on the server, so switching between filters over tens of thousands of lines is instant
+- Click the tag at the start of a line to show only it, click again to clear; the filter box suggests tags seen on this device
+- Enter a package name, or click ⊙ to pick the foreground app, to show only that app (tracked across restarts, even when the PID is reused by another app)
+- Pause, show only new lines, and save every line matching the current filter to a text file (not just the few hundred on screen)
 
 ### Performance overlay
 
@@ -146,6 +150,7 @@ Click the **folder** icon in a device window's side toolbar to open the file bro
 - Click a folder to open it; double-click (or click a selected file) to preview images, video, audio and text; ← / → step through images
 - Ctrl / Shift-click to select several items, then download or delete them together; right-click for Open, Download, Install (APK), Rename, Copy path, Delete
 - Drop files onto the panel to upload; new folder, rename and delete from the toolbar or menus
+- Files being uploaded sit at the top of the list with a progress bar, and the list scrolls there when you drop files; a failed one can be retried. When those rows are out of view (scrolled away, another panel or folder open, window closed), a toast follows the progress; click it to return to the upload
 - Keyboard: ↑ ↓ to move, Enter to open, Backspace to go up, Delete, F2 to rename, Ctrl+A
 
 In the file manager, only shared storage (`/sdcard`, `/storage/emulated/0`) is reachable; paths are validated on the server. Uploads are written to a temporary name and renamed when complete.
@@ -294,7 +299,7 @@ src/bin/desktop.rs  desktop app (tao + wry)
 src/adb.rs          adb invocation and device list
 src/scrcpy.rs       mirroring session: start scrcpy-server, relay video and control
 src/control.rs      JSON control messages → scrcpy v5 control protocol
-src/logcat.rs       logcat stream and app filter
+src/logcat.rs       device log recording (disk), filtering and paging; live stream for plugins and old clients
 src/peers.rs        remote computer storage, HTTP / WebSocket proxy
 src/discovery.rs    LAN discovery (UDP broadcast)
 src/wireless.rs     wireless adb: connect, pairing, QR pairing, background reconnect
@@ -354,7 +359,8 @@ examples/fakeadb.rs fake adb used by tests (simulated device storage)
 | `POST /api/adb/connect`, `/api/adb/pair`, `/api/adb/disconnect`, `/api/adb/tcpip` (`?peer=`) | Wireless adb |
 | `POST /api/adb/qr`, `GET/DELETE /api/adb/qr/{job}` (`?peer=`) | QR code pairing |
 | `WS /ws/stream?serial=&peer=&max_size=&bit_rate=&max_fps=&audio=` | Video, audio and control |
-| `WS /ws/logcat?serial=&peer=` | Device logs |
+| `WS /ws/logcat?serial=&peer=` (`&v=2`) | Device logs: recorded history, paging, server-side filters (without `v=2`: live stream for plugins and older clients) |
+| `GET /api/logs/export?serial=&spec=&peer=` | Every recorded line matching a filter as text |
 | `POST /mcp` | MCP server (JSON-RPC over Streamable HTTP) |
 | `POST /api/agent/exec` `{"tool","args"}`, `POST /api/agent/pause?peer=` `{"serial","paused"}` | Run an AI tool on this node; pause / resume AI control of a device |
 | `GET /app.css`, `GET /js/{file}` | UI styles and scripts (embedded at build time) |

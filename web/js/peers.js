@@ -630,7 +630,8 @@ function batchInstallDialog(initial) {
       setRes(r, 'ok', t('已安装'), h('span', { html: svg('check') }).firstChild);
     } catch (e) {
       r.failed = true;
-      setRes(r, 'bad', e.message.replace(/^adb .*? (失败|failed)[:：]\s*/, ''));
+      setRes(r, 'bad', installError(e.message));
+      r.res.title = e.message;
     } finally { clearTimeout(slow); }
   }
   async function start(list) {

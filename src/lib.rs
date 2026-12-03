@@ -312,6 +312,8 @@ pub struct AppState {
     pub plugins: plugins::Plugins,
     /// 共享投屏会话（同一台设备只有一个 scrcpy-server）
     pub mirrors: scrcpy::Mirrors,
+    /// 各设备保存在磁盘上的日志记录
+    pub logs: logcat::Hub,
 }
 
 type Shared = Arc<AppState>;
@@ -375,6 +377,7 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
         access: access::Access::load(&cfg.data_dir, cfg.allow_hosts.clone(), std::slice::from_ref(&cfg.name)),
         plugins,
         mirrors: scrcpy::Mirrors::default(),
+        logs: logcat::Hub::default(),
         cfg,
     });
     let app = router(state.clone());
@@ -382,6 +385,7 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
         tokio::spawn(discovery::run(state.clone(), port));
     }
     tokio::spawn(wireless::keeper(state.clone()));
+    tokio::spawn(logcat::keeper(state.clone()));
     // 插件管理器：扫描、启动、热重载与事件轮询
     tokio::spawn(plugins::run(state.clone()));
     tokio::spawn(plugins::sources_run(state.clone()));
@@ -517,6 +521,7 @@ fn router(state: Shared) -> Router {
         .route("/api/files/delete", post(files_delete))
         .route("/api/files/upload", post(files_upload).layer(DefaultBodyLimit::max(peers::UPLOAD_MAX as usize)))
         .route("/api/files/download", get(files_download))
+        .route("/api/logs/export", get(logs_export))
         .route("/api/files/preview", get(files_preview))
         .route("/api/files/install", post(files_install))
         .route("/api/agent/pause", post(agent_pause))
@@ -1469,7 +1474,39 @@ where
 }
 
 async fn ws_logcat(State(st): State<Shared>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
-    ws_device_stream(st, ws, req_uri, "/ws/logcat", logcat::run).await
+    let raw_query = req_uri.query().map(String::from);
+    let q = util::parse_query(raw_query.as_deref());
+    let v2 = q.get("v").is_some_and(|v| v == "2");
+    ws_device_stream(st, ws, req_uri, "/ws/logcat", move |st, serial, socket| logcat::run(st, serial, socket, v2)).await
+}
+
+/// 导出日志：?serial=&spec=<过滤条件的 JSON>（与日志面板相同），返回纯文本
+async fn logs_export(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(serial) = q.get("serial").filter(|s| !s.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, tr!("缺少 serial 参数", "Missing serial parameter"));
+    };
+    let spec = q.get("spec").cloned().unwrap_or_else(|| "{}".into());
+    let spec2 = spec.clone();
+    let target = format!("/api/logs/export?serial={}&spec={}", util::url_encode(serial), util::url_encode(&spec));
+    let text = if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        match peers::forward_raw(&peer, &target, std::time::Duration::from_secs(120)).await {
+            Ok((200, _, body)) => String::from_utf8_lossy(&body).into_owned(),
+            Ok((code, _, body)) => return err(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), String::from_utf8_lossy(&body)),
+            Err(e) => return err(StatusCode::BAD_GATEWAY, e),
+        }
+    } else {
+        String::from_utf8_lossy(&logcat::export(&st, serial, &spec2).await).into_owned()
+    };
+    let name = serial.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_");
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CONTENT_DISPOSITION, &format!("attachment; filename=\"{name}-logcat.txt\""))],
+        text,
+    )
+        .into_response()
 }
 
 async fn ws_perf(State(st): State<Shared>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
@@ -1854,6 +1891,7 @@ mod tests {
             access: access::Access::load(&cfg.data_dir, vec![], &[]),
             plugins: plugins::Plugins::new(&cfg.data_dir),
             mirrors: scrcpy::Mirrors::default(),
+            logs: logcat::Hub::default(),
             cfg,
         })
     }

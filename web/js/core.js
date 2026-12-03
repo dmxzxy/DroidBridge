@@ -150,3 +150,30 @@ function toast(text, opt = {}) {
   }
   return api;
 }
+
+// ---------------- 安装失败的原因 ----------------
+/** 把安装失败的原始输出换成一句话；认不出的错误去掉 adb 前缀后原样返回 */
+function installError(msg) {
+  const raw = String(msg || '').trim();
+  const code = /INSTALL_[A-Z_]+/.exec(raw);
+  const older = /version code (\d+) is older than current (\d+)/.exec(raw);
+  const reason = code && {
+    INSTALL_FAILED_VERSION_DOWNGRADE: older ? t('设备上已装更高版本（{1}），这个安装包是 {0}', older[1], older[2]) : t('设备上已装更高版本'),
+    INSTALL_FAILED_UPDATE_INCOMPATIBLE: t('设备上的同名应用签名不同，需先卸载'),
+    INSTALL_FAILED_SHARED_USER_INCOMPATIBLE: t('设备上的同名应用签名不同，需先卸载'),
+    INSTALL_FAILED_INSUFFICIENT_STORAGE: t('设备存储空间不足'),
+    INSTALL_FAILED_NO_MATCHING_ABIS: t('安装包不支持这台设备的 CPU 架构'),
+    INSTALL_FAILED_OLDER_SDK: t('这台设备的系统版本太低'),
+    INSTALL_FAILED_USER_RESTRICTED: t('设备拒绝了安装：请在设备上确认，或在开发者选项中允许 USB 安装'),
+    INSTALL_FAILED_ABORTED: t('安装被取消'),
+    INSTALL_FAILED_INVALID_APK: t('安装包已损坏或不完整'),
+  }[code[0]];
+  if (reason) return reason;
+  if (code && code[0].startsWith('INSTALL_PARSE_FAILED_')) return t('安装包已损坏或不完整');
+  return raw.replace(/^Performing (?:Streamed )?Install\s*/i, '')
+    .replace(/adb(?: -s \S+)?: failed to install \S+: /, '')
+    .replace(/^adb .*? (?:失败|failed)[:：]\s*/, '')
+    .replace(/^安装失败[:：]\s*/, '')
+    .replace(/^Failure \[([^\]]*)\]$/, '$1')
+    .replace(/\s+/g, ' ').slice(0, 200) || t('安装失败');
+}

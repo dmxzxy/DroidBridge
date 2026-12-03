@@ -50,6 +50,127 @@ function xhrUpload(url, file, onProgress) {
   });
 }
 
+// ---------------- 上传队列 ----------------
+// 上传按“电脑 + 设备”排队、一次传一个，不依附于某个文件窗口：关掉窗口后继续传，重新打开时还显示在列表里。
+// 每个上传在目标目录的列表最前面占一行；进度读的是设备上临时文件 .名称.droidbridge-part 的大小。
+const uploadQueues = new Map();
+let uploadSeq = 0;
+
+/** 调用文件接口；hst、dev 指明电脑和设备 */
+function filesCall(hst, dev, name, body) {
+  return api('/api/files/' + name + '?peer=' + encodeURIComponent(hst.id), { method: 'POST', body: JSON.stringify({ serial: dev.serial, ...body }) });
+}
+
+function uploadQueue(hst, dev) {
+  const key = hst.id + '|' + dev.serial;
+  let q = uploadQueues.get(key);
+  if (!q) uploadQueues.set(key, q = { hst, dev, jobs: [], views: new Set(), ok: 0, note: null, busy: false, dirty: new Set(), refresh: 0 });
+  return q;
+}
+
+/** 这个窗口里看得到这个上传的行吗：在同一个目录、面板露在外面、没有滚出视野 */
+function uploadSeen(v, job) {
+  if (v.path !== job.dir || !v.list.clientHeight) return false;
+  const row = v.list.querySelector(`.fb-row.up[data-up="${job.id}"]`);
+  return !!row && row.offsetTop < v.list.scrollTop + v.list.clientHeight && row.offsetTop + row.offsetHeight > v.list.scrollTop;
+}
+const uploadShown = (q, job) => [...q.views].some((v) => uploadSeen(v, job));
+const uploadRunning = (q) => q.jobs.find((j) => j.state === 'sending' || j.state === 'pushing');
+
+/** 点提示：回到正在上传的那一行；文件面板在后台时先把它切到前面 */
+function uploadJump(q) {
+  const j = uploadRunning(q);
+  const v = j && ([...q.views].find((x) => x.path === j.dir) || [...q.views][0]);
+  if (!v) return;
+  const w = [...viewers.values()].find((x) => x.files === v);
+  if (w) w.toggleFiles(true);
+  if (v.path !== j.dir) { v.go(j.dir); return; }
+  v.list.scrollTop = 0;
+  uploadSync(q);
+}
+
+/** 上传状态变了：刷新显示着它的窗口；看不到上传的行时，用一条提示跟着进度 */
+function uploadSync(q, job) {
+  for (const v of q.views) if (job && v.path === job.dir) v.renderUpload(job);
+  const run = uploadRunning(q);
+  if (run && !uploadShown(q, run)) {
+    const text = t('正在上传 {0}…', run.name) + (run.state === 'pushing' && run.pct > 0 ? ' ' + Math.round(run.pct * 100) + '%' : '');
+    if (q.note) q.note.set(text);
+    else q.note = toast(text, { sticky: true, onclick: () => uploadJump(q) });
+  } else if (q.note && run) { q.note.close(); q.note = null; }
+}
+
+/** 重新读取传完的目录；连续传完很多文件时最多每 800 毫秒刷新一次 */
+function uploadRefresh(q, dir) {
+  q.dirty.add(dir);
+  if (q.refresh) return;
+  q.refresh = setTimeout(() => {
+    q.refresh = null;
+    for (const d of q.dirty) for (const v of q.views) if (v.path === d) v.load(d, { force: true });
+    q.dirty.clear();
+  }, 800);
+}
+
+/** 把文件排到队尾，传到 dir */
+function addUploads(q, files, dir) {
+  for (const file of files) q.jobs.push({ id: ++uploadSeq, dir, file, name: file.name, size: file.size, state: 'queued', pct: 0, error: '' });
+  uploadSync(q);
+  uploadRun(q);
+}
+
+/** 依次传队列里等待的文件 */
+async function uploadRun(q) {
+  if (q.busy) return;
+  q.busy = true;
+  for (let job; (job = q.jobs.find((j) => j.state === 'queued')); ) {
+    job.state = 'sending'; uploadSync(q, job);
+    const qs = new URLSearchParams({ serial: q.dev.serial, peer: q.hst.id, path: job.dir, name: job.name, lang: LANG });
+    try {
+      await xhrUpload(withToken('/api/files/upload?' + qs), job.file, (pct) => {
+        // 数据已经交给电脑，接下来由电脑写到设备
+        if (pct >= 100 && job.state === 'sending') { job.state = 'pushing'; uploadSync(q, job); uploadWatch(q, job); }
+      });
+      job.state = 'done'; q.ok++;
+      uploadRefresh(q, job.dir);
+      setTimeout(() => { const i = q.jobs.indexOf(job); if (i >= 0) { q.jobs.splice(i, 1); uploadSync(q, job); } }, 1500);
+    } catch (e) {
+      job.state = 'failed'; job.error = e.message;
+      if (!uploadShown(q, job)) toast(t('上传 {0} 失败：', job.name) + e.message, { kind: 'bad', ms: 6000 });
+    }
+    uploadSync(q, job);
+  }
+  q.busy = false;
+  if (q.note) {
+    if (q.ok) q.note.set(t('已上传 {0} 个文件', q.ok), 'ok').close(2500); else q.note.close();
+    q.note = null;
+  }
+  q.ok = 0;
+}
+
+/** 写到设备期间每秒读一次临时文件的大小，更新进度 */
+async function uploadWatch(q, job) {
+  while (job.state === 'pushing') {
+    await new Promise((r) => setTimeout(r, 1000));
+    if (job.state !== 'pushing') return;
+    try {
+      const r = await filesCall(q.hst, q.dev, 'list', { path: job.dir });
+      const part = (r.items || []).find((e) => e.name === '.' + job.name + '.droidbridge-part');
+      if (part && part.size > 0) { job.pct = Math.min(part.size / job.size, 1); uploadSync(q, job); }
+    } catch {}
+  }
+}
+
+function uploadRetry(q, job) {
+  Object.assign(job, { state: 'queued', pct: 0, error: '' });
+  uploadSync(q, job);
+  uploadRun(q);
+}
+
+function uploadRemove(q, job) {
+  q.jobs.splice(q.jobs.indexOf(job), 1);
+  uploadSync(q, job);
+}
+
 class FileBrowser {
   /** opts.compact：侧栏模式（窄）；opts.onClose：侧栏的关闭按钮 */
   constructor(hst, dev, opts = {}) {
@@ -63,12 +184,15 @@ class FileBrowser {
     this.view = pref.get('files_view', 'list');  // list / grid
     this.selected = new Set();
     this.loadSeq = 0;
+    this.uq = uploadQueue(hst, dev);
+    this.uq.views.add(this);
     this.build();
     this.load(this.path);
+    uploadSync(this.uq);
   }
 
   call(name, body) {
-    return api('/api/files/' + name + '?peer=' + encodeURIComponent(this.hst.id), { method: 'POST', body: JSON.stringify({ serial: this.dev.serial, ...body }) });
+    return filesCall(this.hst, this.dev, name, body);
   }
   previewUrl(full, thumb) {
     const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.hst.id, path: full });
@@ -106,6 +230,9 @@ class FileBrowser {
 
     // 键盘：回车打开、Backspace 上一级、Delete 删除、F2 重命名、↑↓ 移动选择
     this.list.addEventListener('keydown', (e) => this.onKey(e));
+    // 面板被别的页签盖住、或重新露出来时，上传的行会离开或回到视野
+    this.ro = new ResizeObserver(() => uploadSync(this.uq));
+    this.ro.observe(this.list);
     // 拖放上传
     let depth = 0;
     const isFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
@@ -184,6 +311,7 @@ class FileBrowser {
     if (changed || !keepSel) { this.selected.clear(); this.filter.value = ''; }
     this.render();
     if (changed) this.list.scrollTop = 0;
+    uploadSync(this.uq);
   }
 
   // ---------------- 显示 ----------------
@@ -228,7 +356,7 @@ class FileBrowser {
       sel.length ? h('button', { class: 'linkbtn', type: 'button', onclick: () => this.removeSelected() }, t('删除所选')) : null,
       sel.length ? h('button', { class: 'linkbtn', type: 'button', onclick: () => this.downloadSelected() }, t('下载所选')) : null,
       h('span', { class: 'fb-space' }, this.space ? t('可用 {0} / {1}', fmtSize(this.space.free), fmtSize(this.space.total)) : '')].filter(Boolean));
-    if (!arr.length) {
+    if (!arr.length && !this.uq.jobs.some(j => j.dir === this.path)) {
       this.list.replaceChildren(h('div', { class: 'fb-empty' }, this.filter.value ? t('没有匹配的文件') : t('这个文件夹是空的')));
       return;
     }
@@ -236,8 +364,9 @@ class FileBrowser {
     this.rendered = 0;
     this.list.replaceChildren();
     this.renderMore();
+    this.renderUploads();
     if (!this.onScroll) {
-      this.onScroll = () => { if (this.list.scrollTop + this.list.clientHeight > this.list.scrollHeight - 300) this.renderMore(); };
+      this.onScroll = () => { if (this.list.scrollTop + this.list.clientHeight > this.list.scrollHeight - 300) this.renderMore(); uploadSync(this.uq); };
       this.list.addEventListener('scroll', this.onScroll, { passive: true });
     }
     this.observeThumbs();
@@ -251,6 +380,48 @@ class FileBrowser {
     this.list.append(frag);
     this.rendered = end;
     this.observeThumbs();
+  }
+
+  // ---------------- 上传中的行 ----------------
+  /** 上传中的文件排在列表最前面 */
+  renderUploads() {
+    this.list.querySelectorAll('.fb-row.up').forEach(r => r.remove());
+    this.list.prepend(...this.uq.jobs.filter(j => j.dir === this.path).map(j => this.uploadRow(j)));
+  }
+  renderUpload(job) {
+    const row = this.list.querySelector(`.fb-row.up[data-up="${job.id}"]`);
+    if (!this.uq.jobs.includes(job)) { if (row) row.remove(); return; }
+    if (row) this.paintUpload(row, job);
+    else if (job.dir === this.path) this.renderUploads();
+  }
+  uploadRow(job) {
+    const row = h('div', { class: 'fb-row up', 'data-up': job.id, title: job.dir + '/' + job.name },
+      h('span', { class: 'fb-ico' }),
+      h('div', { class: 'fb-t' }, h('b', {}, job.name),
+        h('div', { class: 'fb-prog', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i')),
+        h('small', { class: 'fb-err' })),
+      h('span', { class: 'fb-pct' }),
+      h('div', { class: 'fb-acts' }, ib('refresh', t('重试'), () => uploadRetry(this.uq, job)), ib('x', t('移除'), () => uploadRemove(this.uq, job))));
+    this.paintUpload(row, job);
+    return row;
+  }
+  paintUpload(row, job) {
+    const on = job.state === 'sending' || job.state === 'pushing';
+    const pct = job.state === 'pushing' && job.pct > 0;
+    const n = job.state === 'done' ? 100 : pct ? Math.min(Math.round(job.pct * 100), 99) : 0;
+    row.className = 'fb-row up ' + job.state;
+    // 失败时悬停看到原因（缩略图视图里只显示得下名称）
+    row.title = job.error || job.dir + '/' + job.name;
+    const ico = row.querySelector('.fb-ico');
+    ico.innerHTML = svg(job.state === 'done' ? 'check' : job.state === 'failed' ? 'alert' : KIND_ICON[FILE_KIND(job.name, false)]);
+    ico.className = 'fb-ico ' + (job.state === 'done' ? 'k-done' : job.state === 'failed' ? 'k-bad' : 'k-' + FILE_KIND(job.name, false));
+    const bar = row.querySelector('.fb-prog');
+    bar.classList.toggle('indet', on && !pct);
+    // 来回滚动时宽度由样式决定，不写行内宽度
+    bar.firstChild.style.width = on && !pct ? '' : n + '%';
+    bar.setAttribute('aria-valuenow', String(n));
+    row.querySelector('.fb-pct').textContent = pct ? n + '%' : '';
+    row.querySelector('.fb-err').textContent = job.error;
   }
   full(e) { return this.path.replace(/\/$/, '') + '/' + e.name; }
   row(e) {
@@ -434,28 +605,11 @@ class FileBrowser {
   }
 
   // ---------------- 操作 ----------------
-  async upload(files) {
-    const dir = this.path;
-    const tt = toast(t('正在上传 0/{0}…', files.length), { sticky: true });
-    let ok = 0;
-    for (const [i, f] of files.entries()) {
-      tt.set(t('正在上传 {0}（{1}/{2}）', f.name, i + 1, files.length));
-      try {
-        const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.hst.id, path: dir, name: f.name, lang: LANG });
-        await xhrUpload(withToken('/api/files/upload?' + qs), f, (pct) => tt.set(t('正在上传 {0}（{1}/{2}）', f.name, i + 1, files.length) + ' ' + pct + '%'));
-        ok++;
-      } catch (e) {
-        tt.set(t('上传 {0} 失败：', f.name) + e.message, 'bad');
-        tt.close(6000);
-        this.cache.delete(dir);
-        if (this.path === dir) this.load(dir, { force: true });
-        return;
-      }
-    }
-    tt.set(t('已上传 {0} 个文件', ok), 'ok');
-    tt.close(2500);
-    this.cache.delete(dir);
-    if (this.path === dir) this.load(dir, { force: true });
+  upload(files) {
+    if (!files.length) return;
+    // 上传的行排在列表最前面：先滚回最上面，让它们出现在眼前
+    this.list.scrollTop = 0;
+    addUploads(this.uq, files, this.path);
   }
   async download(e) {
     const full = this.full(e);
@@ -521,9 +675,14 @@ class FileBrowser {
     try {
       const r = await this.call('install', { path: full });
       tt.set(r.msg || t('已安装'), 'ok'); tt.close(3000);
-    } catch (err) { tt.set(err.message, 'bad'); tt.close(7000); }
+    } catch (err) { tt.set(t('安装失败：') + installError(err.message), 'bad'); tt.close(7000); }
   }
-  destroy() { if (this.io) this.io.disconnect(); }
+  destroy() {
+    if (this.io) this.io.disconnect();
+    this.ro.disconnect();
+    this.uq.views.delete(this);
+    uploadSync(this.uq);
+  }
 }
 
 /** 单独的文件管理窗口 */

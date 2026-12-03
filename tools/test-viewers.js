@@ -143,44 +143,50 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('投屏里按 Ctrl+Shift+K 发出下拉通知栏', (await ev(`[...viewers.values()][0].ws.sent.some(s => s.includes('"notif"'))`)) === true);
   await ev(`pref.set('hotkeys', '{}'); 1`);
 
-  // 6c. 日志面板：一次涌入大量日志不拖慢，滚上去读历史时画面不动，收起后能补上
+  // 6c. 日志面板：打开就有这台设备之前的日志；滚上去接着取更早的；过滤交给服务端；滚上去时新日志不跳动
   // 无头标签页的 document.hidden 可能自己变，这里先固定成“可见”，测完还原
   const logChecks = JSON.parse(await ev(`(async () => {
     const own = !!Object.getOwnPropertyDescriptor(document, 'hidden');
     if (!own) Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     const v = [...viewers.values()][0];
     v.toggleLog(true);
-    for (let i = 0; i < 40 && !(v.log && v.log.list.children.length); i++) await new Promise(r => setTimeout(r, 50));
+    for (let i = 0; i < 60 && !(v.log && v.log.rows.length); i++) await new Promise(r => setTimeout(r, 50));
     const L = v.log;
-    const rows0 = L.list.children.length;
-    const mk = (tag, i) => '11-07 10:24:30.100  5123  5140 I Unity   : ' + tag + ' ' + i;
-    L.add(Array.from({ length: 4000 }, (_, i) => mk('burst', i)));
-    await new Promise(r => setTimeout(r, 250));
-    const burst = { rows: L.list.children.length, own: L.rows, dom: LOG_DOM };
+    const init = { rows: L.rows.length, dom: L.list.querySelectorAll('.ll').length, top: L.top, end: L.end, firstSeq: L.rows[0].seq, first: L.rows[0].raw, last: L.rows.at(-1).raw,
+      tag: (L.list.querySelector('.ll .ltag') || {}).textContent || '', dup: /Unity\s+Unity/.test(L.list.querySelector('.ll').textContent) };
+    // 滚到顶部：自动往前取一段，并保持正在看的位置
     L.list.scrollTop = 0; L.list.dispatchEvent(new Event('scroll'));
-    const wasFollow = L.follow, jumpShown = !L.jump.hidden, before = L.list.children.length, top0 = L.list.scrollTop;
-    L.add(Array.from({ length: 600 }, (_, i) => mk('scrolled', i)));
+    for (let i = 0; i < 60 && L.rows.length === init.rows; i++) await new Promise(r => setTimeout(r, 50));
+    const up = { rows: L.rows.length, oldest: L.rows[0].seq };
+    // 滚上去以后来新日志：不画、不跳，出现“跳到最新”
+    L.list.scrollTop = 0; L.list.dispatchEvent(new Event('scroll'));
+    const before = L.list.querySelectorAll('.ll').length;
+    L.add({ g: L.gen, l: ['11-07 11:00:09.000  5123  5140 E Unity   : while-scrolled'], q: [L.rows.at(-1).seq + 1] });
     await new Promise(r => setTimeout(r, 250));
-    const scrolled = { wasFollow, jumpShown, rows: L.list.children.length, top: L.list.scrollTop, stale: L.stale, queued: L.queue.length };
+    const scrolled = { rows: L.list.querySelectorAll('.ll').length, stale: L.stale, jump: !L.jump.hidden };
+    // 点“跳到最新”：回到最新并停在底部
     L.jump.click();
-    await new Promise(r => setTimeout(r, 100));
-    const jumped = { rows: L.list.children.length, follow: L.follow, stale: L.stale, jumpHidden: L.jump.hidden,
-      tail: L.list.scrollTop + L.list.clientHeight >= L.list.scrollHeight - 24, last: (L.list.lastChild || {}).textContent || '' };
-    v.toggleLog();
-    const hiddenRows = L.list.children.length;
-    L.add([mk('while-hidden', 0)]);
-    await new Promise(r => setTimeout(r, 250));
-    const hidden = { off: L.el.offsetParent === null, rows: L.list.children.length, queued: L.queue.length, stale: L.stale };
-    v.toggleLog(true);
-    await new Promise(r => setTimeout(r, 120));
-    const shown = { rows: L.list.children.length, stale: L.stale, last: (L.list.lastChild || {}).textContent || '' };
+    for (let i = 0; i < 60 && L.jump.hidden !== true; i++) await new Promise(r => setTimeout(r, 50));
+    const jumped = { follow: L.follow, stale: L.stale, tail: L.list.scrollTop + L.list.clientHeight >= L.list.scrollHeight - 24, last: (L.list.lastChild || {}).textContent || '' };
+    // 过滤在服务端：关键字排除后，剩下的行都不含它；点 Tag 只看它
+    L.qInput.value = '-Unity'; L.qInput.dispatchEvent(new Event('input'));
+    await new Promise(r => setTimeout(r, 600));
+    const neg = { rows: L.rows.length, bad: L.rows.filter(e => /unity/i.test(e.raw)).length };
+    L.qInput.value = 'tag:audiotrack'; L.qInput.dispatchEvent(new Event('input'));
+    await new Promise(r => setTimeout(r, 600));
+    const tagOnly = [...new Set(L.rows.map(e => e.tag))];
+    L.qInput.value = ''; L.qInput.dispatchEvent(new Event('input'));
+    await new Promise(r => setTimeout(r, 400));
     if (!own) delete document.hidden;
-    return JSON.stringify({ rows0, burst, scrolled, before, top0, jumped, hiddenRows, hidden, shown });
+    return JSON.stringify({ init, up, before, scrolled, jumped, neg, tagOnly });
   })()`));
-  check('日志：一次涌入 4000 行只保留 LOG_DOM 行', logChecks.rows0 > 0 && logChecks.burst.rows === logChecks.burst.dom && logChecks.burst.own === logChecks.burst.dom, JSON.stringify(logChecks.burst));
-  check('日志：滚上去后新日志不动 DOM、不跳动', logChecks.scrolled.wasFollow === false && logChecks.scrolled.jumpShown === true && logChecks.scrolled.rows === logChecks.before && logChecks.scrolled.top === logChecks.top0 && logChecks.scrolled.stale === true && logChecks.scrolled.queued === 0, JSON.stringify(logChecks.scrolled));
-  check('日志：点“跳到最新”补画并停在底部', logChecks.jumped.rows === logChecks.burst.dom && logChecks.jumped.follow === true && logChecks.jumped.stale === false && logChecks.jumped.tail === true && logChecks.jumped.last.includes('scrolled 599'), JSON.stringify(logChecks.jumped));
-  check('日志：收起时攒着，重新打开立刻补上', logChecks.hidden.off === true && logChecks.hidden.rows === logChecks.hiddenRows && logChecks.hidden.queued === 0 && logChecks.hidden.stale === true && logChecks.shown.stale === false && logChecks.shown.last.includes('while-hidden'), JSON.stringify({ hidden: logChecks.hidden, shown: logChecks.shown }));
+  check('日志：打开就显示这台设备之前的日志（最新一页，不全是从打开之后开始的）', logChecks.init.rows >= 500 && logChecks.init.dom === logChecks.init.rows && logChecks.init.top === false && logChecks.init.end === true && logChecks.init.first !== logChecks.init.last, JSON.stringify({ rows: logChecks.init.rows, top: logChecks.init.top, end: logChecks.init.end }));
+  check('日志：Tag 单独一列，正文不再重复 Tag', logChecks.init.tag.length > 1 && logChecks.init.dup === false, JSON.stringify({ tag: logChecks.init.tag, dup: logChecks.init.dup }));
+  check('日志：滚到顶部自动加载更早的日志', logChecks.up.rows > logChecks.init.rows && logChecks.up.oldest < logChecks.init.firstSeq, JSON.stringify(logChecks.up));
+  check('日志：滚上去后新日志不动 DOM、不跳动，出现“跳到最新”', logChecks.scrolled.rows === logChecks.before && logChecks.scrolled.stale === true && logChecks.scrolled.jump === true, JSON.stringify(logChecks.scrolled));
+  check('日志：点“跳到最新”回到最新并停在底部', logChecks.jumped.follow === true && logChecks.jumped.stale === false && logChecks.jumped.tail === true, JSON.stringify(logChecks.jumped));
+  check('日志：排除关键字在服务端完成', logChecks.neg.rows > 0 && logChecks.neg.bad === 0, JSON.stringify(logChecks.neg));
+  check('日志：tag:xxx 只看这个 Tag', logChecks.tagOnly.length === 1 && logChecks.tagOnly[0] === 'AudioTrack', JSON.stringify(logChecks.tagOnly));
 
   // 6d. 指针移动：同一帧内只留最后一个位置，抬起前先把它发出去
   const pm = JSON.parse(await ev(`(async () => {

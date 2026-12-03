@@ -838,6 +838,7 @@ mod tests {
             access: crate::access::Access::load(dir, vec![], &[]),
             plugins: crate::plugins::Plugins::new(dir),
             mirrors: crate::scrcpy::Mirrors::default(),
+            logs: crate::logcat::Hub::default(),
             cfg,
         })
     }

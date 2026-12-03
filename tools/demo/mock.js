@@ -82,6 +82,14 @@
     }
     if (u.pathname === '/api/apps') return json({ named: true, apps: APPS() });
     if (u.pathname === '/api/apps/action') return json({ ok: true, msg: LANG === 'en' ? 'Done' : '完成' });
+    // 拖到画面上的安装 / 传输（界面测试用）：__pushWait 延迟回复，__pushError 让它失败
+    if (u.pathname === '/api/push') {
+      const name = u.searchParams.get('name');
+      (window.__pushed = window.__pushed || []).push(name);
+      if (window.__pushWait) await window.__pushWait;
+      if (window.__pushError) return json({ error: window.__pushError }, 500);
+      return json({ ok: true, msg: /\.apk$/i.test(name) ? (LANG === 'en' ? 'Installed ' : '已安装 ') + name : (LANG === 'en' ? 'Copied to Download/' : '已传到手机 Download/') + name });
+    }
     if (u.pathname === '/api/files/preview') {
       // 缩略图：用 canvas 画一张渐变图
       const c = document.createElement('canvas'); c.width = c.height = 160; const g = c.getContext('2d');
@@ -209,13 +217,69 @@
     pB: [{ serial: '2A281FDH3000XY', viewers: ['小王'], controller: null }],
   };
   class FakeWS {
-    constructor(url) { this.readyState = 0; this.isLog = url.includes('/ws/logcat'); this.isPerf = url.includes('/ws/perf'); if (this.isPerf) { this.readyState = 1; const hist = () => { for (let i = 0; i < 30; i++) this.emit(perfSample()); }; setTimeout(hist, 50); this.timer = setInterval(() => this.emit(perfSample()), 1000); return; } this.serial = new URLSearchParams(url.split('?')[1] || '').get('serial'); setTimeout(() => this.isLog ? this.startLog() : this.start(), 50); }
+    constructor(url) { this.readyState = 0; this.isLog = url.includes('/ws/logcat'); this.isPerf = url.includes('/ws/perf'); if (this.isPerf) { this.readyState = 1; const hist = () => { for (let i = 0; i < 30; i++) this.emit(perfSample()); }; setTimeout(hist, 50); this.timer = setInterval(() => this.emit(perfSample()), 1000); return; } const p = new URLSearchParams(url.split('?')[1] || ''); this.serial = p.get('serial'); this.isV2 = p.get('v') === '2'; setTimeout(() => this.isLog ? this.startLog() : this.start(), 50); }
     startLog() {
-      this.readyState = 1; this.onopen && this.onopen();
-      const T = (i) => '11-07 10:24:' + String(10 + (i >> 2)).padStart(2, '0') + '.' + String(100 + i * 37 % 900);
+      this.readyState = 1;
+      if (!this.isV2) {
+        this.onopen && this.onopen();
+        const T = (i) => '11-07 10:24:' + String(10 + (i >> 2)).padStart(2, '0') + '.' + String(100 + i * 37 % 900);
+        const rows = [['I','ActivityManager','Start proc 5123:com.example.game/u0a231 for top-activity {com.example.game/com.example.game.MainActivity}'],['D','Unity','Initialize engine version: 2022.3.20f1'],['I','Unity','SystemInfo CPU = ARM64 FP ARMv8-A, Cores = 8, Memory = 7612mb'],['D','Unity','GfxDevice: creating device client; threaded=1; jobified=1'],['I','Unity','Loading scene: Assets/Scenes/Main.unity'],['W','Unity','The referenced script on this Behaviour (Game Object "HUD") is missing!'],['D','AudioTrack','start(1234): prior state:STATE_STOPPED'],['I','Unity','[Net] Connected to 192.168.1.50:9000 in 42 ms'],['D','OpenGLRenderer','Davey! duration=712ms; Flags=1, IntendedVsync=8412'],['W','Unity','Shader warning: unrecognized pragma in Hidden/Blit'],['E','Unity','NullReferenceException: Object reference not set to an instance of an object'],['E','Unity','  at PlayerController.Update () [0x0001c] in PlayerController.cs:57'],['I','Unity','[Shop] Fetched 24 items'],['D','InputDispatcher','Delivering touch to com.example.game: action: DOWN'],['I','Unity','Frame time avg 16.4 ms (61 fps)']];
+        const lines = rows.map((r, i) => T(i) + '  5123  5140 ' + r[0] + ' ' + r[1].padEnd(8) + ': ' + r[2]);
+        setTimeout(() => this.emit({ type: 'lines', l: lines }), 50);
+        return;
+      }
+      // v2：服务端记录整份日志，按过滤条件分页给出一段
       const rows = [['I','ActivityManager','Start proc 5123:com.example.game/u0a231 for top-activity {com.example.game/com.example.game.MainActivity}'],['D','Unity','Initialize engine version: 2022.3.20f1'],['I','Unity','SystemInfo CPU = ARM64 FP ARMv8-A, Cores = 8, Memory = 7612mb'],['D','Unity','GfxDevice: creating device client; threaded=1; jobified=1'],['I','Unity','Loading scene: Assets/Scenes/Main.unity'],['W','Unity','The referenced script on this Behaviour (Game Object "HUD") is missing!'],['D','AudioTrack','start(1234): prior state:STATE_STOPPED'],['I','Unity','[Net] Connected to 192.168.1.50:9000 in 42 ms'],['D','OpenGLRenderer','Davey! duration=712ms; Flags=1, IntendedVsync=8412'],['W','Unity','Shader warning: unrecognized pragma in Hidden/Blit'],['E','Unity','NullReferenceException: Object reference not set to an instance of an object'],['E','Unity','  at PlayerController.Update () [0x0001c] in PlayerController.cs:57'],['I','Unity','[Shop] Fetched 24 items'],['D','InputDispatcher','Delivering touch to com.example.game: action: DOWN'],['I','Unity','Frame time avg 16.4 ms (61 fps)']];
-      const lines = rows.map((r, i) => T(i) + '  5123  5140 ' + r[0] + ' ' + r[1].padEnd(8) + ': ' + r[2]);
-      setTimeout(() => this.emit({ type: 'lines', l: lines }), 50);
+      const lv = { V: 0, D: 1, I: 2, W: 3, E: 4, F: 5, A: 5 };
+      this.log = [];
+      for (let i = 0; i < 1200; i++) {
+        const r = rows[i % rows.length], sec = 10 + Math.floor(i / 60) % 40;
+        this.log.push({ seq: i, lv: lv[r[0]], tag: r[1], raw: `11-07 10:${String(sec).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.${String(100 + i % 900)}  5123  5140 ${r[0]} ${r[1].padEnd(8)}: ${r[2]}` });
+      }
+      this.next = this.log.length;
+      this.filter = {};
+      this.gen = 0;
+      this.send = (s) => this.onClient(JSON.parse(s));
+      this.emit({ type: 'hello', v: 2, online: true });
+      this.onopen && this.onopen();
+      this.timer = setInterval(() => {
+        const i = this.next++;
+        const r = rows[i % rows.length];
+        const e = { seq: i, lv: lv[r[0]], tag: r[1], raw: `11-07 10:59:${String(i % 60).padStart(2, '0')}.000  5123  5140 ${r[0]} ${r[1].padEnd(8)}: ${r[2]}` };
+        this.log.push(e);
+        if (this.live && this.match(e)) this.emit({ type: 'lines', g: this.gen, l: [e.raw], q: [e.seq] });
+      }, 700);
+    }
+    match(e) {
+      const f = this.filter || {};
+      if (e.lv < (f.lv || 0)) return false;
+      const low = e.raw.toLowerCase();
+      if ((f.tags || []).length && !f.tags.some(x => e.tag.toLowerCase().includes(x))) return false;
+      if ((f.xtags || []).some(x => e.tag.toLowerCase().includes(x))) return false;
+      if (!(f.inc || []).every(x => low.includes(x))) return false;
+      if ((f.exc || []).some(x => low.includes(x))) return false;
+      return !(f.pkg && e.lv >= 0 && !low.includes(f.pkg.toLowerCase()));
+    }
+    onClient(m) {
+      const page = (dir, list) => ({ type: 'page', g: this.gen, dir, l: list.map(e => e.raw), q: list.map(e => e.seq), top: dir === 'init' ? true : undefined, end: dir === 'init' ? true : undefined, floor: 0, pkg: this.filter.pkg || '', running: !!this.filter.pkg });
+      if (m.t === 'view') {
+        this.gen = m.g; this.filter = m;
+        const limit = m.limit || 600, hits = this.log.filter(e => this.match(e));
+        this.live = true;
+        const out = page('init', hits.slice(-limit));
+        out.top = hits.length <= limit;
+        this.emit(out);
+      } else if (m.t === 'more' && m.dir === 'up') {
+        const hits = this.log.filter(e => this.match(e)).filter(e => e.seq < m.from);
+        const out = page('up', hits.slice(-(m.limit || 600)));
+        out.top = hits.length <= (m.limit || 600);
+        this.emit(out);
+      } else if (m.t === 'pkg') {
+        this.filter.pkg = m.name;
+        this.emit({ type: 'app', pkg: m.name, running: !!m.name });
+      } else if (m.t === 'top') {
+        this.emit({ type: 'top', pkg: 'com.example.game' });
+      }
     }
     emit(o) { this.onmessage && this.onmessage({ data: JSON.stringify(o) }); }
     start() {

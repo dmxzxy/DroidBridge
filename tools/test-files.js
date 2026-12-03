@@ -162,12 +162,44 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== un
   await sleep(200);
   check('拖到文件面板：画面没有蓝框', (await ev(`[...viewers.values()][0].root.classList.contains('dropping')`)) === false);
   check('拖到文件面板：显示上传目录', (await ev(`document.querySelector('.vlog .fb').classList.contains('dropping') && document.querySelector('.vlog .fb-drop').textContent`)).startsWith('松开上传到 /sdcard'));
-  await ev(`window.__uploaded = []; const u = FileBrowser.prototype.upload; FileBrowser.prototype.upload = function (files) { window.__uploaded = files.map(f => f.name); }; 1`);
+  await ev(`window.__uploaded = []; window.__uploadOrig = FileBrowser.prototype.upload; FileBrowser.prototype.upload = function (files) { window.__uploaded = files.map(f => f.name); }; 1`);
   await send('Input.dispatchDragEvent', { type: 'drop', x: lp.x, y: lp.y, data: dragData });
   await sleep(300);
   check('松开后上传到当前目录', (await ev(`window.__uploaded.join(',')`)) === 'db-drop.txt');
   check('松开后提示消失', (await ev(`document.querySelector('.vlog .fb').classList.contains('dropping')`)) === false);
   fs.unlinkSync(tmpFile);
+
+  // 拖到画面上：松开后在原位置显示“正在安装”，完成后显示结果；失败时显示原因，悬停看原始报错，点一下关掉
+  await ev(`[...viewers.values()][0].toggleFiles(false); 1`);
+  await sleep(300);
+  const apk = path.join(os.tmpdir(), 'db-drop.apk');
+  fs.writeFileSync(apk, 'fake apk');
+  const sp = JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector('.viewer .screen').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })())`));
+  const dragApk = { items: [], files: [apk], dragOperationsMask: 1 };
+  const drop = async () => {
+    await send('Input.dispatchDragEvent', { type: 'dragEnter', x: sp.x, y: sp.y, data: dragApk });
+    await send('Input.dispatchDragEvent', { type: 'dragOver', x: sp.x, y: sp.y, data: dragApk });
+    await send('Input.dispatchDragEvent', { type: 'drop', x: sp.x, y: sp.y, data: dragApk });
+  };
+  const dropState = () => ev(`(() => { const d = document.querySelector('.viewer .drop'); return d.className + '|' + d.textContent + '|' + d.title; })()`);
+  const waitState = async (s) => { for (let i = 0; i < 30; i++) { if ((await dropState()).startsWith(s)) break; await sleep(100); } return dropState(); };
+  await ev(`window.__pushWait = new Promise(r => setTimeout(r, 600)); 1`);
+  await drop();
+  check('拖到画面上松开：原位置显示正在安装', (await dropState()).startsWith('drop on busy|正在安装 db-drop.apk'), await dropState());
+  check('安装完成：显示已安装', (await waitState('drop on ok|')) === 'drop on ok|已安装 db-drop.apk|', await dropState());
+  await sleep(2800);
+  check('安装完成的提示随后消失', (await dropState()).startsWith('drop|'), await dropState());
+  await ev(`window.__pushWait = null; window.__pushError = 'Performing Streamed Install\\nadb: failed to install /Users/x/.droidbridge/data/uploads/1ffcb081.apk: Failure [INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected: Update version code 5 is older than current 16]'; 1`);
+  await drop();
+  check('安装失败：显示原因', (await waitState('drop on bad|')).startsWith('drop on bad|设备上已装更高版本（16），这个安装包是 5|'), await dropState());
+  check('安装失败：悬停可看原始报错', (await dropState()).includes('INSTALL_FAILED_VERSION_DOWNGRADE'));
+  await ev(`document.querySelector('.viewer .drop').click(); 1`);
+  check('安装失败：点一下关掉提示', (await dropState()).startsWith('drop|'), await dropState());
+  await ev(`window.__pushError = 'Performing Streamed Install\\nadb: failed to install /tmp/a.apk: Failure [INSTALL_FAILED_ODD: something]'; 1`);
+  await drop();
+  check('认不出的错误：去掉 adb 前缀后显示', (await waitState('drop on bad|')).startsWith('drop on bad|INSTALL_FAILED_ODD: something|'), await dropState());
+  await ev(`window.__pushError = null; document.querySelector('.viewer .drop').click(); 1`);
+  fs.unlinkSync(apk);
 
   // 记住的目录已经不存在：自动退回上一级可用目录（模拟服务端返回“文件夹不存在”）
   await ev(`[...viewers.values()][0].toggleFiles(false); localStorage.setItem('db_files_path_R5CT20ABCDE', '/sdcard/Download/gone'); 1`);
@@ -175,6 +207,94 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== un
   await ev(`[...viewers.values()][0].toggleFiles(true); 1`);
   for (let i = 0; i < 20; i++) { await sleep(200); if ((await ev(`[...viewers.values()][0].files.opened === true`)) === true) break; }
   check('记住的目录不存在时退回上一级', (await ev(`[...viewers.values()][0].files.path`)) === '/sdcard/Download', await ev(`[...viewers.values()][0].files.path`));
+
+  // ---- 上传：列表最前面的虚拟行、进度、失败后重试；列表里看不到上传时改为提示 ----
+  // 用假的 XMLHttpRequest 代替上传，由测试决定进度和结果；目录接口可以带上设备上的临时文件
+  await ev(`(() => {
+    FileBrowser.prototype.upload = window.__uploadOrig;
+    window.__xhr = [];
+    window.XMLHttpRequest = class { constructor() { this.upload = {}; window.__xhr.push(this); } open() {} send() {} };
+    const f = window.fetch;
+    window.fetch = async (u, o) => {
+      if (!String(u).includes('/api/files/list')) return f(u, o);
+      const r = await f(u, o);
+      if (!window.__part) return r;
+      const j = await r.json(); j.items = j.items.concat(window.__part);
+      return new Response(JSON.stringify(j), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    return 1;
+  })()`);
+  const ups = () => ev(`[...document.querySelectorAll('.vlog .fb-row.up')].map(r => { const bar = r.querySelector('.fb-prog'); return r.className.replace('fb-row up ', '') + ':' + r.querySelector('b').textContent + ':' + r.querySelector('.fb-pct').textContent + ':' + (bar.classList.contains('indet') ? (parseFloat(getComputedStyle(bar.firstChild).width) > 0 ? '滚动' : '滚动条看不见') : '静止'); }).join(' | ')`);
+  const finish = (i, status, body) => ev(`(() => { const x = window.__xhr[${i}]; x.status = ${status}; x.responseText = ${JSON.stringify(JSON.stringify(body))}; x.onload(); return 1; })()`);
+  await ev(`[...viewers.values()][0].files.upload([{ name: 'big.zip', size: 1000 }, { name: 'notes.txt', size: 500 }]); 1`);
+  check('上传的文件排在列表最前面', (await ev(`[...document.querySelectorAll('.vlog .fb-list > *')].slice(0, 2).every(e => e.classList.contains('up'))`)) === true);
+  check('第一个在上传，第二个排队等待', (await ups()) === 'sending:big.zip::滚动 | queued:notes.txt::静止', await ups());
+  await ev(`window.__xhr[0].upload.onprogress({ lengthComputable: true, loaded: 1000, total: 1000 }); 1`);
+  check('交给电脑后开始写入设备', (await ups()).startsWith('pushing:big.zip::滚动'), await ups());
+  await ev(`window.__part = [{ name: '.big.zip.droidbridge-part', dir: false, size: 400, mtime: 1 }]; 1`);
+  for (let i = 0; i < 30; i++) { await sleep(200); if ((await ups()).includes(':40%')) break; }
+  check('按设备上已写入的大小显示进度', (await ups()).startsWith('pushing:big.zip:40%:静止'), await ups());
+  await ev(`(() => { const L = FileBrowser.prototype.load; window.__loads = 0; FileBrowser.prototype.load = function (p, o) { if (p === '/sdcard/Download' && o && o.force) window.__loads++; return L.call(this, p, o); }; return 1; })()`);
+  await finish(0, 200, { ok: true });
+  await sleep(300);
+  check('传完的打勾，下一个开始上传', (await ups()) === 'done:big.zip::静止 | sending:notes.txt::滚动', await ups());
+  for (let i = 0; i < 20; i++) { await sleep(150); if ((await ev(`window.__loads`)) > 0) break; }
+  check('传完后重新读取目录', (await ev(`window.__loads`)) === 1, await ev(`window.__loads`));
+  for (let i = 0; i < 20; i++) { await sleep(150); if ((await ev(`document.querySelectorAll('.vlog .fb-row.up').length`)) === 1) break; }
+  check('传完的行稍后消失', (await ev(`document.querySelector('.vlog .fb-row.up b').textContent`)) === 'notes.txt', await ups());
+  await finish(1, 400, { error: '没有权限' });
+  await sleep(200);
+  const failedRow = await ev(`(() => { const r = document.querySelector('.vlog .fb-row.up.failed'); return r ? r.querySelector('.fb-err').textContent + '/' + [...r.querySelectorAll('.fb-acts .ib')].map(b => b.title).join() : '(没有失败的行) ' + [...document.querySelectorAll('.vlog .fb-row.up')].map(x => x.className).join(); })()`);
+  check('失败的行留在列表里，写明原因并可重试', failedRow === '没有权限/重试,移除', failedRow);
+  await ev(`document.querySelector('.vlog .fb-row.up.failed .ib[title="重试"]').click(); 1`);
+  await sleep(200);
+  check('点“重试”重新上传', (await ev(`window.__xhr.length`)) === 3 && (await ups()).startsWith('sending:notes.txt'), await ev(`window.__xhr.length`) + ' ' + await ups());
+  await finish(2, 200, { ok: true });
+  // 列表里看不到正在上传的文件时（切到别的目录），用提示跟着进度；回到那个目录，提示消失、行还在
+  const shown = (text) => ev(`[...document.querySelectorAll('.toast')].some(e => e.textContent.includes(${JSON.stringify(text)}))`);
+  await ev(`(() => { const fb = [...viewers.values()][0].files; fb.upload([{ name: 'c.bin', size: 100 }]); fb.go('/sdcard'); return 1; })()`);
+  for (let i = 0; i < 20; i++) { await sleep(150); if (await shown('正在上传 c.bin')) break; }
+  check('切到别的目录：提示显示正在上传', (await shown('正在上传 c.bin')) === true);
+  await ev(`[...viewers.values()][0].files.go('/sdcard/Download'); 1`);
+  for (let i = 0; i < 20; i++) { await sleep(150); if (!(await shown('正在上传 c.bin'))) break; }
+  check('回到上传的目录：提示消失，上传的行还在', (await shown('正在上传 c.bin')) === false && (await ev(`[...document.querySelectorAll('.vlog .fb-row.up b')].some(b => b.textContent === 'c.bin')`)) === true);
+  await ev(`[...viewers.values()][0].files.go('/sdcard'); 1`);
+  for (let i = 0; i < 20; i++) { await sleep(150); if (await shown('正在上传 c.bin')) break; }
+  await finish(3, 200, { ok: true });
+  for (let i = 0; i < 20; i++) { await sleep(150); if (await shown('已上传 1 个文件')) break; }
+  check('全部传完：提示改为已上传', (await shown('已上传 1 个文件')) === true);
+
+  // 列表滚到下面时拖入文件：自动滚回最上面。上传的行不在视野里时（滚走、文件面板切到后台），提示跟着进度；点提示回到那一行
+  for (let i = 0; i < 30; i++) { await sleep(150); if ((await ev(`uploadQueues.get('local|R5CT20ABCDE').jobs.length`)) === 0 && !(await shown('已上传 1 个文件'))) break; }
+  await ev(`[...viewers.values()][0].files.go('/sdcard/Download'); 1`);
+  await sleep(500);
+  // 把列表撑长到 400 多项，再滚到下面
+  const scrolled = await ev(`(() => { const fb = [...viewers.values()][0].files; const items = fb.entries.concat(Array.from({ length: 400 }, (_, i) => ({ name: 'log-' + i + '.txt', dir: false, size: 1, mtime: 1 }))); fb.show(fb.path, { path: fb.path, parent: fb.parent, items, space: null }, true); fb.list.scrollTop = 3000; return fb.list.scrollTop; })()`);
+  check('（准备）列表滚到了下面', scrolled > 0, scrolled);
+  await ev(`[...viewers.values()][0].files.upload([{ name: 'd.bin', size: 100 }]); 1`);
+  check('滚到下面时拖入文件：列表回到最上面，上传的行露出来', (await ev(`(() => { const fb = [...viewers.values()][0].files; return fb.list.scrollTop === 0 && fb.list.querySelector('.fb-row.up').getBoundingClientRect().top >= fb.list.getBoundingClientRect().top; })()`)) === true);
+  check('看得到上传的行时不显示提示', (await shown('正在上传 d.bin')) === false);
+  // 滚动列表：无头浏览器里直接改 scrollTop 不会触发滚动事件（真实滚动时由浏览器发出），所以改完后补发一个
+  const scrollList = (top) => ev(`(() => { const l = [...viewers.values()][0].files.list; l.scrollTop = ${top}; l.dispatchEvent(new Event('scroll')); return 1; })()`);
+  const waitToast = async (want) => { for (let i = 0; i < 20; i++) { await sleep(150); if ((await shown('正在上传 d.bin')) === want) break; } };
+  await scrollList(3000);
+  await waitToast(true);
+  check('滚离上传的行：提示跟着出现', (await shown('正在上传 d.bin')) === true);
+  await scrollList(0);
+  await waitToast(false);
+  check('滚回来：提示消失', (await shown('正在上传 d.bin')) === false);
+  await ev(`[...viewers.values()][0].toggleLog(true); 1`);
+  await waitToast(true);
+  check('文件面板切到后台：提示出现', (await shown('正在上传 d.bin')) === true);
+  await ev(`[...document.querySelectorAll('.toast')].find(e => e.textContent.includes('正在上传 d.bin')).click(); 1`);
+  await waitToast(false);
+  check('点提示：文件面板回到前面，提示消失', (await ev(`[...viewers.values()][0].filesWrap.hidden`)) === false && (await shown('正在上传 d.bin')) === false);
+  await scrollList(3000);
+  await waitToast(true);
+  await ev(`[...document.querySelectorAll('.toast')].find(e => e.textContent.includes('正在上传 d.bin')).click(); 1`);
+  await sleep(300);
+  check('滚离后再点提示：滚回上传的行', (await ev(`(() => { const v = [...viewers.values()][0]; return v.files.list.scrollTop === 0 && v.files.list.querySelector('.fb-row.up').getBoundingClientRect().top >= v.files.list.getBoundingClientRect().top; })()`)) === true);
+  await finish(await ev(`window.__xhr.length - 1`), 200, { ok: true });
 
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
