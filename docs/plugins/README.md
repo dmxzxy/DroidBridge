@@ -635,6 +635,8 @@ db.webpanel("web", { title = "MyGame", dock = "window", entry = "web/index.html"
   droidbridge.theme;
   // 在界面上弹提示，kind: info | ok | warn | error
   droidbridge.notify("已保存", { kind: "ok" });
+  // 打开 DroidBridge 设置 → 插件 里本插件的详情（插件设置在这里填）；老版本宿主没有这个函数，先判断是否存在
+  if (droidbridge.openSettings) droidbridge.openSettings();
 </script>
 ```
 

@@ -877,6 +877,7 @@ addEventListener('message', (e) => {
   const d = e.data;
   if (!d || typeof d !== 'object' || d.__droidbridge !== 1) return;
   if (d.t === 'open') { pluginOpenUrl(ctx.plugin, d.url, { name: d.name, title: d.title, mode: d.mode }); return; }
+  if (d.t === 'settings') { pluginOpenSettings(ctx.plugin); return; }
   if (d.t === 'notify') {
     const kind = d.kind === 'error' ? 'bad' : d.kind === 'warn' ? 'warn' : d.kind === 'ok' ? 'ok' : undefined;
     toast(pluginTxt(d.text), { kind, ms: 5000 });
