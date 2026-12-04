@@ -998,7 +998,7 @@ async fn harmony_mirror_end_to_end() {
     let (status, reply) = post_body(port, "/api/harmony/install", br#"{"serial":"NOT-A-HARMONY-DEVICE"}"#).await;
     assert_eq!(status, 400, "只能给鸿蒙设备登记安装：{reply}");
     let reply = files_call(port, "install", json!({"serial": KEY, "path": format!("{DOWNLOAD}/x.apk"), "job": "no-such-job"})).await;
-    assert_eq!(reply["error"], json!("安装任务不存在"));
+    either_str(reply["error"].as_str().unwrap(), "安装任务不存在", "Install job not found");
     assert!(downloads().is_empty(), "编号不对时不该动手机");
 
     // 手机上没有卓易通：说明要先安装它，不传文件也不动手机
