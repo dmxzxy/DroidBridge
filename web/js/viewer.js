@@ -148,6 +148,8 @@ class Viewer {
     this.eyeEl = h('span', { class: 'vwatch', hidden: true }, h('span', { class: 'ico', html: svg('eye') }), this.eyeNum);
     // 别人正在操作时，画面顶部的一条细提示
     this.ctlBar = h('div', { class: 'ctlbar', hidden: true });
+    // 画面被系统隐藏（密码、支付等安全窗口）时的提示，画面恢复后自动消失
+    this.secureEl = h('div', { class: 'securebar', hidden: true });
     // 真正的键盘输入落在这个隐藏的 textarea 上（canvas 不能触发输入法）
     this.ime = h('textarea', { class: 'ime', autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-label': t('键盘输入') });
     this.textInput = h('input', { class: 'input', placeholder: t('输入文字，回车发送'), enterkeyhint: 'send' });
@@ -207,7 +209,7 @@ class Viewer {
       h('div', { class: 'vmain' },
       h('div', { class: 'vbody' },
         h('div', { class: 'vcol' },
-          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, this.dropEl),
+          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, this.secureEl, this.dropEl),
           this.nav,
           this.typing),
         h('div', { class: 'vtools' },
@@ -319,6 +321,7 @@ class Viewer {
     // 连接断开后会话信息就过期了，等新会话的 viewers 消息再显示
     this.ctlBar.hidden = true;
     this.eyeEl.hidden = true;
+    this.hideSecure();
   }
 
   toggleAudio() {
@@ -537,6 +540,8 @@ class Viewer {
       case 'status': if (!this.gotFrame) this.showOverlay(m.msg, { spin: true }); break;
       case 'viewers': this.onViewers(m); break;
       case 'busy': this.onBusy(m); break;
+      // 画面全黑时查到的设备显示状态
+      case 'secure': this.onSecure(m); break;
       // 服务端发来的简短提示，例如控制通道还在启动时点了画面
       case 'notice': toast(m.msg); break;
       case 'meta': this.setDevNav(m.nav_buttons === true); if (m.device_name && !(typeof devAliasOf === 'function' && devAliasOf(this.dev))) this.nameEl.textContent = m.device_name; this.showOverlay(t('等待画面…'), { spin: true }); break;
@@ -639,7 +644,38 @@ class Viewer {
     f.close();
     this.frames++;
     if (!this.gotFrame) { this.gotFrame = true; this.fails = 0; this.overlay.classList.add('hide'); this.setDot('ok'); }
+    this.trackBlack();
   }
+
+  // ---- 画面被系统隐藏时的提示 ----
+  /** 画面连续全黑：问后端设备是不是停在密码、支付等安全窗口上（这类窗口系统不给投屏，画面就成了黑的） */
+  trackBlack() {
+    // 只看画面本身：缩小到 32×32 再逐像素看，每帧只读约 1 KB
+    if (!this.blackCv) { this.blackCv = document.createElement('canvas'); this.blackCv.width = this.blackCv.height = 32; this.blackG = this.blackCv.getContext('2d', { alpha: false, willReadFrequently: true }); }
+    this.blackG.drawImage(this.canvas, 0, 0, 32, 32);
+    const d = this.blackG.getImageData(0, 0, 32, 32).data;
+    let black = true;
+    for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 24) { black = false; break; }
+    this.blackFrames = black ? (this.blackFrames || 0) + 1 : 0;
+    if (!black) { this.secureAt = 0; this.hideSecure(); return; }
+    // 连续全黑 12 帧（约 0.2–1 秒）才去问；之后每 2 秒问一次，画面恢复就停
+    const now = Date.now();
+    if (this.blackFrames < 12 || now - (this.secureAt || 0) < 2000) return;
+    this.secureAt = now;
+    this.send({ t: 'secure' });
+  }
+  onSecure(m) {
+    // 画面已经不黑了（回复来得晚）：不显示
+    if (!this.blackFrames) return;
+    const state = m.state;
+    const secure = state === 'secure' || state === 'locked';
+    this.secureEl.hidden = !secure;
+    if (!secure) return;
+    this.secureEl.replaceChildren(h('span', { html: svg('lock') }).firstChild, h('span', {},
+      state === 'locked' ? t('手机正在显示锁屏密码界面，画面已由系统隐藏，不是故障。在电脑上输入密码或直接操作手机解锁后，画面会自动恢复。')
+                        : t('手机正在显示密码、支付等安全界面，画面已由系统隐藏，不是故障。键盘输入和点击一般仍然有效；如果输完还要点“确定”，可以按回车或照常点击试试，画面会在安全界面关闭后恢复。')));
+  }
+  hideSecure() { if (!this.secureEl.hidden) this.secureEl.hidden = true; }
   updateStat() {
     if (!this.gotFrame) { this.statEl.textContent = ''; return; }
     this.statEl.textContent = this.frames + ' fps';

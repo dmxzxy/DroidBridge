@@ -539,6 +539,8 @@ const EN = {"外观":"Appearance",
   "👆 「{0}」正在操作":"👆 “{0}” is controlling",
   "「{0}」正在操作，请稍候":"“{0}” is controlling the device — please wait",
   "{0} 正在操作":"{0} is controlling",
+  "手机正在显示锁屏密码界面，画面已由系统隐藏，不是故障。在电脑上输入密码或直接操作手机解锁后，画面会自动恢复。":"The phone is showing its lock-screen password screen. The system hides it from mirroring — this is not a fault. Enter the password here or unlock the phone directly; the picture comes back once it is unlocked.",
+  "手机正在显示密码、支付等安全界面，画面已由系统隐藏，不是故障。键盘输入和点击一般仍然有效；如果输完还要点“确定”，可以按回车或照常点击试试，画面会在安全界面关闭后恢复。":"The phone is showing a secure screen (password or payment). The system hides it from mirroring — this is not a fault. Keyboard input and taps usually still work; if you need to confirm afterwards, try Enter or tap as usual. The picture comes back once the secure screen closes.",
   // 插件
   "插件":"Plugins",
   "正在执行插件操作…":"Running plugin action…",

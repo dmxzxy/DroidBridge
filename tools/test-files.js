@@ -187,8 +187,10 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== un
   await drop();
   check('拖到画面上松开：原位置显示正在安装', (await dropState()).startsWith('drop on busy|正在安装 db-drop.apk'), await dropState());
   check('安装完成：显示已安装', (await waitState('drop on ok|')) === 'drop on ok|已安装 db-drop.apk|', await dropState());
-  await sleep(2800);
-  check('安装完成的提示随后消失', (await dropState()).startsWith('drop|'), await dropState());
+  // 提示显示 2.5 秒后消失；页面在后台时定时器会被浏览器延后，等到它消失为止
+  let gone = '';
+  for (let i = 0; i < 40; i++) { gone = await dropState(); if (gone.startsWith('drop|')) break; await sleep(150); }
+  check('安装完成的提示随后消失', gone.startsWith('drop|'), gone);
   await ev(`window.__pushWait = null; window.__pushError = 'Performing Streamed Install\\nadb: failed to install /Users/x/.droidbridge/data/uploads/1ffcb081.apk: Failure [INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected: Update version code 5 is older than current 16]'; 1`);
   await drop();
   check('安装失败：显示原因', (await waitState('drop on bad|')).startsWith('drop on bad|设备上已装更高版本（16），这个安装包是 5|'), await dropState());

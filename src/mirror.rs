@@ -11,7 +11,7 @@
 //! 文本消息为 JSON：{"type":"status"|"meta"|"session"|"viewers"|"busy"|"clipboard"|
 //!                       "audio"|"error"|"agent"|"log", ...}
 
-use crate::{control, AppState};
+use crate::{adb, control, AppState};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -41,6 +41,8 @@ const RESET_BACKOFF_MAX: Duration = Duration::from_secs(16);
 const RESET_STABLE: Duration = Duration::from_secs(10);
 /// busy 提示按观看者限速
 const BUSY_INTERVAL: Duration = Duration::from_secs(1);
+/// 画面全黑时查询设备显示状态的间隔
+const DISPLAY_POLL: Duration = Duration::from_secs(2);
 /// 观看者 id 最长长度（字符）
 const VID_MAX: usize = 32;
 /// 观看者名称最长长度（字符）
@@ -102,6 +104,10 @@ pub(crate) trait Source: Send + Sync {
     fn kind(&self) -> &'static str;
     /// 这条指令能否发给这类设备；不能时返回给界面的原因
     fn validate(&self, ctl: &control::Ctl) -> Result<(), String>;
+    /// 画面连续全黑时查询设备的显示状态（亮屏 / 锁屏 / 安全窗口）；默认不查询
+    fn display_state<'a>(&'a self, _state: &'a Arc<AppState>, _serial: &'a str) -> Pin<Box<dyn Future<Output = adb::DisplayState> + Send + 'a>> {
+        Box::pin(async { adb::DisplayState::Unknown })
+    }
     /// 运行到会话结束
     fn run<'a>(&'a self, ctx: SourceCtx) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
@@ -360,6 +366,10 @@ struct MirrorState {
     pointers: HashMap<i64, (i32, i32)>,
     /// reset_video 限速
     last_reset: Option<Instant>,
+    /// 上次查询设备显示状态的时刻（画面全黑时才查）
+    display_at: Option<Instant>,
+    /// 上次查询到的设备显示状态
+    display_last: Option<adb::DisplayState>,
     /// 控制权
     arb: Arbiter,
 }
@@ -515,6 +525,8 @@ impl Mirror {
                 audio_state: None,
                 pointers: HashMap::new(),
                 last_reset: None,
+                display_at: None,
+                display_last: None,
                 arb: Arbiter::default(),
             }),
             task: Mutex::new(None),
@@ -739,6 +751,25 @@ impl Mirror {
         let _ = v.tx.try_send(text(json!({"type":"busy","by": by})));
     }
 
+    /// 画面连续全黑时，观看者问一句设备的显示状态（每个会话 2 秒内最多查一次设备，期间直接返回上次结果）
+    async fn display_state(&self, state: &Arc<AppState>) -> adb::DisplayState {
+        let source = {
+            let mut st = self.st.lock().unwrap();
+            let now = Instant::now();
+            if let Some(t) = st.display_at {
+                if now.duration_since(t) < DISPLAY_POLL {
+                    return st.display_last.unwrap_or(adb::DisplayState::Unknown);
+                }
+            }
+            st.display_at = Some(now);
+            st.source.clone()
+        };
+        let Some(source) = source else { return adb::DisplayState::Unknown };
+        let r = source.display_state(state, &self.serial).await;
+        self.st.lock().unwrap().display_last = Some(r);
+        r
+    }
+
     /// 观看者发来的文本消息（控制指令）；成功送入控制通道时返回解析后的指令供插件监听
     fn handle_text(&self, vid: &str, s: &str) -> Option<control::Ctl> {
         let ctl: control::Ctl = match serde_json::from_str(s) {
@@ -901,6 +932,7 @@ impl Mirror {
             st.audio_state = None;
             st.pointers.clear();
                 st.last_reset = None;
+                st.display_at = None;
                 st.arb = Arbiter::default();
             } else if guest.force {
                 // 要求按我的画质设置重启
@@ -1030,6 +1062,7 @@ impl Mirror {
             st.audio_state = None;
             st.pointers.clear();
             st.last_reset = None;
+            st.display_at = None;
             st.arb = Arbiter::default();
             st.generation
         };
@@ -1070,6 +1103,7 @@ impl Mirror {
             st.audio_state = None;
             st.pointers.clear();
             st.last_reset = None;
+            st.display_at = None;
             st.arb = Arbiter::default();
             std::mem::take(&mut st.viewers)
         };
@@ -1196,6 +1230,12 @@ pub async fn run_session(state: Arc<AppState>, serial: String, opts: StreamOpts,
         tokio::select! {
             r = ws_rx.next() => match r {
                 Some(Ok(Message::Text(t))) => {
+                    // 画面全黑时查询设备显示状态（不是控制指令，不走仲裁）
+                    if t.as_str().contains("\"secure\"") {
+                        let r = mirror.display_state(&state).await;
+                        let _ = out_tx.try_send(text(json!({"type":"secure","state": r.as_str()})));
+                        continue;
+                    }
                     if let Some(ctl) = mirror.handle_text(&vid, t.as_str()) {
                         state.plugins.on_user_ctl(&state, &serial, &ctl, mirror.session_size());
                     }

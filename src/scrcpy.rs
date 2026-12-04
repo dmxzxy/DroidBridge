@@ -32,6 +32,11 @@ impl Source for AndroidSource {
         control::encode(ctl).map(|_| ())
     }
 
+    /// 安卓：从系统服务读电源、锁屏和前台窗口的安全标记
+    fn display_state<'a>(&'a self, state: &'a Arc<AppState>, serial: &'a str) -> Pin<Box<dyn Future<Output = adb::DisplayState> + Send + 'a>> {
+        Box::pin(async move { adb::display_state(&state.cfg.adb, serial).await })
+    }
+
     fn run<'a>(&'a self, ctx: SourceCtx) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(run(ctx))
     }

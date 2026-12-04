@@ -108,6 +108,53 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   ts = JSON.parse(await toasts());
   check('服务端的提示显示出来', ts.length === 1 && ts[0].includes('控制通道正在启动'), JSON.stringify(ts));
 
+  // 5c. 画面被系统隐藏（密码、支付等安全窗口）：画面连续全黑时才问后端设备状态；是安全窗口 / 锁屏时提示，画面恢复或状态不符时不提示
+  const secure = () => ev(`(() => { const v = [...viewers.values()][0]; return JSON.stringify({ hidden: v.secureEl.hidden, text: v.secureEl.textContent, black: v.blackFrames }); })()`);
+  const paintScreen = (black) => ev(`(() => { const v = [...viewers.values()][0]; const g = v.canvas.getContext('2d'); g.fillStyle = '${black ? '#000' : '#234'}'; g.fillRect(0, 0, v.canvas.width, v.canvas.height); v.ws.sent = []; v.secureAt = 0; v.blackFrames = 0; 1; })()`);
+  const track = (n) => ev(`(() => { const v = [...viewers.values()][0]; v.ws.sent = []; for (let i = 0; i < ${n}; i++) v.trackBlack(); return v.ws.sent.filter(s => s.includes('"secure"')).length; })()`);
+  // 画面正常：不问
+  await paintScreen(false);
+  check('画面正常时不查询设备状态', (await track(40)) === 0 && JSON.parse(await secure()).hidden === true);
+  // 全黑但帧数不够：不问
+  await paintScreen(true);
+  check('全黑帧数不够时不查询', (await track(11)) === 0);
+  // 全黑 12 帧：问一次；回复“安全窗口”→ 提示（中英文都要能显示）
+  check('全黑 12 帧后查询一次设备状态', (await track(1)) === 1);
+  await feed({ type: 'secure', state: 'secure' });
+  let sc = JSON.parse(await secure());
+  check('安全窗口：显示提示（画面被系统隐藏，不是故障）', sc.hidden === false && sc.text.includes('不是故障') && sc.text.includes('回车'), JSON.stringify(sc));
+  check('安全窗口提示不挡操作', (await ev(`getComputedStyle([...viewers.values()][0].secureEl).pointerEvents`)) === 'none');
+  // 锁屏密码界面：另一种文案
+  await feed({ type: 'secure', state: 'locked' });
+  sc = JSON.parse(await secure());
+  check('锁屏密码界面：显示解锁后恢复的提示', sc.hidden === false && sc.text.includes('解锁后'), JSON.stringify(sc));
+  // 设备亮屏、前台不是安全窗口（深色界面 / 黑色画面）：不提示
+  for (const s of ['awake', 'off', 'unknown']) {
+    await feed({ type: 'secure', state: s });
+    sc = JSON.parse(await secure());
+    if (sc.hidden !== true) break;
+  }
+  check('不是安全窗口（亮屏 / 熄屏 / 未知）时不提示', sc.hidden === true, JSON.stringify(sc));
+  // 2 秒内不重复问；间隔到了再问
+  check('2 秒内不重复查询', (await track(30)) === 0);
+  await ev(`[...viewers.values()][0].secureAt -= 3000; 1`);
+  check('间隔到了再问', (await track(1)) === 1);
+  // 画面恢复：提示立刻消失
+  await feed({ type: 'secure', state: 'secure' });
+  await paintScreen(false);
+  await track(1);
+  sc = JSON.parse(await secure());
+  check('画面恢复后提示消失，不再查询', sc.hidden === true && sc.black === 0, JSON.stringify(sc));
+  // 回复来得晚（画面已经恢复）：不显示
+  await paintScreen(true); await track(12);
+  await paintScreen(false); await track(1);
+  await feed({ type: 'secure', state: 'secure' });
+  check('迟到的回复不会弹出提示', JSON.parse(await secure()).hidden === true);
+  // 英文界面：文案是英文
+  const enText = await ev(`(() => { const zh = LANG; LANG = 'en'; try { const v = [...viewers.values()][0]; v.blackFrames = 20; v.onText({ type: 'secure', state: 'secure' }); return v.secureEl.textContent; } finally { LANG = zh; } })()`);
+  check('英文界面显示英文提示', /not a fault/.test(enText) && !/[\u4e00-\u9fff]/.test(enText), enText);
+  await ev(`[...viewers.values()][0].blackFrames = 0; [...viewers.values()][0].hideSecure(); 1`);
+
   // 6. 设置“截屏后复制到剪贴板”：关着时只保存；开着时保存后自动复制（本机走 /api/media/copy），提示文字不同
   const shot = async () => {
     await ev(`document.querySelector('#toasts').replaceChildren(); [...viewers.values()][0].screenshot(); 1`);

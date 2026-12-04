@@ -238,7 +238,91 @@ fn parse_nav_buttons(out: &str) -> Option<bool> {
     if windows { Some(nav.unwrap_or(false)) } else { None }
 }
 
-/// 查找 adb：命令行参数 > 环境变量 ADB > exe 同目录 platform-tools > 开发目录 third_party > PATH。
+/// 设备当前的显示状态（配合全黑画面判断是不是安全窗口把画面遮黑了）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayState {
+    /// 屏幕亮着，没有锁屏，前台窗口带安全标记（密码、支付等）：画面被系统换成黑色
+    SecureWindow,
+    /// 屏幕亮着，没有锁屏，前台窗口正常：全黑是画面本身黑
+    Awake,
+    /// 屏幕亮着，但停在锁屏 / 密码界面
+    Locked,
+    /// 屏幕关着
+    Off,
+    /// 读不到状态
+    Unknown,
+}
+
+impl DisplayState {
+    /// 发给浏览器的状态名
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SecureWindow => "secure",
+            Self::Awake => "awake",
+            Self::Locked => "locked",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 查询设备显示状态；只在投屏画面连续全黑时才调用
+pub async fn display_state(adb: &Path, serial: &str) -> DisplayState {
+    // 电源状态一行；锁屏状态在窗口服务总览里；每个窗口的属性（前台窗口是否带 SECURE 标记）在窗口列表里
+    let script = "dumpsys power | grep -E 'mWakefulness=|mHoldingDisplaySuspendBlocker='; \
+                  dumpsys window | grep -E 'mDreamingLockscreen=|isStatusBarKeyguard=|mShowingLockscreen='; \
+                  dumpsys window windows | grep -E 'mCurrentFocus=|Window #[0-9]+ Window\\{|fl='";
+    match run_timeout(adb, &["-s", serial, "shell", script], std::time::Duration::from_secs(4)).await {
+        Ok(out) => parse_display_state(&out),
+        Err(_) => DisplayState::Unknown,
+    }
+}
+
+/// 解析 `dumpsys power` + `dumpsys window windows` 的输出，判断设备的显示状态
+fn parse_display_state(out: &str) -> DisplayState {
+    let val = |k: &str| out.lines().find_map(|l| l.split_once(k).map(|(_, v)| v.trim()));
+    let wake = val("mWakefulness=");
+    let holding = val("mHoldingDisplaySuspendBlocker=");
+    if wake.is_none() && holding.is_none() {
+        return DisplayState::Unknown;
+    }
+    // 没有 mWakefulness（旧系统）时看 mHoldingDisplay
+    let on = match (wake, holding) {
+        (Some("Asleep"), _) | (Some("Dozing"), _) | (_, Some("false")) => false,
+        _ => true,
+    };
+    if !on {
+        return DisplayState::Off;
+    }
+    // 锁屏：任一处为真即锁定
+    let locked = ["mDreamingLockscreen=", "isStatusBarKeyguard=", "mShowingLockscreen="]
+        .iter()
+        .any(|k| matches!(val(k), Some("true")));
+    if locked {
+        return DisplayState::Locked;
+    }
+    // 前台窗口带安全标记：密码 / 支付输入框、系统的“是否允许”对话框
+    if secure_focused(out) {
+        return DisplayState::SecureWindow;
+    }
+    DisplayState::Awake
+}
+
+/// `mCurrentFocus=` 指向的窗口是否带 SECURE 标记：在其后的 `Window #N Window{hash ...}` 段里找 `mAttrs=` 行里的 SECURE
+fn secure_focused(out: &str) -> bool {
+    let Some(focus) = out.lines().find_map(|l| l.trim().strip_prefix("mCurrentFocus=")) else { return false };
+    // 形如 Window{a1b2c3 u0 com.bank/com.bank.Pay} 或 null
+    let Some(hash) = focus.trim().strip_prefix("Window{").and_then(|w| w.split_whitespace().next()) else { return false };
+    let mut in_target = false;
+    for line in out.lines().map(str::trim) {
+        if line.starts_with("Window #") {
+            in_target = line.contains(&format!("Window{{{hash} "));
+        } else if in_target && line.starts_with("mAttrs=") {
+            return line.contains(" SECURE");
+        }
+    }
+    false
+}
 pub fn find_adb(cli: Option<PathBuf>) -> PathBuf {
     if let Some(p) = cli {
         return p;
@@ -341,6 +425,41 @@ mod tests {
         ]);
         assert_eq!(v.len(), 4);
         assert!(v.iter().all(|x| x.also.is_empty()));
+    }
+
+    #[test]
+    fn display_state_parsing() {
+        use DisplayState::*;
+        let s = |wake: &str, lock: &str| format!("{wake}\n{lock}\n");
+        // 亮屏、未锁、普通窗口
+        assert_eq!(parse_display_state(&s("  mWakefulness=Awake", "mDreamingLockscreen=false")), Awake);
+        // 锁屏密码界面（bouncer）：isStatusBarKeyguard 为真
+        assert_eq!(parse_display_state(&s("  mWakefulness=Awake", "isStatusBarKeyguard=true")), Locked);
+        // 熄屏
+        assert_eq!(parse_display_state(&s("  mWakefulness=Asleep", "isStatusBarKeyguard=true")), Off);
+        assert_eq!(parse_display_state(&s("  mWakefulness=Dozing", "")), Off);
+        // 旧系统没有 mWakefulness
+        assert_eq!(parse_display_state("  mHoldingDisplaySuspendBlocker=false\n"), Off);
+        assert_eq!(parse_display_state("  mHoldingDisplaySuspendBlocker=true\n"), Awake);
+        // 什么都读不到：状态未知（不提示）
+        assert_eq!(parse_display_state("Can't find service: window\n"), Unknown);
+        assert_eq!(parse_display_state(""), Unknown);
+    }
+
+    #[test]
+    fn display_state_secure_window() {
+        use DisplayState::*;
+        let win = |hash: &str, fl: &str| {
+            format!("  Window #5 Window{{{hash} u0 com.bank/com.bank.Pay}}:\n    mOwnerUid=10123\n    mAttrs={{(0,0)(fill) sim={{adjust=pan}} ty=BASE_APPLICATION fmt=TRANSLUCENT fl={fl} pfl=USER_VISIBLE}}\n")
+        };
+        let dump = |focus: &str, body: &str| format!("  mWakefulness=Awake\n  isStatusBarKeyguard=false\n{focus}\n{body}");
+        // 前台窗口带 SECURE
+        let body = win("a1b2c3", "LAYOUT_IN_SCREEN SECURE") + &win("d4e5f6", "NOT_FOCUSABLE");
+        assert_eq!(parse_display_state(&dump("  mCurrentFocus=Window{a1b2c3 u0 com.bank/com.bank.Pay}", &body)), SecureWindow);
+        // 前台是普通窗口，别的窗口带 SECURE 也不算
+        assert_eq!(parse_display_state(&dump("  mCurrentFocus=Window{d4e5f6 u0 NotificationShade}", &body)), Awake);
+        // 焦点为空
+        assert_eq!(parse_display_state(&dump("  mCurrentFocus=null", &body)), Awake);
     }
 
     #[test]
