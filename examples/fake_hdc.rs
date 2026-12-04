@@ -1,0 +1,271 @@
+//! 端到端测试用的假 hdc（只用标准库，没有新依赖）：被当成 `hdc` 可执行文件使用，
+//! 配合 tests/harmony_mirror.rs 里的假鸿蒙画面服务和控制通道，在没有真机的情况下跑通鸿蒙投屏的完整链路。
+//!
+//! 按参数的行为：
+//!   - 每次调用都把完整参数写一行到 `$FAKE_HDC_LOG`（若设置）；
+//!   - `list targets -v`：打印设备 `$FAKE_HDC_KEY`（默认 HOSFAKE1），`FAKE_HDC_EMPTY=1` 时只打印 `[Empty]`；
+//!   - `-t <设备> shell <命令>`：模拟设备端对几条命令的回应。启动采集服务、控制通道的命令会在状态目录
+//!     `$FAKE_HDC_STATE` 里留下标记，`ps -ef`、`cat /proc/net/unix`、`kill -9` 据此回答；
+//!     `hilog` 先输出一行日志然后一直不退出；“文档”目录里有几个文件（见 `FILES`），
+//!     `stat -c %s <路径>` 给出大小，`head -c <字节数> <路径> | base64` 给出开头的内容
+//!     （设置了 `$FAKE_HDC_NO_HEAD` 时回答 head 不存在）；
+//!   - `file send` 检查本机文件存在；`file recv` 在本机写入该文件的完整内容；
+//!   - `-t <设备> fport tcp:<端口> <socket>`：请测试进程（`$FAKE_HDC_CONTROL` 端口上的一个小服务）在本机该端口
+//!     起一个转发，接到测试里的假服务（画面服务、控制通道各一个）；`fport ls` 列出、`fport rm` 撤销。
+//!
+//! 构建：`cargo build --example fake_hdc`。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// 采集服务和控制通道的假进程号
+const CAST_PID: &str = "4100";
+const INPUT_PID: &str = "4200";
+/// 假设备“文档”目录里的文件：名称、大小（字节）
+const FILES: [(&str, u64); 4] = [("hello.txt", 18), ("large.txt", 3 << 20), ("photo.jpg", 1024), ("wallpaper.jpg", 50 << 20)];
+/// 能在“设备”上加载的采集库：`$FAKE_HDC_LOADABLE`，默认是第一个版本
+fn loadable_lib() -> String {
+    std::env::var("FAKE_HDC_LOADABLE").unwrap_or_else(|_| "libscreen_casting_6.6-20260418.z.so".to_string())
+}
+
+/// 名字是 `name` 的文件
+fn file_of(path: &str) -> Option<&'static (&'static str, u64)> {
+    FILES.iter().find(|(name, _)| path.ends_with(name))
+}
+
+/// 文件从第 `skip` 个字节开始的 `len` 个字节。hello.txt 的内容是固定的一行；其余文件的第 i 个字节是 (i % 251)，
+/// 0x00、换行、回车都会出现
+fn content(name: &str, skip: usize, len: usize) -> Vec<u8> {
+    if name == "hello.txt" {
+        return b"hello from device\n".iter().skip(skip).take(len).copied().collect();
+    }
+    (skip..skip + len).map(|i| (i % 251) as u8).collect()
+}
+
+/// base64 编码，每 76 个字符换一行（和设备上的 base64 一样）
+fn base64(data: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut flat = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let mut unit: String = [18, 12, 6, 0].iter().map(|s| ABC[(n >> s) as usize & 63] as char).collect();
+        // 不足 3 个字节的最后一组：少一个字节补一个 =，少两个补两个
+        let pad = match chunk.len() {
+            1 => 2,
+            2 => 1,
+            _ => 0,
+        };
+        unit.truncate(4 - pad);
+        unit.extend(std::iter::repeat('=').take(pad));
+        flat.push_str(&unit);
+    }
+    let mut out = String::new();
+    for (i, c) in flat.chars().enumerate() {
+        if i > 0 && i % 76 == 0 {
+            out.push('\n');
+        }
+        out.push(c);
+    }
+    out.push('\n');
+    out
+}
+
+fn log(args: &[String]) {
+    let Ok(path) = std::env::var("FAKE_HDC_LOG") else { return };
+    if path.is_empty() {
+        return;
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&path) else { return };
+    let _ = f.write_all(format!("{}\n", args.join(" ")).as_bytes());
+}
+
+fn state() -> Option<PathBuf> {
+    let dir = std::env::var_os("FAKE_HDC_STATE").map(PathBuf::from)?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn shell(cmd: &str) -> String {
+    let state = state();
+    let mark = |name: &str| {
+        if let Some(dir) = &state {
+            let _ = std::fs::write(dir.join(name), b"");
+        }
+    };
+    if cmd.contains("param get const.product.name") {
+        return "HUAWEI Mate Fake\n".to_string();
+    }
+    if cmd.trim() == "hilog" {
+        // 和真的 hilog 一样：输出日志后一直不退出，直到被结束
+        print!("12-03 20:27:04.174   557   557 I I02C01/hmos_cust_carrier_mount/CustCarrierMount: MountCarrierToShared start\n");
+        let _ = std::io::stdout().flush();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    if cmd.contains("stat -c '%F|%s|%Y|%n'") {
+        let mut out = String::new();
+        for (name, size) in FILES {
+            out.push_str(&format!("regular file|{size}|1796310318|{name}\n"));
+        }
+        out.push_str("@@df\nFilesystem 1K-blocks Used Available Use% Mounted on\n/dev/fake 1000 100 900 10% /data\n");
+        return out;
+    }
+    if let Some(rest) = cmd.strip_prefix("stat -c %s ") {
+        // 文件大小；路径外面带着单引号
+        let path = rest.trim().trim_matches('\'');
+        return match file_of(path) {
+            Some((_, size)) => format!("{size}\n"),
+            None => format!("stat: '{path}': No such file or directory\n"),
+        };
+    }
+    if let Some(rest) = cmd.strip_prefix("head -c ") {
+        // 只取文件开头：head -c <字节数> <路径> | base64
+        if std::env::var_os("FAKE_HDC_NO_HEAD").is_some() {
+            return "/bin/sh: head: inaccessible or not found\n".to_string();
+        }
+        let mut words = rest.split_whitespace();
+        let (Some(n), Some(path)) = (words.next(), words.next()) else { return String::new() };
+        let path = path.trim_matches('\'');
+        return match file_of(path) {
+            Some((name, size)) => base64(&content(name, 0, (*size as usize).min(n.parse().unwrap_or(0)))),
+            None => format!("head: {path}: No such file or directory\n"),
+        };
+    }
+    if cmd.contains("uitest start-daemon singleness --extension-name") {
+        if cmd.contains(&loadable_lib()) {
+            mark("cast");
+        }
+        return String::new();
+    }
+    if cmd.contains("uitest start-daemon singleness") {
+        mark("input");
+        return String::new();
+    }
+    if cmd.contains("grep -c scrcpy_grpc_socket") {
+        // 采集服务没起来时它的进程也已经退出：两个数字都是 0
+        return if state.as_ref().is_some_and(|d| d.join("cast").exists()) { "1
+1
+".to_string() } else { "0
+0
+".to_string() };
+    }
+    if cmd.contains("cat /proc/net/unix") {
+        let mut out = String::new();
+        for (name, socket) in [("cast", "@scrcpy_grpc_socket"), ("input", "@uitest_socket")] {
+            if state.as_ref().is_some_and(|d| d.join(name).exists()) {
+                out.push_str(&format!("0: 00000002 0 10000 1 1 196011 {socket}\n"));
+            }
+        }
+        return out;
+    }
+    if cmd.contains("ps -ef") {
+        let mut out = String::from("UID PID PPID C STIME TTY TIME CMD\n");
+        if state.as_ref().is_some_and(|d| d.join("cast").exists()) {
+            out.push_str(&format!(
+                "shell {CAST_PID} 1 0 20:00:00 ? 00:00:00 uitest start-daemon singleness --extension-name {} -scale 1\n",
+                loadable_lib()
+            ));
+        }
+        if state.as_ref().is_some_and(|d| d.join("input").exists()) {
+            out.push_str(&format!("shell {INPUT_PID} 1 0 20:00:00 ? 00:00:00 uitest start-daemon singleness\n"));
+        }
+        return out;
+    }
+    if let Some(pid) = cmd.trim().strip_prefix("kill -9 ") {
+        for (name, fake) in [("cast", CAST_PID), ("input", INPUT_PID)] {
+            if pid.trim() == fake {
+                if let Some(dir) = &state {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn port_of(spec: &str) -> Option<u16> {
+    spec.strip_prefix("tcp:")?.parse().ok()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    log(&args);
+
+    if args.windows(3).any(|w| w[0] == "list" && w[1] == "targets") {
+        if std::env::var("FAKE_HDC_EMPTY").is_ok() {
+            println!("[Empty]");
+        } else {
+            let key = std::env::var("FAKE_HDC_KEY").unwrap_or_else(|_| "HOSFAKE1".to_string());
+            println!("{key}\t\tUSB\tConnected\tlocalhost");
+        }
+        return;
+    }
+    if args.len() < 3 || args[0] != "-t" {
+        return;
+    }
+    let rest = &args[2..];
+    match rest {
+        [cmd @ ..] if cmd[0] == "shell" => {
+            // 设备端命令作为一个整体参数传入
+            let out = shell(&cmd[1..].join(" "));
+            let _ = std::io::stdout().write_all(out.as_bytes());
+        }
+        [cmd @ ..] if cmd[0] == "file" && cmd[1] == "send" => {
+            // 推送的文件必须存在且有内容
+            if !std::path::Path::new(&cmd[2]).is_file() || std::fs::metadata(&cmd[2]).map(|m| m.len() == 0).unwrap_or(true) {
+                println!("[Fail]Error opening file");
+            }
+        }
+        [cmd @ ..] if cmd[0] == "file" && cmd[1] == "recv" => {
+            let (name, size) = file_of(&cmd[2]).copied().unwrap_or(("hello.txt", 18));
+            let _ = std::fs::write(&cmd[3], content(name, 0, size as usize));
+        }
+        [cmd @ ..] if cmd[0] == "fport" && cmd[1] == "ls" => {
+            if let Some(dir) = state() {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(local) = name.strip_prefix("fwd-").and_then(|n| n.strip_suffix(".pid")) {
+                        let remote = std::fs::read_to_string(entry.path()).unwrap_or_default().lines().nth(1).unwrap_or("").to_string();
+                        println!("{}\t\t{local} {remote}    [Forward]", std::env::var("FAKE_HDC_KEY").unwrap_or_else(|_| "HOSFAKE1".to_string()));
+                    }
+                }
+            }
+        }
+        [cmd @ ..] if cmd[0] == "fport" && cmd[1] == "rm" => {
+            if let Some(dir) = state() {
+                let _ = std::fs::remove_file(dir.join(format!("fwd-{}.pid", cmd[2])));
+                let _ = control(&format!("rm {}
+", cmd[2].trim_start_matches("tcp:")));
+            }
+        }
+        // fport tcp:<本机端口> <设备端 socket>：请测试进程在本机该端口起转发
+        [_, local, remote] if rest.len() == 3 && local.starts_with("tcp:") => {
+            let Some(listen) = port_of(local) else { return };
+            let kind = if remote.contains("scrcpy_grpc_socket") { "video" } else { "input" };
+            if control(&format!("add {listen} {kind}
+")).is_some() {
+                if let Some(dir) = state() {
+                    let _ = std::fs::write(dir.join(format!("fwd-{local}.pid")), format!("0
+{remote}
+"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 把一行消息交给测试进程里的转发管理服务，读到 1 个字节表示对方已经处理完
+fn control(msg: &str) -> Option<()> {
+    let port: u16 = std::env::var("FAKE_HDC_CONTROL").ok()?.parse().ok()?;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.write_all(msg.as_bytes()).ok()?;
+    let mut ack = [0u8; 1];
+    s.read_exact(&mut ack).ok()?;
+    Some(())
+}

@@ -38,6 +38,8 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  '
   const send = (method, params = {}) => new Promise(r => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
   const ev = async (x) => { const r = await send('Runtime.evaluate', { expression: x, awaitPromise: true, returnByValue: true }); return r.result.exceptionDetails ? 'EXC ' + (r.result.exceptionDetails.exception?.description || r.result.exceptionDetails.text) : r.result.result?.value; };
   const rclick = async (x, y, menu = true) => {
+    // 上一次的菜单还在时右键只会把它关掉：先等它关掉再右键
+    if (menu) for (let i = 0; i < 20 && (await ev(`!!document.querySelector('.menu')`)); i++) await sleep(100);
     await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'right', clickCount: 1 });
     await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'right', clickCount: 1 });
     await sleep(250);
@@ -243,7 +245,8 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  '
   check('邀请设备：显示二维码', (await ev(`!!document.querySelector('dialog[open] .qrbox svg')`)) === true);
   check('邀请设备：显示剩余时间', /秒后失效/.test(String(await ev(`document.querySelector('dialog[open] .qrstate').textContent`))));
   await ev(`[...document.querySelectorAll('dialog[open]')].pop().close(); 1`);
-  await sleep(1300);
+  // close 事件是异步派发的，页面在后台（无头标签页的 document.hidden 会自己变）时会更慢：等到为止
+  for (let i = 0; i < 40 && (await ev(`window.__inviteDeleted === true`)) !== true; i++) await sleep(150);
   check('邀请设备：关闭时撤销邀请码', (await ev(`window.__inviteDeleted === true`)) === true);
   await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); 1`);
 

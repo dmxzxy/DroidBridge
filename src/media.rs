@@ -104,6 +104,8 @@ pub async fn media_dir(st: &AppState) -> PathBuf {
 #[derive(Default, Clone)]
 pub struct Settings {
     pub media_dir: Option<PathBuf>,
+    /// hdc 可执行文件的路径（用于鸿蒙设备）
+    pub hdc: Option<String>,
 }
 
 fn settings_path(st: &AppState) -> PathBuf {
@@ -113,19 +115,20 @@ fn settings_path(st: &AppState) -> PathBuf {
 pub async fn load_settings(st: &AppState) -> Settings {
     let p = settings_path(st);
     let raw = tokio::fs::read(&p).await.ok();
-    let media_dir = raw
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-        .and_then(|v| v.get("media_dir").and_then(|d| d.as_str()).map(PathBuf::from));
-    Settings { media_dir }
+    let v = raw.as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+    let media_dir = v.as_ref().and_then(|v| v.get("media_dir")).and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let hdc = v.as_ref().and_then(|v| v.get("hdc")).and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    Settings { media_dir, hdc }
 }
 
-async fn save_settings(st: &AppState, media_dir: PathBuf) -> Result<(), String> {
+/// 保存设置；`keep_hdc` 为 true 时保留原来的 hdc 路径
+async fn save_settings(st: &AppState, media_dir: PathBuf, hdc: Option<String>, keep_hdc: bool) -> Result<(), String> {
     let p = settings_path(st);
     if let Some(dir) = p.parent() {
         let _ = tokio::fs::create_dir_all(dir).await;
     }
-    let v = serde_json::json!({ "media_dir": media_dir.to_string_lossy() });
+    let hdc = if keep_hdc { load_settings(st).await.hdc } else { hdc };
+    let v = serde_json::json!({ "media_dir": media_dir.to_string_lossy(), "hdc": hdc });
     let data = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
     tokio::fs::write(&p, data).await.map_err(|e| e.to_string())
 }
@@ -729,12 +732,16 @@ pub async fn media_file_handler(
 
 pub async fn settings_get_handler(State(st): State<Shared>) -> Response {
     let dir = media_dir(&st).await;
-    Json(serde_json::json!({ "media_dir": dir.to_string_lossy() })).into_response()
+    let hdc = load_settings(&st).await.hdc;
+    Json(serde_json::json!({ "media_dir": dir.to_string_lossy(), "hdc": hdc })).into_response()
 }
 
 #[derive(serde::Deserialize)]
 pub struct SettingsReq {
     pub media_dir: String,
+    /// hdc 路径：不传表示不改，传空字符串表示清除
+    #[serde(default)]
+    pub hdc: Option<String>,
 }
 
 pub async fn settings_put_handler(
@@ -757,8 +764,17 @@ pub async fn settings_put_handler(
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return err_resp(StatusCode::BAD_REQUEST, &tr!("无法创建目录：{e}", "Cannot create directory: {e}"));
     }
-    match save_settings(&st, dir.clone()).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "media_dir": dir.to_string_lossy() })).into_response(),
+    let (hdc, keep_hdc) = match body.hdc.as_deref().map(str::trim) {
+        Some(s) if s.is_empty() => (None, false),
+        Some(s) => (Some(s.to_string()), false),
+        None => (None, true),
+    };
+    match save_settings(&st, dir.clone(), hdc, keep_hdc).await {
+        Ok(()) => {
+            crate::hdc::refresh();
+            crate::invalidate_devices();
+            Json(serde_json::json!({ "ok": true, "media_dir": dir.to_string_lossy() })).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }

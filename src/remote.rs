@@ -77,6 +77,13 @@ const SOURCES: &[(&str, &[u8])] = &[
     src!("src/peers.rs"),
     src!("src/remote.rs"),
     src!("src/scrcpy.rs"),
+    src!("src/mirror.rs"),
+    src!("src/hdc.rs"),
+    src!("src/harmony/mod.rs"),
+    src!("src/harmony/grpc.rs"),
+    src!("src/harmony/input.rs"),
+    src!("src/harmony/sps.rs"),
+    src!("src/harmony/files.rs"),
     src!("src/update.rs"),
     src!("src/util.rs"),
     src!("src/bin/desktop.rs"),
@@ -103,6 +110,12 @@ const SOURCES: &[(&str, &[u8])] = &[
     src!("web/plugin-sdk.js"),
     src!("third_party/scrcpy-server"),
     src!("third_party/scrcpy-version.txt"),
+    src!("third_party/hosscrcpy/libscrcpy_server_unix_6.6-20260418.z.so"),
+    src!("third_party/hosscrcpy/libscrcpy_server_unix_6.5-20260313.z.so"),
+    src!("third_party/hosscrcpy/libscrcpy_server_unix_6.4-20260113.z.so"),
+    src!("third_party/hosscrcpy/libscrcpy_server_unix_6.3.1-20260113.z.so"),
+    src!("third_party/hosscrcpy/libscrcpy_server_unix_6.6-20260629.z.so"),
+    src!("third_party/hosscrcpy/uitest_agent_1.1.12.so"),
 ];
 
 /// 源码指纹：用于判断对方是否已运行相同版本、以及二进制缓存是否可复用。
@@ -120,7 +133,8 @@ fn fingerprint(sources: &[(&str, &[u8])]) -> String {
     };
     for (p, b) in sources {
         p.bytes().for_each(&mut feed);
-        let text = *p != "third_party/scrcpy-server";
+        // 二进制文件（scrcpy-server、鸿蒙的 .so）里的 \r 是内容，不能忽略
+        let text = *p != "third_party/scrcpy-server" && !p.ends_with(".so");
         b.iter().filter(|&&x| !(text && x == b'\r')).for_each(|&x| feed(x));
     }
     format!("{h:016x}")

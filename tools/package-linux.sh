@@ -23,6 +23,7 @@ pack() {
   cp -R "$TMP/platform-tools" "$dir/platform-tools"
   cp README.md LICENSE "$dir/"
   cp third_party/scrcpy-LICENSE "$dir/scrcpy-LICENSE.txt"
+  cp third_party/hosscrcpy/LICENSE "$dir/hosscrcpy-LICENSE.txt"
   tar -C "$TMP" -czf "$OUT/$name.tar.gz" "$name"
 }
 

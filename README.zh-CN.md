@@ -48,6 +48,7 @@
 
 - 节点通过 `adb` 把 scrcpy-server 推到设备上运行，设备用 MediaCodec 把屏幕编码成 H.264，经 `adb forward` 传回节点，再通过 WebSocket 转给界面，由 WebCodecs 硬件解码。
 - 触摸、按键等操作按 scrcpy 控制协议发回设备注入。
+- 鸿蒙设备（HarmonyOS NEXT）不经过 adb：节点用 `hdc` 让手机上的系统测试工具加载采集库，画面经 hdc 端口转发传回节点，之后与安卓共用同一套界面和解码。
 - 界面只和自己打开的节点通信，远程电脑上的设备由这个节点中转，因此远程电脑只需开放 HTTP 端口。
 
 ## 下载
@@ -100,6 +101,16 @@
 - USB 设备可在 “…” 菜单选“切换为无线连接”，自动执行 `adb tcpip 5555` 并连接，之后可以拔掉数据线
 
 无线地址会被记住并在后台自动重连；通过 mDNS 公布的已配对设备也会自动重连。
+
+### 鸿蒙设备
+
+HarmonyOS NEXT（5.0 及以上）不支持 adb，DroidBridge 通过 `hdc` 连接这类设备，它们在设备列表里带有“鸿蒙”标记。电脑上要能找到 hdc：它随 DevEco Studio 安装，也可以用 `--hdc <路径>` 或环境变量 `HDC` 指定。
+
+- 支持：投屏，点击和拖动，返回、主页、音量、电源等按键，字母数字输入，截屏和录屏，设备日志，以及“文档”目录的浏览、上传、下载和删除
+- 暂不支持：声音、多指手势、滚轮、剪贴板同步、安装应用、应用管理、性能浮层、插件、无线连接
+- 「设置 → 常规 → 画面」里的分辨率选项暂不生效，画面始终是手机本身的分辨率
+- 手机需要亮屏并解锁才有画面。投屏期间 DroidBridge 会把手机的息屏时间调长，投屏结束后恢复
+- 手机只在画面变化时发送新帧，静止的画面长时间没有新帧是正常现象
 
 ### 声音
 
@@ -261,6 +272,7 @@ DroidBridge 能完全控制连接的设备，因此访问是受限的：
 --allow-host <主机名> 允许通过该域名访问（反向代理时使用，可重复）
 --name <名称>         本机显示名称（默认计算机名）
 --adb <路径>          adb 路径（默认依次查找：随附的 platform-tools、ANDROID_HOME、常见安装位置、PATH）
+--hdc <路径>          hdc 路径，用于鸿蒙设备（默认依次查找：设置文件、环境变量 HDC、SDK 目录、PATH）
 --data <目录>         数据目录（见下）
 --media-dir <目录>    截图与录屏保存目录（默认 <data>/media）
 --lang <zh|en>        界面与提示语言（默认跟随系统，也可用 DROIDBRIDGE_LANG）
@@ -303,8 +315,9 @@ sh tools/package-linux.sh 0.2.0             # Linux
 ## 致谢
 
 - [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）提供设备端的投屏与控制服务
+- [HOScrcpy](https://gitcode.com/OpenHarmonyToolkitsPlaza/HOScrcpy)（MIT）提供鸿蒙设备端的画面采集库
 - [tao](https://github.com/tauri-apps/tao) / [wry](https://github.com/tauri-apps/wry)、[axum](https://github.com/tokio-rs/axum)、[tokio](https://tokio.rs)
 
 ## 许可
 
-DroidBridge 以 [MIT](LICENSE) 许可发布。随附的 scrcpy-server 遵循 Apache-2.0，见 [third_party/README.md](third_party/README.md)。
+DroidBridge 以 [MIT](LICENSE) 许可发布。随附的 scrcpy-server 遵循 Apache-2.0，鸿蒙的采集库遵循 MIT，见 [third_party/README.md](third_party/README.md)。

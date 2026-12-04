@@ -7,6 +7,7 @@
 //!     `push` / `forward` / `forward --remove` / `app_process` 的调用次数与参数；
 //!   - `forward tcp:0 …`：打印 `$FAKE_ADB_PORT`（假设备的监听端口）后退出 0；
 //!   - `shell … app_process …`：一直不退出（模拟 scrcpy-server 常驻），被 kill 时结束；
+//!     设置了 `$FAKE_ADB_SAY` 时，先在 stdout、stderr 各输出一行含这段文字的设备日志；
 //!   - 其他（`start-server`、`devices`、`push`、`forward --remove` …）：退出 0，没有输出。
 //!
 //! 构建：`cargo build --example fake_adb`。注意：`cargo test`（不加 target 过滤）会顺带构建 examples，
@@ -42,6 +43,11 @@ fn main() {
     // `-s SERIAL shell CLASSPATH=… app_process / com.genymobile.scrcpy.Server …`：
     // 模拟常驻的 scrcpy-server，直到被 kill（Forward 移除、会话停止、测试结束）
     if args.iter().any(|a| a == "app_process") {
+        // 设备端日志：一行普通日志（stdout）、一行错误日志（stderr）
+        if let Ok(say) = std::env::var("FAKE_ADB_SAY") {
+            println!("INFO: {say}");
+            eprintln!("ERROR: {say}");
+        }
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }

@@ -567,6 +567,8 @@ pub async fn ensure(st: &Arc<AppState>, serial: &str) -> Arc<Store> {
             st.logs.stores.lock().unwrap().entry(key.clone()).or_insert(opened).clone()
         }
     };
+    // 先选好调试工具（要等设备列表），再拿任务表的锁
+    let tool = Tool::for_device(st, serial).await;
     let mut tasks = st.logs.tasks.lock().unwrap();
     // 无线设备重连后 serial 会变（同一个 uid）：记录任务跟着换到新的 serial
     let stale = tasks.get(&key).is_some_and(|t| t.0 != serial);
@@ -574,7 +576,7 @@ pub async fn ensure(st: &Arc<AppState>, serial: &str) -> Arc<Store> {
         if let Some((_, old)) = tasks.get(&key).filter(|_| stale) {
             old.abort();
         }
-        let task = tokio::spawn(record(st.cfg.adb.clone(), serial.to_string(), store.clone()));
+        let task = tokio::spawn(record(tool.clone(), serial.to_string(), store.clone()));
         tasks.insert(key, (serial.to_string(), task));
     }
     store
@@ -625,24 +627,64 @@ fn remove_stale(root: &Path) {
     }
 }
 
-async fn record(adb_path: PathBuf, serial: String, store: Arc<Store>) {
+/// 读取设备日志和进程信息用的调试工具：安卓用 adb，鸿蒙用 hdc
+#[derive(Clone)]
+enum Tool {
+    Adb(PathBuf),
+    Hdc(PathBuf),
+}
+
+impl Tool {
+    /// 按设备类型选择；查不到设备类型时按安卓处理
+    async fn for_device(st: &AppState, serial: &str) -> Self {
+        match (crate::is_harmony(st, serial).await, crate::hdc::path()) {
+            (true, Some(hdc)) => Self::Hdc(hdc),
+            _ => Self::Adb(st.cfg.adb.clone()),
+        }
+    }
+
+    /// 持续输出设备日志的命令：安卓是 `logcat -v threadtime`，鸿蒙是 `hilog`（不能从指定时间开始，从缓冲区开头输出）
+    fn log_command(&self, serial: &str, extra: &[&str]) -> Option<tokio::process::Command> {
+        match self {
+            Self::Adb(path) => {
+                let mut c = adb::command(path);
+                c.args(["-s", serial, "logcat", "-v", "threadtime"]).args(extra);
+                Some(c)
+            }
+            Self::Hdc(path) => {
+                let mut c = crate::hdc::command(path);
+                c.args(["-t", serial, "shell", "hilog"]);
+                Some(c)
+            }
+        }
+    }
+
+    /// 在设备上执行一条查询命令
+    async fn shell(&self, serial: &str, cmd: &str) -> Result<String, String> {
+        match self {
+            Self::Adb(path) => adb::run(path, &["-s", serial, "shell", cmd]).await,
+            Self::Hdc(path) => crate::hdc::shell(path, serial, cmd, Duration::from_secs(20)).await,
+        }
+    }
+}
+
+async fn record(tool: Tool, serial: String, store: Arc<Store>) {
     loop {
-        record_once(&adb_path, &serial, &store).await;
+        record_once(&tool, &serial, &store).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-/// 跑一次 adb logcat 直到它退出：有记录时从上次的时间接着读，否则读出设备上的整个缓冲区
-async fn record_once(adb_path: &Path, serial: &str, store: &Store) {
+/// 跑一次设备的日志命令（logcat / hilog）直到它退出：有记录时从上次的时间接着读，否则读出设备上的整个缓冲区
+async fn record_once(tool: &Tool, serial: &str, store: &Store) {
     let resume = store.tail();
     let mut variants: Vec<Vec<&str>> = vec![vec![]];
     if let Some((ts, _)) = &resume {
         variants.insert(0, vec!["-T", ts]);
     }
     for (i, extra) in variants.iter().enumerate() {
-        let spawned = adb::command(adb_path)
-            .args(["-s", serial, "logcat", "-v", "threadtime"])
-            .args(extra)
+        let Some(mut spawned) = tool.log_command(serial, extra) else { return };
+        let spawned = spawned
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -738,7 +780,7 @@ async fn query<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Opt
 }
 
 async fn session(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out, ws_rx: &mut SplitStream<WebSocket>) {
-    let adb_path = st.cfg.adb.clone();
+    let tool = Tool::for_device(st, serial).await;
     let mut rx = store.tx.subscribe();
     let mut online = store.online.subscribe();
     let is_online = *online.borrow_and_update();
@@ -774,7 +816,7 @@ async fn session(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out,
                         }
                         let mut na = AppPids::default();
                         if !nf.pkg.is_empty() {
-                            na.live = pidof(&adb_path, serial, &nf.pkg).await;
+                            na.live = pidof(&tool, serial, &nf.pkg).await;
                         }
                         running = !na.live.is_empty();
                         let around = v["around"].as_u64();
@@ -839,7 +881,7 @@ async fn session(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out,
                     }
                     Some("detach") => live = false,
                     Some("top") => {
-                        let msg = match foreground(&adb_path, serial).await {
+                        let msg = match foreground(&tool, serial).await {
                             Some(p) => json!({"type":"top","pkg":p}),
                             None => json!({"type":"notice","msg":tr!("没有识别到前台应用", "No foreground app found")}),
                         };
@@ -885,7 +927,7 @@ async fn session(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out,
                 }
             }
             _ = tick.tick(), if !f.pkg.is_empty() => {
-                let pids = pidof(&adb_path, serial, &f.pkg).await;
+                let pids = pidof(&tool, serial, &f.pkg).await;
                 let now = !pids.is_empty();
                 let known = Arc::make_mut(&mut app);
                 for p in pids {
@@ -919,7 +961,7 @@ pub async fn export(st: &Arc<AppState>, serial: &str, spec: &str) -> Vec<u8> {
     let store = ensure(st, serial).await;
     let mut app = AppPids::default();
     if !f.pkg.is_empty() {
-        app.live = pidof(&st.cfg.adb, serial, &f.pkg).await;
+        app.live = pidof(&Tool::for_device(st, serial).await, serial, &f.pkg).await;
     }
     query(move || {
         if !f.pkg.is_empty() {
@@ -936,12 +978,12 @@ pub async fn export(st: &Arc<AppState>, serial: &str, spec: &str) -> Vec<u8> {
 // ---------------------------------------------------------------- 旧协议
 
 async fn legacy(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out, ws_rx: &mut SplitStream<WebSocket>) {
-    let adb = st.cfg.adb.clone();
+    let tool = Tool::for_device(st, serial).await;
     let serial = serial.to_string();
     let (pkg_tx, pkg_rx) = watch::channel(String::new());
     let (lv_tx, lv_rx) = watch::channel(0u8);
     let stream = legacy_stream(store, out.clone(), lv_rx);
-    let pids = track_pids(adb.clone(), serial.clone(), pkg_rx, out.clone());
+    let pids = track_pids(tool.clone(), serial.clone(), pkg_rx, out.clone());
     let input = async {
         while let Some(Ok(m)) = ws_rx.next().await {
             let Message::Text(t) = m else {
@@ -962,7 +1004,7 @@ async fn legacy(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out, 
             }
             let mut name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             if name == "@top" {
-                match foreground(&adb, &serial).await {
+                match foreground(&tool, &serial).await {
                     Some(p) => name = p,
                     None => {
                         send(out, json!({"type":"notice","msg":tr!("没有识别到前台应用", "No foreground app found")})).await;
@@ -1042,11 +1084,11 @@ async fn legacy_stream(store: Arc<Store>, out: Out, mut lv: watch::Receiver<u8>)
 }
 
 /// 应用过滤：每 2 秒刷新一次包名对应的进程号，变化时通知浏览器
-async fn track_pids(adb_path: PathBuf, serial: String, mut rx: watch::Receiver<String>, out: Out) {
+async fn track_pids(tool: Tool, serial: String, mut rx: watch::Receiver<String>, out: Out) {
     let mut last: (String, Vec<u32>) = (String::new(), Vec::new());
     loop {
         let pkg = rx.borrow_and_update().clone();
-        let pids = if pkg.is_empty() { Vec::new() } else { pidof(&adb_path, &serial, &pkg).await };
+        let pids = if pkg.is_empty() { Vec::new() } else { pidof(&tool, &serial, &pkg).await };
         if (&pkg, &pids) != (&last.0, &last.1) {
             if !send(&out, json!({"type":"filter","pkg":pkg,"pids":pids})).await {
                 return;
@@ -1060,23 +1102,40 @@ async fn track_pids(adb_path: PathBuf, serial: String, mut rx: watch::Receiver<S
     }
 }
 
-async fn pidof(adb_path: &Path, serial: &str, pkg: &str) -> Vec<u32> {
+async fn pidof(tool: &Tool, serial: &str, pkg: &str) -> Vec<u32> {
     // 已校验包名只含 [A-Za-z0-9._:]，可安全拼进设备端 shell
-    match adb::run(adb_path, &["-s", serial, "shell", &format!("pidof {pkg}")]).await {
+    match tool.shell(serial, &format!("pidof {pkg}")).await {
         Ok(o) => o.split_whitespace().filter_map(|t| t.parse().ok()).collect(),
         Err(_) => Vec::new(),
     }
 }
 
-async fn foreground(adb_path: &Path, serial: &str) -> Option<String> {
+async fn foreground(tool: &Tool, serial: &str) -> Option<String> {
+    if let Tool::Hdc(_) = tool {
+        return foreground_harmony(&tool.shell(serial, "aa dump -a").await.ok()?);
+    }
     for cmd in [
         "dumpsys activity activities | grep -E 'ResumedActivity|mFocusedApp'",
         "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
     ] {
-        if let Ok(o) = adb::run(adb_path, &["-s", serial, "shell", cmd]).await {
+        if let Ok(o) = tool.shell(serial, cmd).await {
             if let Some(p) = o.lines().find_map(component_pkg) {
                 return Some(p);
             }
+        }
+    }
+    None
+}
+
+/// 鸿蒙的任务列表（`aa dump -a`）：状态为 FOREGROUND 的那个应用
+fn foreground_harmony(out: &str) -> Option<String> {
+    let mut bundle = None;
+    for line in out.lines() {
+        if let Some(b) = line.trim().strip_prefix("bundle name [") {
+            bundle = b.strip_suffix(']');
+        }
+        if line.contains("state #FOREGROUND") {
+            return bundle.filter(|b| valid_pkg(b)).map(str::to_string);
         }
     }
     None
@@ -1094,6 +1153,17 @@ fn component_pkg(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harmony_lines() {
+        // hilog 的行与 logcat 的列一致，只是标签里多了域名
+        let p = parse("12-03 20:27:04.174   557   557 W I02C01/hmos_cust_carrier_mount/CustCarrierMount: MountCarrierToShared start").unwrap();
+        assert_eq!((p.ts, p.pid, p.lv), ("12-03 20:27:04.174", 557, 3));
+        assert_eq!(p.tag, "I02C01/hmos_cust_carrier_mount/CustCarrierMount");
+        let dump = "User ID #100\n  current mission lists:{\n    Mission ID #62  mission name [#x]  lockedState #0\n      AbilityRecord ID #158\n        app name [com.huawei.hmos.settings]\n        main name [com.huawei.hmos.settings.MainAbility]\n        bundle name [com.huawei.hmos.settings]\n        ability type [PAGE]\n        state #BACKGROUND  start time [58940]\n      ExtensionRecords:\n        uri [/y]\n      AbilityRecord ID #50   state #ACTIVE   start time [24840]\n      main name [AiDataServiceAbility]\n      bundle name [com.huawei.hmos.aidataservice]\n      ability type [SERVICE]\n      app state #FOREGROUND\n";
+        assert_eq!(foreground_harmony(dump).as_deref(), Some("com.huawei.hmos.aidataservice"));
+        assert_eq!(foreground_harmony("nothing"), None);
+    }
 
     #[test]
     fn pkg() {

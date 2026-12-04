@@ -287,6 +287,7 @@ function devRows(hst, emptyEl) {
     }, h('span', { class: 'dot ' + (ready ? 'ok' : 'warn') }),
       h('div', { class: 't' }, h('b', {}, alias || d.model || d.serial)),
       d.wireless ? h('span', { class: 'wl', html: svg('wifi') }) : null,
+      d.kind === 'harmony' ? h('span', { class: 'meta-tag' }, t('鸿蒙')) : null,
       tagText ? h('span', { class: 'meta-tag' }, tagText) : null,
       ...pluginBadges(hst, d),
       ready ? null : h('span', { class: 'st' }, STATE_TEXT[d.state] || d.state),
@@ -303,7 +304,8 @@ function deviceItems(hst, dev) {
       ? { icon: 'x', label: t('关闭投屏'), fn: () => open.close() }
       : { icon: 'phone', label: t('开始投屏'), fn: () => openViewer(hst, dev) }) : null,
     ready ? '-' : null,
-    ready ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
+    // 应用管理只支持安卓
+    ready && dev.kind !== 'harmony' ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
     ready ? { icon: 'folder', label: t('文件管理…'), fn: () => open ? open.toggleFiles(true) : filesDialog(hst, dev) } : null,
     ready ? '-' : null,
     ...pluginMenuItems(hst, 'device', { serial: dev.serial }),

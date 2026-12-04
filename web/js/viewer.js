@@ -119,7 +119,9 @@ function viewerWho() {
 class Viewer {
   constructor(host, dev) {
     this.host = host; this.dev = dev; this.key = host.id + '|' + dev.serial;
-    this.audioOn = pref.get('audio', '0') === '1'; this.fails = 0;
+    // 鸿蒙设备：没有声音，不能旋转、粘贴剪贴板、安装 APK，插件和性能数据也只支持安卓
+    this.harmony = dev.kind === 'harmony';
+    this.audioOn = !this.harmony && pref.get('audio', '0') === '1'; this.fails = 0;
     this.vid = viewerVid(); this.forceNext = false; this.busyAt = 0;
     this.vw = 0; this.vh = 0; this.bytes = 0; this.frames = 0; this.lastKeyReq = 0;
     this.pointers = new Map();
@@ -166,9 +168,11 @@ class Viewer {
     this.filesBtn = ib('folder', t('文件'), () => this.toggleFiles());
     this.audioBtn = ib('headphones', t('转发声音'), () => this.toggleAudio());
     this.audioBtn.classList.toggle('on', this.audioOn);
+    this.audioBtn.hidden = this.harmony;
     this.recBtn = ib('record', t('录制屏幕'), () => this.toggleRecord());
     this.recEl = h('span', { class: 'rec', hidden: true });
     this.perfBtn = ib('activity', t('性能数据'), () => this.togglePerf());
+    this.perfBtn.hidden = this.harmony;
     this.perfEl = h('div', { class: 'perf', hidden: true });
     this.aiLabel = h('span', { class: 'ai-l' });
     this.aiBtn = h('button', { type: 'button', onclick: () => this.setAgentPaused(!this.aiPaused) }, t('暂停'));
@@ -191,7 +195,9 @@ class Viewer {
       ib('home', pill ? t('主页') : t('主页 (中键)'), key(AKEY.HOME)),
       ib('recent', t('最近任务'), key(AKEY.APP_SWITCH)));
     // 拖文件进来时提示“松开以安装”，松开后在同一块地方显示进度和结果
-    this.dropTxt = h('span', { class: 'drop-txt' }, t('松开以安装 APK 或传到手机'));
+    this.dropTxt = h('span', { class: 'drop-txt' }, t(this.harmony ? '松开以传到手机' : '松开以安装 APK 或传到手机'));
+    const rotate = ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' }));
+    rotate.hidden = this.harmony;
     this.dropIco = h('span', { class: 'drop-ico', html: svg('check') });
     this.dropEl = h('div', { class: 'drop' }, h('span', { class: 'spin' }), this.dropIco, this.dropTxt);
     this.dropEl.addEventListener('click', () => { if (this.dropEl.classList.contains('bad')) this.dropShow(''); });
@@ -206,7 +212,7 @@ class Viewer {
           this.typing),
         h('div', { class: 'vtools' },
           ib('power', t('电源键'), key(AKEY.POWER)), ib('volUp', t('音量 +'), key(AKEY.VOLUME_UP)), ib('volDown', t('音量 −'), key(AKEY.VOLUME_DOWN)),
-          ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' })),
+          rotate,
           h('div', { class: 'sep' }),
           ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.kbBtn, this.audioBtn, this.logBtn, this.filesBtn, this.plugBtn, this.perfBtn, this.moreBtn)),
       this.vlog),
@@ -217,26 +223,29 @@ class Viewer {
 
   moreMenu() { menu(this.moreBtn, this.moreItems()); }
   moreItems() {
-    return [
-      { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) },
+    const android = item => this.harmony ? null : item;
+    const items = [
+      android({ icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) }),
       { icon: 'folder', label: t('文件管理…'), fn: () => this.toggleFiles(true) },
       { icon: 'max', label: t('在新窗口中管理文件'), fn: () => filesDialog(this.host, this.dev) },
       '-',
-      { icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) },
-      { icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) },
+      android({ icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) }),
+      android({ icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) }),
       '-',
-      { icon: 'moon', label: t('关闭手机屏幕（投屏继续）'), fn: () => this.send({ t: 'power', on: false }) },
-      { icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) },
+      android({ icon: 'moon', label: t('关闭手机屏幕（投屏继续）'), fn: () => this.send({ t: 'power', on: false }) }),
+      android({ icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) }),
       '-',
-      { icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() },
-      { icon: 'upload', label: t('安装 APK / 传文件…'), fn: () => this.fileInput.click() },
+      android({ icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() }),
+      { icon: 'upload', label: t(this.harmony ? '传文件…' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
       '-',
-      this.dev.wireless
+      android(this.dev.wireless
         ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
-        : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) },
+        : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) }),
       { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
       { icon: 'x', label: t('关闭投屏'), fn: () => this.close() },
-    ];
+    ].filter(Boolean);
+    // 去掉因隐藏菜单项而多出来的分隔线
+    return items.filter((it, i) => it !== '-' || (i > 0 && items[i - 1] !== '-' && i < items.length - 1));
   }
 
   wsUrl() {
@@ -392,6 +401,8 @@ class Viewer {
       btn.classList.toggle('on', open && this.activeDock === k);
       btn.classList.toggle('bg', !!alive && !(open && this.activeDock === k));
     }
+    // 文件面板刚被切到后台时，正在上传的提示要跟上（不依赖列表自己发出的滚动事件）
+    if (this.files) uploadSync(this.files.uq);
   }
 
   activateDock(kind) {
@@ -634,10 +645,10 @@ class Viewer {
     this.frames = 0; this.bytes = 0;
   }
 
-  /** 把文字输入到设备：ASCII 直接注入按键，其他文字（中文、emoji…）通过剪贴板粘贴 */
+  /** 把文字输入到设备：ASCII 直接注入按键，其他文字（中文、emoji…）通过剪贴板粘贴；鸿蒙没有剪贴板通道，一律直接输入 */
   typeText(text) {
     if (!text) return;
-    if (/^[ -~]*$/.test(text)) { this.send({ t: 'text', text }); return; }
+    if (this.harmony || /^[ -~]*$/.test(text)) { this.send({ t: 'text', text }); return; }
     this.send({ t: 'clipboard', text, paste: true });
   }
   sendRaw(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
@@ -695,6 +706,7 @@ class Viewer {
   }
 
   togglePerf() {
+    if (this.harmony) return;
     this.perfOn = !this.perfOn;
     this.perfBtn.classList.toggle('on', this.perfOn);
     this.perfEl.hidden = !this.perfOn;
@@ -897,7 +909,7 @@ class Viewer {
   }
   async sendFiles(files) {
     for (const f of files) {
-      const apk = /\.apk$/i.test(f.name);
+      const apk = !this.harmony && /\.apk$/i.test(f.name);
       this.dropShow('busy', (apk ? t('正在安装 ') : t('正在传输 ')) + f.name + '…');
       // 有的手机要在设备上点“安装”，稍久时提醒一句
       const hint = setTimeout(() => { if (apk && this.dropEl.classList.contains('busy')) this.dropTxt.textContent = t('设备上如出现安装提示，请点“允许”'); }, 10000);
@@ -1014,7 +1026,7 @@ class Viewer {
     c.addEventListener('contextmenu', e => { e.preventDefault(); this.send({ t: 'back', action: 0 }); this.send({ t: 'back', action: 1 }); });
     c.addEventListener('auxclick', e => { if (e.button === 1) { e.preventDefault(); this.pressKey(AKEY.HOME); } });
     c.addEventListener('wheel', e => {
-      if (!this.vw) return;
+      if (!this.vw || this.harmony) return;   // 鸿蒙不支持滚轮
       e.preventDefault();
       const k = e.deltaMode === 1 ? 1 / 3 : 1 / 100, cl = v => Math.max(-16, Math.min(16, v));
       this.send({ t: 'scroll', ...this.pos(e), hs: cl(-e.deltaX * k), vs: cl(-e.deltaY * k) });
@@ -1022,7 +1034,7 @@ class Viewer {
     const down = (e) => {
       if (e.isComposing || e.keyCode === 229) return;   // 输入法正在组词
       if (runHotkey(e, this)) return true;   // 设置里的快捷键
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); this.paste(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); if (!this.harmony) this.paste(); return; }
       if (e.key === 'Escape' && !document.fullscreenElement) { e.preventDefault(); this.pressKey(AKEY.BACK); return; }
       if (e.ctrlKey && /^[a-z]$/i.test(e.key)) { e.preventDefault(); this.pressKey(29 + e.key.toLowerCase().charCodeAt(0) - 97, 0x3000); return; }
       const code = KEYMAP[e.key];

@@ -126,11 +126,15 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   const box = JSON.parse(await ev(`JSON.stringify((() => { const r = [...viewers.values()][0].canvas.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })())`));
   await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 });
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+  // 点完画面等焦点落到投屏的隐藏输入区再按键（CI 上点击生效有快有慢）；截屏结果也等到为止
+  const focused = async () => ev(`document.activeElement === [...viewers.values()][0].ime`);
+  const waitFocus = async () => { for (let i = 0; i < 40 && (await focused()) !== true; i++) await sleep(100); return (await ev(`document.activeElement && (document.activeElement.tagName + '.' + document.activeElement.className)`)) === 'TEXTAREA.ime'; };
+  const f1 = await waitFocus();
   const shotsBefore = await ev(`window.__shots || 0`);
   await key('S', 'KeyS', 83, 10);
-  await sleep(600);
-  const hk = JSON.parse(await ev(`JSON.stringify({ shots: (window.__shots || 0) - ${shotsBefore}, sent: [...viewers.values()][0].ws.sent.filter(s => !String(s).includes('"touch"')).length })`));
-  check('Ctrl+Shift+S 截屏，按键不发给手机', hk.shots === 1 && hk.sent === 0, JSON.stringify(hk));
+  let hk;
+  for (let i = 0; i < 30; i++) { await sleep(100); hk = JSON.parse(await ev(`JSON.stringify({ shots: (window.__shots || 0) - ${shotsBefore}, sent: [...viewers.values()][0].ws.sent.filter(s => !String(s).includes('"touch"')).length })`)); if (hk.shots) break; }
+  check('Ctrl+Shift+S 截屏，按键不发给手机', f1 && hk.shots === 1 && hk.sent === 0, JSON.stringify({ focused: f1, ...hk }));
   const hkOpen = JSON.parse(await ev(`(() => { settingsDialog('hotkeys'); const rows = [...document.querySelectorAll('.set-page .set-r')]; rows.find(r => r.textContent.includes('下拉通知栏')).querySelector('.keys').click(); return JSON.stringify({ rows: rows.length, want: HOTKEYS.length, rec: (document.querySelector('.keys.rec') || {}).textContent || '' }); })()`));
   check('设置 → 快捷键：每个操作一行，点按键进入记录', hkOpen.rows === hkOpen.want && hkOpen.rows >= 15 && hkOpen.rec.includes('按下组合键'), JSON.stringify(hkOpen));
   await key('K', 'KeyK', 75, 10);
@@ -138,9 +142,10 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   const hkSaved = JSON.parse(await ev(`JSON.stringify({ pref: JSON.parse(pref.get('hotkeys', '{}')), caps: [...[...document.querySelectorAll('.set-page .set-r')].find(r => r.textContent.includes('下拉通知栏')).querySelector('.keys').querySelectorAll('kbd')].map(k => k.textContent).join('+'), rec: !!document.querySelector('.keys.rec') })`));
   check('按下 Ctrl+Shift+K 记录到「下拉通知栏」', hkSaved.pref.notif === 'ctrl+shift+k' && hkSaved.caps === 'Ctrl+Shift+K' && !hkSaved.rec, JSON.stringify(hkSaved));
   await ev(`document.querySelector('dialog.settings').close(); [...viewers.values()][0].ws.sent = []; 1`);
+  const f2 = await waitFocus();
   await key('K', 'KeyK', 75, 10);
   await sleep(150);
-  check('投屏里按 Ctrl+Shift+K 发出下拉通知栏', (await ev(`[...viewers.values()][0].ws.sent.some(s => s.includes('"notif"'))`)) === true);
+  check('投屏里按 Ctrl+Shift+K 发出下拉通知栏', f2 && (await ev(`[...viewers.values()][0].ws.sent.some(s => s.includes('"notif"'))`)) === true, 'focused: ' + f2);
   await ev(`pref.set('hotkeys', '{}'); 1`);
 
   // 6c. 日志面板：打开就有这台设备之前的日志；滚上去接着取更早的；过滤交给服务端；滚上去时新日志不跳动

@@ -80,6 +80,28 @@ async fn run_merged(adb: &Path, args: &[&str]) -> Result<String, String> {
     if out.status.success() { Ok(text) } else { Err(text.trim().to_string()) }
 }
 
+/// 设备类型，由发现它的调试工具决定
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Android,
+    Harmony,
+}
+
+impl DeviceKind {
+    fn is_android(&self) -> bool {
+        *self == Self::Android
+    }
+}
+
+impl serde::Serialize for DeviceKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            Self::Android => "android",
+            Self::Harmony => "harmony",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Device {
     pub serial: String,
@@ -96,6 +118,15 @@ pub struct Device {
     /// 同一台设备同时连着的其他方式（USB 与无线的 serial），列表里只显示其中一条
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
+    /// 设备类型；安卓设备不输出这个字段
+    #[serde(skip_serializing_if = "DeviceKind::is_android")]
+    pub kind: DeviceKind,
+}
+
+impl Device {
+    pub fn is_harmony(&self) -> bool {
+        self.kind == DeviceKind::Harmony
+    }
 }
 
 pub fn is_wireless(serial: &str) -> bool {
@@ -132,6 +163,7 @@ fn parse_devices(out: &str) -> Vec<Device> {
             wireless: is_wireless(serial),
             uid: if is_wireless(serial) { String::new() } else { serial.to_string() },
             also: Vec::new(),
+            kind: DeviceKind::Android,
         };
         for p in parts {
             if let Some((k, v)) = p.split_once(':') {
@@ -288,6 +320,7 @@ mod tests {
             device: String::new(),
             transport_id: String::new(),
             also: Vec::new(),
+            kind: DeviceKind::Android,
         };
         // USB 优先，无线的 serial 记在 also
         let v = merge_same(vec![d("192.168.1.5:5555", "device", "ABC", "OPD2407"), d("ABC", "device", "ABC", "OPD2407")]);

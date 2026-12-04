@@ -48,6 +48,7 @@ See and control Android devices from your computer — not only the ones plugged
 
 - A node pushes scrcpy-server to the device through `adb`. The device encodes its screen to H.264 with MediaCodec; the stream comes back over `adb forward`, is relayed over WebSocket, and is decoded in hardware with WebCodecs.
 - Touch and key events are sent back using the scrcpy control protocol.
+- HarmonyOS NEXT devices do not go through adb: the node uses `hdc` to have the phone's system test tool load a screen-capturing library, and the video comes back over an hdc port forward. From there the same UI and decoder are used as for Android.
 - The UI only talks to its own node; devices on remote computers are proxied by that node, so remote computers only need their HTTP port reachable.
 
 ## Download
@@ -100,6 +101,16 @@ Click the Wi-Fi icon next to **This computer** (or **Connect device wirelessly�
 - For a USB device, **…** → **Switch to wireless** runs `adb tcpip 5555` and connects; then you can unplug it
 
 Wireless addresses are remembered and reconnected in the background; paired devices advertised over mDNS are reconnected too.
+
+### HarmonyOS devices
+
+HarmonyOS NEXT (5.0 and later) has no adb support, so DroidBridge connects to these devices through `hdc`; they carry a **HarmonyOS** tag in the device list. The computer must be able to find hdc: it comes with DevEco Studio, or can be set with `--hdc <path>` or the `HDC` environment variable.
+
+- Supported: mirroring, clicking and dragging, Back / Home / volume / power keys, letters and digits, screenshots and recording, the device log, and browsing, uploading, downloading and deleting files in the **Documents** folder
+- Not yet supported: audio, multi-touch, scroll wheel, clipboard sync, installing apps, the app list, the performance overlay, plugins, wireless connections
+- The **Resolution** option under Settings → General → Video has no effect yet: the picture always comes at the phone's own resolution
+- The phone's screen must be on and unlocked to produce video. While mirroring, DroidBridge lengthens the phone's screen-off timeout and restores it afterwards
+- The phone only sends a new frame when the picture changes, so a still screen produces no frames
 
 ### Audio
 
@@ -261,6 +272,7 @@ DroidBridge gives full control over the attached devices, so access is limited:
 --allow-host <host>   Allow access through this host name (reverse proxy; repeatable)
 --name <name>         Display name (default: computer name)
 --adb <path>          Path to adb (default: bundled platform-tools, ANDROID_HOME, common locations, PATH)
+--hdc <path>          Path to hdc for HarmonyOS devices (default: settings file, HDC environment variable, SDK folders, PATH)
 --data <dir>          Data directory (see below)
 --media-dir <dir>     Where to save screenshots and recordings (default: <data>/media)
 --lang <zh|en>        UI and message language (default: system; or DROIDBRIDGE_LANG)
@@ -297,7 +309,10 @@ src/access.rs       access control: cross-site blocking, authorization requests,
 src/main.rs         server entry point
 src/bin/desktop.rs  desktop app (tao + wry)
 src/adb.rs          adb invocation and device list
-src/scrcpy.rs       mirroring session: start scrcpy-server, relay video and control
+src/hdc.rs          hdc invocation and HarmonyOS device list
+src/mirror.rs       shared mirroring session: viewers, control arbitration, frame delivery
+src/scrcpy.rs       Android video source: start scrcpy-server, relay video and control
+src/harmony/        HarmonyOS video source: screen-cast service, gRPC client, touch and key input, files
 src/control.rs      JSON control messages → scrcpy v5 control protocol
 src/logcat.rs       device log recording (disk), filtering and paging; live stream for plugins and old clients
 src/peers.rs        remote computer storage, HTTP / WebSocket proxy
@@ -386,8 +401,9 @@ Binary messages on `/ws/stream` are `[flags u8][pts u64 BE][H.264 Annex-B]` (fla
 ## Acknowledgements
 
 - [scrcpy](https://github.com/Genymobile/scrcpy) (Apache-2.0) provides the on-device mirroring and control server
+- [HOScrcpy](https://gitcode.com/OpenHarmonyToolkitsPlaza/HOScrcpy) (MIT) provides the screen-capturing library used on HarmonyOS devices
 - [tao](https://github.com/tauri-apps/tao) / [wry](https://github.com/tauri-apps/wry), [axum](https://github.com/tokio-rs/axum), [tokio](https://tokio.rs)
 
 ## License
 
-DroidBridge is released under the [MIT](LICENSE) license. The bundled scrcpy-server is Apache-2.0; see [third_party/README.md](third_party/README.md).
+DroidBridge is released under the [MIT](LICENSE) license. The bundled scrcpy-server is Apache-2.0 and the HarmonyOS capturing libraries are MIT; see [third_party/README.md](third_party/README.md).

@@ -716,5 +716,22 @@ async fn shared_mirror_end_to_end() {
     assert_eq!(json_of(&clip).unwrap()["text"], "hello-clipboard");
     expect_never_msg(&mut b3, "clipboard（B 不是控制者）", Duration::from_millis(700), |m| is_type(m, "clipboard")).await;
 
+    // ---------------------------------------------------------------- j
+    // 设备端日志里的错误行（带 ERROR / WARN / Exception）作为 {"type":"log","msg":…} 推给观看者，普通日志不推
+    drop(b3);
+    drop(a3);
+    wait_json(port, "/api/mirrors", "空列表", TIMEOUT, |v| v["list"].as_array().is_some_and(|l| l.is_empty())).await;
+    unsafe {
+        std::env::set_var("FAKE_ADB_SAY", "something went wrong");
+    }
+    let mut a4 = connect(port, "vidA", "Alice", "").await;
+    let got = recv_all_until(&mut a4, "设备日志", SLOW, |msgs| msgs.iter().any(|m| is_type(m, "log"))).await;
+    // 普通日志比错误日志先输出；再等一会儿确认没有别的日志消息
+    expect_never_msg(&mut a4, "更多的日志消息", Duration::from_millis(300), |m| is_type(m, "log")).await;
+    let logs: Vec<Value> = got.iter().filter_map(|m| json_of(m).filter(|v| v["type"] == "log")).collect();
+    assert_eq!(logs.len(), 1, "只应该推送给观看者错误的那一行：{got:?}");
+    assert_eq!(logs[0]["msg"], "ERROR: something went wrong");
+    assert!(got.iter().all(|m| m.is_binary() || json_of(m).is_some()), "文本消息都必须是 JSON：{got:?}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

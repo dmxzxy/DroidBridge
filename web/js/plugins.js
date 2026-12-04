@@ -1766,6 +1766,13 @@ function pluginToolbarEntries(devId, pinned) {
 
 function pluginViewerUpdate(v) {
   if (!v || !v.plugBtn) return;
+  // 插件通过 adb 操作设备，鸿蒙设备上不显示插件入口
+  if (v.harmony) {
+    v.plugPins.replaceChildren();
+    v.plugBtn.hidden = true;
+    pluginDockClose(v);
+    return;
+  }
   const devId = pluginDevId(v.host, v.dev.serial);
   const panels = pluginPanelsFor(devId, 'device');
   const menus = pluginToolbarEntries(devId, false);

@@ -21,6 +21,7 @@ Copy-Item target\release\droidbridge.exe (Join-Path $dist 'droidbridge-server.ex
 Copy-Item third_party\platform-tools (Join-Path $dist 'platform-tools') -Recurse
 Copy-Item start-server.bat, README.md, LICENSE $dist
 Copy-Item third_party\scrcpy-LICENSE (Join-Path $dist 'scrcpy-LICENSE.txt')
+Copy-Item third_party\hosscrcpy\LICENSE (Join-Path $dist 'hosscrcpy-LICENSE.txt')
 
 $zipName = if ($Version) { "DroidBridge-$Version-windows-x64.zip" } else { 'DroidBridge-win64.zip' }
 $zip = Join-Path $PSScriptRoot "dist\$zipName"

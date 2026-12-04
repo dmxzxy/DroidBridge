@@ -32,6 +32,8 @@ const FILE_PLACES = [
   ['/sdcard', '存储根目录'], ['/sdcard/Download', '下载'], ['/sdcard/DCIM', '相机'], ['/sdcard/Pictures', '图片'],
   ['/sdcard/Movies', '视频'], ['/sdcard/Documents', '文档'], ['/sdcard/Android/data', '应用数据'],
 ];
+// 鸿蒙设备只能访问“文档”目录
+const HOS_ROOT = '/storage/media/100/local/files/Docs';
 
 /** 带进度的上传；失败时抛出服务端返回的错误信息 */
 function xhrUpload(url, file, onProgress) {
@@ -175,7 +177,10 @@ class FileBrowser {
   /** opts.compact：侧栏模式（窄）；opts.onClose：侧栏的关闭按钮 */
   constructor(hst, dev, opts = {}) {
     this.hst = hst; this.dev = dev; this.opts = opts;
-    this.path = pref.get('files_path_' + dev.serial, '/sdcard');
+    // 鸿蒙设备：只能浏览“文档”目录，不能新建文件夹、重命名
+    this.harmony = dev.kind === 'harmony';
+    this.root = this.harmony ? HOS_ROOT : '/sdcard';
+    this.path = pref.get('files_path_' + dev.serial, this.root);
     this.parent = null; this.entries = []; this.space = null;
     this.cache = new Map();          // 目录内容缓存：返回已看过的目录时立即显示，后台再刷新
     this.history = [];               // 后退
@@ -215,7 +220,8 @@ class FileBrowser {
       '-',
       { icon: this.showHidden ? 'check' : 'blank', label: t('显示隐藏文件'), fn: () => { this.showHidden = !this.showHidden; pref.set('files_hidden', this.showHidden ? '1' : '0'); this.render(); } },
     ]);
-    const placesMenu = (e) => menu(e.currentTarget, FILE_PLACES.map(([p, l]) => ({ icon: 'folder', label: t(l), fn: () => this.go(p) })));
+    const places = this.harmony ? [[HOS_ROOT, '文档']] : FILE_PLACES;
+    const placesMenu = (e) => menu(e.currentTarget, places.map(([p, l]) => ({ icon: 'folder', label: t(l), fn: () => this.go(p) })));
     this.head = h('div', { class: 'fb-head' },
       c ? h('span', { class: 'ltitle' }, t('文件')) : null,
       this.backBtn, this.upBtn, ib('bookmark', t('常用位置'), placesMenu), this.crumbs,
@@ -224,7 +230,7 @@ class FileBrowser {
     this.bar = h('div', { class: 'fb-bar' }, this.filter,
       ib('sort', t('排序与显示'), sortMenu), this.viewBtn,
       ib('upload', t('上传文件'), () => this.picker.click()),
-      ib('folderPlus', t('新建文件夹'), () => this.newFolder()));
+      this.harmony ? null : ib('folderPlus', t('新建文件夹'), () => this.newFolder()));
     this.dropHint = h('div', { class: 'fb-drop' });
     this.el = h('div', { class: 'fb' + (c ? ' compact' : '') }, this.head, this.bar, this.list, this.status, this.picker, this.dropHint);
 
@@ -257,9 +263,9 @@ class FileBrowser {
     });
     ctxMenu(this.list, () => [
       { icon: 'upload', label: t('上传文件…'), fn: () => this.picker.click() },
-      { icon: 'folderPlus', label: t('新建文件夹…'), fn: () => this.newFolder() },
+      this.harmony ? null : { icon: 'folderPlus', label: t('新建文件夹…'), fn: () => this.newFolder() },
       { icon: 'refresh', label: t('刷新'), fn: () => this.load(this.path, { force: true }) },
-      ...pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: this.path, isDir: true }),
+      ...(this.harmony ? [] : pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: this.path, isDir: true })),
       '-',
       { icon: 'copy', label: t('复制当前路径'), fn: () => copyText(this.path) },
     ]);
@@ -294,10 +300,10 @@ class FileBrowser {
       if (seq !== this.loadSeq) return;
       this.cache.delete(p);
       // 打开的是记住的 / 历史里的目录，而它已经被删掉或无权访问：往上退到能打开的目录
-      if (!this.opened && p !== '/sdcard') {
-        const up = p.replace(/\/[^/]+\/?$/, '') || '/sdcard';
+      if (!this.opened && p !== this.root) {
+        const up = p.replace(/\/[^/]+\/?$/, '') || this.root;
         toast(e.message, { kind: 'bad', ms: 4000 });
-        this.load(up.startsWith('/sdcard') || up.startsWith('/storage/emulated/0') ? up : '/sdcard');
+        this.load(up === this.root || up.startsWith(this.root + '/') ? up : this.root);
         return;
       }
       if (cached) { toast(e.message, { kind: 'bad', ms: 4000 }); return; }
@@ -331,8 +337,9 @@ class FileBrowser {
     parts.forEach((p, i) => {
       acc += '/' + p;
       const target = acc;
-      // /sdcard 显示成“存储”，/storage/emulated/0 同理
-      const label = (i === 0 && p === 'sdcard') ? t('存储') : (acc === '/storage/emulated/0' ? t('存储') : p);
+      // /sdcard 显示成“存储”，/storage/emulated/0 同理；鸿蒙的文档目录上面的层级不显示
+      if (this.harmony && acc !== HOS_ROOT && !acc.startsWith(HOS_ROOT + '/')) return;
+      const label = acc === HOS_ROOT ? t('文档') : (i === 0 && p === 'sdcard') ? t('存储') : (acc === '/storage/emulated/0' ? t('存储') : p);
       if (acc === '/storage' || acc === '/storage/emulated') return;
       if (out.length) out.push(h('span', { class: 'fb-sep' }, '›'));
       out.push(h('button', { class: 'fb-crumb' + (i === parts.length - 1 ? ' cur' : ''), type: 'button', title: target, onclick: () => this.go(target) }, label));
@@ -450,12 +457,12 @@ class FileBrowser {
     return [
       e.dir ? { icon: 'folder', label: t('打开'), fn: () => this.go(full) }
         : ['image', 'video', 'audio', 'text'].includes(kind) ? { icon: 'max', label: t('预览'), fn: () => this.open(e) } : null,
-      kind === 'apk' ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
+      kind === 'apk' && !this.harmony ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
       e.dir ? null : { icon: 'download', label: t('下载到电脑'), fn: () => this.download(e) },
       '-',
-      { icon: 'edit', label: t('重命名…'), fn: () => this.rename(e) },
+      this.harmony ? null : { icon: 'edit', label: t('重命名…'), fn: () => this.rename(e) },
       { icon: 'copy', label: t('复制路径'), fn: () => copyText(full) },
-      ...pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: full, isDir: !!e.dir }),
+      ...(this.harmony ? [] : pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: full, isDir: !!e.dir })),
       '-',
       { icon: 'trash', label: t('删除…'), danger: true, fn: () => this.remove([e]) },
     ];

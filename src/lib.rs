@@ -10,11 +10,14 @@ pub mod apps;
 pub mod control;
 pub mod discovery;
 pub mod files;
+pub mod harmony;
+pub mod hdc;
 pub mod icon;
 pub mod logcat;
 pub mod mcp;
 pub mod mdns;
 pub mod media;
+pub mod mirror;
 pub mod peers;
 pub mod perf;
 pub mod plugin_host;
@@ -151,6 +154,7 @@ const HELP_ZH: &str = "DroidBridge — 安卓设备投屏与远程操作
   --allow-host <主机名> 允许通过该域名访问（反向代理时使用，可重复）
   --name <名称>         本机显示名称（默认计算机名）
   --adb <路径>          adb 可执行文件路径（默认自动查找）
+  --hdc <路径>          hdc 可执行文件路径，用于鸿蒙设备（默认自动查找）
   --data <目录>         数据目录
   --media-dir <目录>    截图与录屏保存目录（默认 <data>/media）
   --lang <zh|en>        界面与提示语言（默认跟随系统）
@@ -171,6 +175,7 @@ Usage: droidbridge [options]
   --allow-host <host>   Allow access through this host name (reverse proxies; repeatable)
   --name <name>         Display name of this computer (default: host name)
   --adb <path>          Path to adb (found automatically by default)
+  --hdc <path>          Path to hdc for HarmonyOS devices (found automatically by default)
   --data <dir>          Data directory
   --media-dir <dir>     Where to save screenshots and recordings (default: <data>/media)
   --lang <zh|en>        UI and message language (default: system)
@@ -193,6 +198,7 @@ impl Config {
         let mut token = std::env::var("DROIDBRIDGE_TOKEN").ok().filter(|t| !t.is_empty());
         let mut name = None;
         let mut adb = None;
+        let mut hdc = None;
         let mut data = None;
         let mut media_dir = None;
         let mut discovery = true;
@@ -212,6 +218,7 @@ impl Config {
                 "--token" => token = Some(val("--token")?).filter(|t| !t.is_empty()),
                 "--name" => name = Some(val("--name")?),
                 "--adb" => adb = Some(PathBuf::from(val("--adb")?)),
+                "--hdc" => hdc = Some(PathBuf::from(val("--hdc")?)),
                 "--data" => data = Some(PathBuf::from(val("--data")?)),
                 "--media-dir" => media_dir = Some(PathBuf::from(val("--media-dir")?)),
                 "--no-discovery" => discovery = false,
@@ -230,6 +237,7 @@ impl Config {
         }
 
         let data_dir = data.unwrap_or_else(default_data_dir);
+        hdc::init(hdc, &data_dir);
         let name = name
             .or_else(|| std::env::var("COMPUTERNAME").ok())
             .or_else(|| std::env::var("HOSTNAME").ok())
@@ -1416,7 +1424,8 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
         };
     }
 
-    let is_apk = name.to_ascii_lowercase().ends_with(".apk");
+    let harmony = is_harmony(&st, &serial).await;
+    let is_apk = !harmony && name.to_ascii_lowercase().ends_with(".apk");
     let dir = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&dir).await;
     let tmp = dir.join(format!("{:08x}{}", util::random_scid(), if is_apk { ".apk" } else { ".bin" }));
@@ -1438,6 +1447,9 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
             }
             tr!("已安装 {name}", "Installed {name}")
         })
+    } else if harmony {
+        // 鸿蒙设备：传到“文档”目录
+        harmony::files::push(&st, &serial, std::path::Path::new(&tmp_s), &name).await
     } else {
         let dest = format!("/sdcard/Download/{name}");
         adb::run_timeout(&st.cfg.adb, &["-s", &serial, "push", &tmp_s, &dest], std::time::Duration::from_secs(600))
@@ -1576,9 +1588,10 @@ async fn fill_uids(st: &AppState, list: &mut [adb::Device]) {
     }
 }
 
-/// 缓存的设备列表：`adb devices -l` 的结果，短时间内供所有调用方共用
+/// 缓存的设备列表：`adb devices -l` 与 `hdc list targets -v` 的结果，短时间内供所有调用方共用
 struct DeviceCache {
     adb: PathBuf,
+    hdc: Option<PathBuf>,
     epoch: u64,
     at: std::time::Instant,
     val: Result<Vec<adb::Device>, String>,
@@ -1592,7 +1605,7 @@ pub(crate) fn invalidate_devices() {
     DEVICES_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 本机设备列表：补上无线设备的 uid，并把同一台设备的 USB 和无线连接合并成一条。
+/// 本机设备列表：补上无线设备的 uid，把同一台设备的 USB 和无线连接合并成一条，再加上 hdc 发现的鸿蒙设备。
 /// 结果缓存 1.5 秒（出错时 0.5 秒），并发的调用共用同一次刷新。
 pub(crate) async fn local_devices(st: &AppState) -> Result<Vec<adb::Device>, String> {
     const TTL: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -1602,21 +1615,53 @@ pub(crate) async fn local_devices(st: &AppState) -> Result<Vec<adb::Device>, Str
     // 锁一直持有到刷新结束：刷新期间的调用方等同一个结果，而不是各自再执行一次 adb
     let mut guard = cache.lock().await;
     let epoch = DEVICES_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    let hdc = hdc::path();
     if let Some(c) = guard.as_ref() {
         let ttl = if c.val.is_ok() { TTL } else { TTL_ERR };
-        if c.epoch == epoch && c.adb == st.cfg.adb && c.at.elapsed() < ttl {
+        if c.epoch == epoch && c.adb == st.cfg.adb && c.hdc == hdc && c.at.elapsed() < ttl {
             return c.val.clone();
         }
     }
-    let val = match adb::list_devices(&st.cfg.adb).await {
-        Ok(mut list) => {
-            fill_uids(st, &mut list).await;
-            Ok(adb::merge_same(list))
+    // 没有 hdc 的电脑不会执行任何 hdc 命令
+    let (adb_list, harmony) = tokio::join!(adb::list_devices(&st.cfg.adb), async {
+        match hdc.as_deref() {
+            Some(h) => hdc::devices(h).await,
+            None => Vec::new(),
         }
+    });
+    let val = match adb_list {
+        Ok(list) => {
+            let mut list = list;
+            fill_uids(st, &mut list).await;
+            let mut list = adb::merge_same(list);
+            list.extend(harmony);
+            Ok(list)
+        }
+        // adb 不可用但 hdc 看到了鸿蒙设备：只列出它们
+        Err(_) if !harmony.is_empty() => Ok(harmony),
         Err(e) => Err(e),
     };
-    *guard = Some(DeviceCache { adb: st.cfg.adb.clone(), epoch, at: std::time::Instant::now(), val: val.clone() });
+    *guard = Some(DeviceCache { adb: st.cfg.adb.clone(), hdc, epoch, at: std::time::Instant::now(), val: val.clone() });
     val
+}
+
+/// 这台设备是不是 hdc 发现的鸿蒙设备；设备暂时查不到时按安卓处理
+pub(crate) async fn is_harmony(st: &AppState, serial: &str) -> bool {
+    local_devices(st)
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|d| d.serial == serial || d.also.iter().any(|a| a == serial)))
+        .is_some_and(|d| d.is_harmony())
+}
+
+impl AppState {
+    /// 这台设备的投屏用哪种画面来源：按设备类型选择
+    pub(crate) async fn source_for(self: &Arc<Self>, serial: &str) -> Arc<dyn mirror::Source> {
+        if is_harmony(self, serial).await {
+            return Arc::new(harmony::HarmonySource);
+        }
+        Arc::new(scrcpy::AndroidSource)
+    }
 }
 
 /// 局域网中发现的其他节点（已添加的电脑和本机除外）。

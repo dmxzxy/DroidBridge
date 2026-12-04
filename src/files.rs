@@ -1,4 +1,5 @@
 //! 设备文件管理：浏览、上传、下载、新建文件夹、重命名、删除。
+//! 鸿蒙设备只能访问“文档”目录，由 `harmony::files` 实现，这里按设备类型分发。
 //!
 //! 只允许访问共享存储（/sdcard 及其真实路径 /storage/emulated/0），路径中的 `..` 会被拒绝，
 //! 拼进设备端 shell 前统一用 sh_quote 加单引号转义，避免被利用。
@@ -83,7 +84,7 @@ fn parent_of(p: &str) -> Option<String> {
 }
 
 /// 文件名不能包含 / 和控制字符
-fn check_name(n: &str) -> Result<String, String> {
+pub(crate) fn check_name(n: &str) -> Result<String, String> {
     let n = n.trim();
     if n.is_empty() {
         return Err(tr!("名称不能为空", "Name cannot be empty"));
@@ -95,7 +96,7 @@ fn check_name(n: &str) -> Result<String, String> {
 }
 
 /// 把路径 / 名称包进单引号，内部的 ' 用 '\'' 转义
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -105,16 +106,16 @@ async fn sh(st: &AppState, serial: &str, cmd: &str, secs: u64) -> Result<String,
 
 /// 名称、大小、修改时间（秒）
 #[derive(Debug, PartialEq)]
-struct Entry {
-    name: String,
-    dir: bool,
-    size: u64,
-    mtime: u64,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) dir: bool,
+    pub(crate) size: u64,
+    pub(crate) mtime: u64,
 }
 
 /// 解析 `stat -c '%F|%s|%Y|%n'` 的输出（toybox stat）。
 /// 文件名里可能有 |，所以只按前 3 个 | 切分；符号链接按文件处理。
-fn parse_list(out: &str) -> Vec<Entry> {
+pub(crate) fn parse_list(out: &str) -> Vec<Entry> {
     out.lines()
         .filter_map(|l| {
             let l = l.strip_suffix('\r').unwrap_or(l);
@@ -131,11 +132,14 @@ fn parse_list(out: &str) -> Vec<Entry> {
         .collect()
 }
 
-fn sort_entries(list: &mut [Entry]) {
+pub(crate) fn sort_entries(list: &mut [Entry]) {
     list.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
 }
 
 pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String> {
+    if crate::is_harmony(st, &r.serial).await {
+        return crate::harmony::files::list(st, &r.serial, &r.path).await;
+    }
     let path = check_path(&r.path, true)?;
     // 一次 adb 调用：进入目录、一次 stat 读出所有项（含隐藏文件），再带上剩余空间
     let cmd = format!(
@@ -160,6 +164,9 @@ pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String
 }
 
 pub async fn mkdir(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String> {
+    if crate::is_harmony(st, &r.serial).await {
+        return Err(tr!("鸿蒙设备不允许新建文件夹", "HarmonyOS devices do not allow creating folders"));
+    }
     let dir = check_path(&r.path, true)?;
     let name = check_name(&r.to)?;
     let target = format!("{dir}/{name}");
@@ -174,6 +181,9 @@ pub async fn mkdir(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String
 }
 
 pub async fn rename(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String> {
+    if crate::is_harmony(st, &r.serial).await {
+        return Err(tr!("鸿蒙设备不允许重命名", "HarmonyOS devices do not allow renaming"));
+    }
     let from = check_path(&r.path, false)?;
     let dir = parent_of(&from).unwrap_or_else(|| "/sdcard".into());
     let name = check_name(&r.to)?;
@@ -193,6 +203,9 @@ pub async fn delete(st: &AppState, r: DeleteReq) -> Result<serde_json::Value, St
     if r.paths.is_empty() {
         return Err(tr!("没有选中文件", "Nothing selected"));
     }
+    if crate::is_harmony(st, &r.serial).await {
+        return crate::harmony::files::delete(st, &r.serial, &r.paths).await.map(|_| json!({"ok": true}));
+    }
     let mut failed = Vec::new();
     for p in &r.paths {
         let p = check_path(p, false)?;
@@ -210,14 +223,21 @@ pub async fn delete(st: &AppState, r: DeleteReq) -> Result<serde_json::Value, St
 
 /// 上传：流式写到本机临时文件，再 adb push 到设备（先推送到临时名，成功后再改名，避免半截文件且不占用大块内存）
 pub async fn upload_body(st: &AppState, serial: &str, dir: &str, name: &str, body: Body) -> Result<serde_json::Value, String> {
-    let dir = check_path(dir, true)?;
-    let name = check_name(name)?;
+    // 鸿蒙设备的路径由鸿蒙那边的实现校验
+    let harmony = crate::is_harmony(st, serial).await;
+    let dir = if harmony { dir.to_string() } else { check_path(dir, true)? };
+    let name = if harmony { name.to_string() } else { check_name(name)? };
     let tmp = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&tmp).await;
     let local = tmp.join(format!("up-{:08x}.bin", crate::util::random_scid()));
     let written = crate::peers::save_body_to_file(body, &local, crate::peers::UPLOAD_MAX).await?;
     if written == 0 {
         return Err(tr!("文件为空", "File is empty"));
+    }
+    if harmony {
+        let r = crate::harmony::files::upload(st, serial, &dir, &name, &local).await;
+        let _ = tokio::fs::remove_file(&local).await;
+        return r;
     }
     let local_s = local.to_string_lossy().into_owned();
     let part = format!("{dir}/.{name}.droidbridge-part");
@@ -239,6 +259,9 @@ pub async fn upload(st: &AppState, serial: &str, dir: &str, name: &str, body: &[
 
 /// 安装设备上的 APK（pm install 直接读设备上的文件，不用先下载）
 pub async fn install(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String> {
+    if crate::is_harmony(st, &r.serial).await {
+        return Err(tr!("鸿蒙设备不能安装 APK", "HarmonyOS devices cannot install APKs"));
+    }
     let path = check_path(&r.path, false)?;
     if !path.to_ascii_lowercase().ends_with(".apk") {
         return Err(tr!("只能安装 .apk 文件", "Only .apk files can be installed"));
@@ -266,14 +289,20 @@ pub async fn install(st: &AppState, r: TwoReq) -> Result<serde_json::Value, Stri
 /// 预览 / 缩略图：直接用 exec-out cat 读到内存（不写临时文件，比 pull 快），
 /// 图片按 size 缩放成 JPEG。文本最多读 512 KB，原图最多 40 MB。
 pub async fn preview(st: &AppState, serial: &str, path: &str, thumb: Option<u32>) -> Result<Response, String> {
-    let path = check_path(path, false)?;
+    // 鸿蒙设备的路径由鸿蒙那边的实现校验
+    let harmony = crate::is_harmony(st, serial).await;
+    let path = if harmony { path.to_string() } else { check_path(path, false)? };
     let lower = path.to_ascii_lowercase();
     let ext = lower.rsplit('.').next().unwrap_or("");
     let is_img = matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp");
     let limit: u64 = if is_img { 40 << 20 } else { 512 << 10 };
     // head -c 限制读取量；toybox 的 head 支持 -c
     let cmd = format!("head -c {limit} {}", sh_quote(&path));
-    let data = adb::run_bytes(&st.cfg.adb, &["-s", serial, "exec-out", &cmd], Duration::from_secs(60)).await?;
+    let data = if harmony {
+        crate::harmony::files::read(st, serial, &path, limit, is_img).await?
+    } else {
+        adb::run_bytes(&st.cfg.adb, &["-s", serial, "exec-out", &cmd], Duration::from_secs(60)).await?
+    };
     let mime = match ext {
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
@@ -315,15 +344,20 @@ pub async fn preview(st: &AppState, serial: &str, path: &str, thumb: Option<u32>
 
 /// 下载：adb pull 到临时文件后以流的方式返回（大文件不占内存）
 pub async fn download(st: &AppState, serial: &str, path: &str) -> Result<Response, String> {
-    let path = check_path(path, false)?;
+    let harmony = crate::is_harmony(st, serial).await;
+    let path = if harmony { path.to_string() } else { check_path(path, false)? };
     let name = path.rsplit('/').next().unwrap_or("file").to_string();
     let tmp = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&tmp).await;
     let local = tmp.join(format!("dl-{:08x}.bin", crate::util::random_scid()));
     let local_s = local.to_string_lossy().into_owned();
-    adb::run_timeout(&st.cfg.adb, &["-s", serial, "pull", &path, &local_s], Duration::from_secs(900))
-        .await
-        .map_err(|e| tr!("下载失败：{e}", "Download failed: {e}"))?;
+    if harmony {
+        crate::harmony::files::download(st, serial, &path, &local).await?;
+    } else {
+        adb::run_timeout(&st.cfg.adb, &["-s", serial, "pull", &path, &local_s], Duration::from_secs(900))
+            .await
+            .map_err(|e| tr!("下载失败：{e}", "Download failed: {e}"))?;
+    }
     let file = tokio::fs::File::open(&local).await.map_err(|e| tr!("读取临时文件失败：{e}", "Cannot read the temporary file: {e}"))?;
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     // 流式发送；响应结束（或被中断）时由 Cleanup 删除临时文件

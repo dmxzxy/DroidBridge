@@ -55,6 +55,7 @@ cp "$BIN/droidbridge" "$SRV/droidbridge"
 cp -R "$TMP/platform-tools" "$SRV/platform-tools"
 cp README.md LICENSE "$SRV/"
 cp third_party/scrcpy-LICENSE "$SRV/scrcpy-LICENSE.txt"
+cp third_party/hosscrcpy/LICENSE "$SRV/hosscrcpy-LICENSE.txt"
 tar -C "$TMP" -czf "$OUT/droidbridge-server-$VERSION-macos-universal.tar.gz" "$(basename "$SRV")"
 
 rm -rf "$TMP"
