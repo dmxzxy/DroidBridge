@@ -116,6 +116,8 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('截屏（设置打开）：保存后自动复制到剪贴板', s[0].length === 1 && s[0][0].includes('已截图并复制到剪贴板') && s[1].length === 1 && s[1][0].startsWith('Shot_'), JSON.stringify(s));
   check('设置页里有“截屏后复制到剪贴板”开关', (await ev(`(() => { settingsDialog(); const i = [...document.querySelectorAll('.set-r')].find(r => r.textContent.includes('截屏后复制到剪贴板'))?.querySelector('input'); const on = !!i && i.checked && !i.disabled; document.querySelector('dialog.settings').close(); return on; })()`)) === true);
   await ev(`pref.set('shotcopy', '0'); 1`);
+  // 关掉设置后浏览器会把焦点还回原处，这一步是延后的；等它做完再点画面，否则会把刚拿到的焦点抢回去
+  await sleep(400);
 
   // 6b. 快捷键：投屏有焦点时 Ctrl+Shift+S 截屏（按键不发给手机）；设置里点一下按键再按组合键即可改
   const key = async (k, code, vk, mods) => {
@@ -129,12 +131,13 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   // 点完画面等焦点落到投屏的隐藏输入区再按键（CI 上点击生效有快有慢）；截屏结果也等到为止
   const focused = async () => ev(`document.activeElement === [...viewers.values()][0].ime`);
   const waitFocus = async () => { for (let i = 0; i < 40 && (await focused()) !== true; i++) await sleep(100); return (await ev(`document.activeElement && (document.activeElement.tagName + '.' + document.activeElement.className)`)) === 'TEXTAREA.ime'; };
+  const active = () => ev(`String(document.activeElement && (document.activeElement.tagName + '.' + document.activeElement.className))`);
   const f1 = await waitFocus();
   const shotsBefore = await ev(`window.__shots || 0`);
   await key('S', 'KeyS', 83, 10);
   let hk;
   for (let i = 0; i < 30; i++) { await sleep(100); hk = JSON.parse(await ev(`JSON.stringify({ shots: (window.__shots || 0) - ${shotsBefore}, sent: [...viewers.values()][0].ws.sent.filter(s => !String(s).includes('"touch"')).length })`)); if (hk.shots) break; }
-  check('Ctrl+Shift+S 截屏，按键不发给手机', f1 && hk.shots === 1 && hk.sent === 0, JSON.stringify({ focused: f1, ...hk }));
+  check('Ctrl+Shift+S 截屏，按键不发给手机', f1 && hk.shots === 1 && hk.sent === 0, JSON.stringify({ focused: f1, active: f1 ? undefined : await active(), ...hk }));
   const hkOpen = JSON.parse(await ev(`(() => { settingsDialog('hotkeys'); const rows = [...document.querySelectorAll('.set-page .set-r')]; rows.find(r => r.textContent.includes('下拉通知栏')).querySelector('.keys').click(); return JSON.stringify({ rows: rows.length, want: HOTKEYS.length, rec: (document.querySelector('.keys.rec') || {}).textContent || '' }); })()`));
   check('设置 → 快捷键：每个操作一行，点按键进入记录', hkOpen.rows === hkOpen.want && hkOpen.rows >= 15 && hkOpen.rec.includes('按下组合键'), JSON.stringify(hkOpen));
   await key('K', 'KeyK', 75, 10);
@@ -145,7 +148,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   const f2 = await waitFocus();
   await key('K', 'KeyK', 75, 10);
   await sleep(150);
-  check('投屏里按 Ctrl+Shift+K 发出下拉通知栏', f2 && (await ev(`[...viewers.values()][0].ws.sent.some(s => s.includes('"notif"'))`)) === true, 'focused: ' + f2);
+  check('投屏里按 Ctrl+Shift+K 发出下拉通知栏', f2 && (await ev(`[...viewers.values()][0].ws.sent.some(s => s.includes('"notif"'))`)) === true, 'focused: ' + f2 + (f2 ? '' : ' active: ' + await active()));
   await ev(`pref.set('hotkeys', '{}'); 1`);
 
   // 6c. 日志面板：打开就有这台设备之前的日志；滚上去接着取更早的；过滤交给服务端；滚上去时新日志不跳动
