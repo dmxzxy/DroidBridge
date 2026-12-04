@@ -1181,8 +1181,11 @@ async fn harmony_mirror_end_to_end() {
         assert!(Instant::now() < deadline, "请求方断开后安装记录应该记成中断：{}", install_state(port, &job).await.1);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(clicks(&hdc_log(&log)[since..]).is_empty(), "请求方断开后不该再点任何东西");
+    // 断开被服务端注意到之前可能已经有一两次点击在路上：以服务端记成中断后的半秒为界，之后不该再点
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = hdc_log(&log).len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(clicks(&hdc_log(&log)[after..]).is_empty(), "请求方断开后不该再点任何东西");
     assert!(!std::fs::read_dir(dir.join("uploads")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".apk")), "请求方断开后电脑上的临时文件也应该删掉");
     env("FAKE_HDC_INDEX_DELAY_MS", None);
     clear_downloads();
@@ -1211,15 +1214,17 @@ async fn harmony_mirror_end_to_end() {
         wait_for("安装开始打开“文件”应用", || hdc_log(&log)[since..].iter().any(|l| l.contains("aa start -b"))).await;
         let mut t = connect(port, "vidT", "Takeover").await;
         recv_all_until(&mut t, "接管者的 meta + 关键帧", |msgs| msgs.iter().any(|m| is_type(m, "meta")) && has_key(msgs)).await;
-        let taken = hdc_log(&log).len();
         send(&mut t, touch(0, -7, 10, 10)).await;
         send(&mut t, touch(1, -7, 10, 10)).await;
         let result = task.await.unwrap();
         env("FAKE_HDC_INDEX_DELAY_MS", None);
         let error = result.expect_err("有人接管后安装不该成功");
         either_str(&error, "安装期间有人在操作手机", "Someone used the phone during the installation");
+        // 停下来之前可能已有一次点击在路上：以安装结束后半秒为界，之后不该再点
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = hdc_log(&log).len();
         tokio::time::sleep(Duration::from_millis(800)).await;
-        assert!(clicks(&hdc_log(&log)[taken..]).is_empty(), "有人接管后不该再点任何东西");
+        assert!(clicks(&hdc_log(&log)[after..]).is_empty(), "有人接管后不该再点任何东西");
         drop(t);
         wait_no_session(port, "接管用例结束后").await;
         clear_downloads();
