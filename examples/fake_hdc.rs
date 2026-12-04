@@ -5,13 +5,18 @@
 //!   - 每次调用都把完整参数写一行到 `$FAKE_HDC_LOG`（若设置）；
 //!   - `list targets -v`：打印设备 `$FAKE_HDC_KEY`（默认 HOSFAKE1），`FAKE_HDC_EMPTY=1` 时只打印 `[Empty]`；
 //!   - `-t <设备> shell <命令>`：模拟设备端对几条命令的回应。启动采集服务、控制通道的命令会在状态目录
-//!     `$FAKE_HDC_STATE` 里留下标记，`ps -ef`、`cat /proc/net/unix`、`kill -9` 据此回答；
+//!     `$FAKE_HDC_STATE` 里留下标记，`ps -ef`、`kill -9` 据此回答；采集库只有列在 `$FAKE_HDC_LOADABLE` 里
+//!     （多个用逗号分隔，默认只有第一个版本）才能加载，列在 `$FAKE_HDC_NO_VIDEO` 里的能加载却出不了画面；
+//!     画面服务的监听 socket 列在
+//!     `cat /proc/net/unix` 里；控制通道开始监听的位置取决于扩展的版本：默认（随包附带的 1.1.12 版）是
+//!     `/proc/net/tcp` 里的本机 8012 端口，`FAKE_HDC_INPUT_CHANNEL=socket` 时（2.0 及以上的版本）是
+//!     `/proc/net/unix` 里的抽象 socket；`FAKE_HDC_INPUT_DELAY_MS` 让它启动后过这么多毫秒才开始监听；
 //!     `hilog` 先输出一行日志然后一直不退出；“文档”目录里有几个文件（见 `FILES`），
 //!     `stat -c %s <路径>` 给出大小，`head -c <字节数> <路径> | base64` 给出开头的内容
 //!     （设置了 `$FAKE_HDC_NO_HEAD` 时回答 head 不存在）；
 //!   - `file send` 检查本机文件存在；`file recv` 在本机写入该文件的完整内容；
-//!   - `-t <设备> fport tcp:<端口> <socket>`：请测试进程（`$FAKE_HDC_CONTROL` 端口上的一个小服务）在本机该端口
-//!     起一个转发，接到测试里的假服务（画面服务、控制通道各一个）；`fport ls` 列出、`fport rm` 撤销。
+//!   - `-t <设备> fport tcp:<端口> <设备端地址>`：请测试进程（`$FAKE_HDC_CONTROL` 端口上的一个小服务）在本机该端口
+//!     起一个转发，接到测试里的假服务（画面服务、不出画面的画面服务、控制通道）；`fport ls` 列出、`fport rm` 撤销。
 //!
 //! 构建：`cargo build --example fake_hdc`。
 
@@ -25,9 +30,25 @@ const CAST_PID: &str = "4100";
 const INPUT_PID: &str = "4200";
 /// 假设备“文档”目录里的文件：名称、大小（字节）
 const FILES: [(&str, u64); 4] = [("hello.txt", 18), ("large.txt", 3 << 20), ("photo.jpg", 1024), ("wallpaper.jpg", 50 << 20)];
-/// 能在“设备”上加载的采集库：`$FAKE_HDC_LOADABLE`，默认是第一个版本
-fn loadable_lib() -> String {
-    std::env::var("FAKE_HDC_LOADABLE").unwrap_or_else(|_| "libscreen_casting_6.6-20260418.z.so".to_string())
+/// 能在“设备”上加载的采集库：`$FAKE_HDC_LOADABLE`，多个用逗号分隔；默认只有第一个版本
+fn loadable_libs() -> Vec<String> {
+    std::env::var("FAKE_HDC_LOADABLE").unwrap_or_else(|_| "libscreen_casting_6.6-20260418.z.so".to_string()).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// 能加载、却出不了画面的采集库：`$FAKE_HDC_NO_VIDEO`，多个用逗号分隔（有的版本在这台设备的系统上编码器起不来）
+fn silent_libs() -> Vec<String> {
+    std::env::var("FAKE_HDC_NO_VIDEO").unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// 启动命令里 `--extension-name` 后面的采集库名
+fn cast_lib_of(cmd: &str) -> Option<&str> {
+    cmd.split_whitespace().skip_while(|w| *w != "--extension-name").nth(1)
+}
+
+/// 正在“设备”上运行的采集库（状态目录里 cast 标记的内容）
+fn cast_lib(state: &Option<PathBuf>) -> Option<String> {
+    let name = state.as_ref().and_then(|d| std::fs::read_to_string(d.join("cast")).ok())?;
+    (!name.trim().is_empty()).then(|| name.trim().to_string())
 }
 
 /// 名字是 `name` 的文件
@@ -88,11 +109,28 @@ fn state() -> Option<PathBuf> {
     Some(dir)
 }
 
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// 控制通道是不是 2.0 及以上版本的扩展：它监听抽象 socket，而不是 8012 端口
+fn input_is_socket() -> bool {
+    std::env::var("FAKE_HDC_INPUT_CHANNEL").is_ok_and(|v| v == "socket")
+}
+
+/// 控制通道启动后是否已经开始监听
+fn input_listening(state: &Option<PathBuf>) -> bool {
+    let started = state.as_ref().and_then(|d| std::fs::read_to_string(d.join("input")).ok()).and_then(|s| s.trim().parse::<u128>().ok());
+    let delay: u128 = std::env::var("FAKE_HDC_INPUT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    started.is_some_and(|t| now_ms().saturating_sub(t) >= delay)
+}
+
 fn shell(cmd: &str) -> String {
     let state = state();
+    // 标记里记下启动的时间
     let mark = |name: &str| {
         if let Some(dir) = &state {
-            let _ = std::fs::write(dir.join(name), b"");
+            let _ = std::fs::write(dir.join(name), now_ms().to_string());
         }
     };
     if cmd.contains("param get const.product.name") {
@@ -136,8 +174,10 @@ fn shell(cmd: &str) -> String {
         };
     }
     if cmd.contains("uitest start-daemon singleness --extension-name") {
-        if cmd.contains(&loadable_lib()) {
-            mark("cast");
+        // 加载得了的采集库才会留下监听 socket：标记里记下它的名字
+        let loadable = cast_lib_of(cmd).filter(|lib| loadable_libs().iter().any(|l| l == lib));
+        if let (Some(dir), Some(lib)) = (&state, loadable) {
+            let _ = std::fs::write(dir.join("cast"), lib);
         }
         return String::new();
     }
@@ -153,22 +193,30 @@ fn shell(cmd: &str) -> String {
 0
 ".to_string() };
     }
-    if cmd.contains("cat /proc/net/unix") {
+    if cmd.contains("/proc/net/tcp") || cmd.contains("/proc/net/unix") {
+        // 和真机一样按文件内容逐个输出，可以一次 cat 多个文件
         let mut out = String::new();
-        for (name, socket) in [("cast", "@scrcpy_grpc_socket"), ("input", "@uitest_socket")] {
-            if state.as_ref().is_some_and(|d| d.join(name).exists()) {
-                out.push_str(&format!("0: 00000002 0 10000 1 1 196011 {socket}\n"));
+        if cmd.contains("/proc/net/tcp") {
+            out.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+            if input_listening(&state) && !input_is_socket() {
+                out.push_str("   0: 0100007F:1F4C 00000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 252401 1 0000000000000000 100 0 0 10 0\n");
+            }
+        }
+        if cmd.contains("/proc/net/unix") {
+            out.push_str("Num RefCount Proto  Flags Type State Inode Path\n");
+            if state.as_ref().is_some_and(|d| d.join("cast").exists()) {
+                out.push_str("0: 00000002 0 10000 1 1 196011 @scrcpy_grpc_socket\n");
+            }
+            if input_listening(&state) && input_is_socket() {
+                out.push_str("0: 00000002 0 10000 1 1 252401 @uitest_socket\n");
             }
         }
         return out;
     }
     if cmd.contains("ps -ef") {
         let mut out = String::from("UID PID PPID C STIME TTY TIME CMD\n");
-        if state.as_ref().is_some_and(|d| d.join("cast").exists()) {
-            out.push_str(&format!(
-                "shell {CAST_PID} 1 0 20:00:00 ? 00:00:00 uitest start-daemon singleness --extension-name {} -scale 1\n",
-                loadable_lib()
-            ));
+        if let Some(lib) = cast_lib(&state) {
+            out.push_str(&format!("shell {CAST_PID} 1 0 20:00:00 ? 00:00:00 uitest start-daemon singleness --extension-name {lib} -scale 1\n"));
         }
         if state.as_ref().is_some_and(|d| d.join("input").exists()) {
             out.push_str(&format!("shell {INPUT_PID} 1 0 20:00:00 ? 00:00:00 uitest start-daemon singleness\n"));
@@ -243,10 +291,18 @@ fn main() {
 ", cmd[2].trim_start_matches("tcp:")));
             }
         }
-        // fport tcp:<本机端口> <设备端 socket>：请测试进程在本机该端口起转发
+        // fport tcp:<本机端口> <设备端地址>：请测试进程在本机该端口起转发（画面服务用 socket，控制通道用 tcp:8012 或抽象 socket）
         [_, local, remote] if rest.len() == 3 && local.starts_with("tcp:") => {
             let Some(listen) = port_of(local) else { return };
-            let kind = if remote.contains("scrcpy_grpc_socket") { "video" } else { "input" };
+            // 加载了却出不了画面的采集库：接到不应答的画面服务上
+            let silent = cast_lib(&state()).is_some_and(|lib| silent_libs().iter().any(|s| s == &lib));
+            let kind = if !remote.contains("scrcpy_grpc_socket") {
+                "input"
+            } else if silent {
+                "silent"
+            } else {
+                "video"
+            };
             if control(&format!("add {listen} {kind}
 ")).is_some() {
                 if let Some(dir) = state() {

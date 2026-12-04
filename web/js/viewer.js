@@ -537,6 +537,8 @@ class Viewer {
       case 'status': if (!this.gotFrame) this.showOverlay(m.msg, { spin: true }); break;
       case 'viewers': this.onViewers(m); break;
       case 'busy': this.onBusy(m); break;
+      // 服务端发来的简短提示，例如控制通道还在启动时点了画面
+      case 'notice': toast(m.msg); break;
       case 'meta': this.setDevNav(m.nav_buttons === true); if (m.device_name && !(typeof devAliasOf === 'function' && devAliasOf(this.dev))) this.nameEl.textContent = m.device_name; this.showOverlay(t('等待画面…'), { spin: true }); break;
       case 'session':
         this.vw = m.width; this.vh = m.height;

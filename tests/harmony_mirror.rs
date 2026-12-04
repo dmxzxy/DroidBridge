@@ -92,11 +92,17 @@ async fn recv_all_until(ws: &mut Ws, what: &str, done: impl FnMut(&[Message]) ->
     recv_all_within(ws, what, TIMEOUT, done).await
 }
 
-/// 同 recv_all_until，可以指定等待上限（设备端启动可能要换几个采集库，比较慢）
+/// 同 recv_all_until，可以指定等待上限（设备端启动可能要换几个采集库，比较慢）。
+/// 画面帧会一直到来，所以按总时间计：到了 `within` 还不满足就超时
 async fn recv_all_within(ws: &mut Ws, what: &str, within: Duration, mut done: impl FnMut(&[Message]) -> bool) -> Vec<Message> {
+    let deadline = Instant::now() + within;
     let mut got: Vec<Message> = Vec::new();
     loop {
-        match tokio::time::timeout(within, ws.next()).await {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            panic!("等待 {what} 超时，已收到 {} 条消息", got.len());
+        }
+        match tokio::time::timeout(left, ws.next()).await {
             Ok(Some(Ok(m))) => {
                 got.push(m);
                 if done(&got) {
@@ -108,6 +114,36 @@ async fn recv_all_within(ws: &mut Ws, what: &str, within: Duration, mut done: im
             Err(_) => panic!("等待 {what} 超时，已收到 {} 条消息", got.len()),
         }
     }
+}
+
+/// 读出接下来 `ms` 之内收到的消息；时间到了就返回，不算超时
+async fn drain_for(ws: &mut Ws, ms: u64) -> Vec<Message> {
+    let mut got: Vec<Message> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return got;
+        }
+        match tokio::time::timeout(left, ws.next()).await {
+            Ok(Some(Ok(m))) => got.push(m),
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => return got,
+        }
+    }
+}
+
+/// 等到这台设备的会话全部结束
+async fn wait_no_session(port: u16, what: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !http_json(port, "/api/mirrors").await["list"].as_array().is_some_and(Vec::is_empty) {
+        assert!(Instant::now() < deadline, "{what}：会话没有结束");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 消息里的 notice 提示文字
+fn notices(msgs: &[Message]) -> Vec<String> {
+    msgs.iter().filter_map(|m| json_of(m).filter(|v| v["type"] == "notice").and_then(|v| v["msg"].as_str().map(str::to_string))).collect()
 }
 
 /// 极简 HTTP GET，返回响应里的 JSON
@@ -154,8 +190,13 @@ async fn files_call(port: u16, name: &str, body: Value) -> Value {
 }
 
 /// 轮询到 `f` 成立
-async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + TIMEOUT;
+async fn wait_for(what: &str, f: impl FnMut() -> bool) {
+    wait_for_within(what, TIMEOUT, f).await;
+}
+
+/// 同 wait_for，可以指定最长等待时间
+async fn wait_for_within(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + within;
     while !f() {
         assert!(Instant::now() < deadline, "等待 {what} 超时");
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -251,6 +292,20 @@ async fn cast_server(listener: TcpListener, cast: Arc<Cast>) {
     }
 }
 
+/// 出不了画面的采集库：接受订阅，但一直不应答，直到对方放弃
+async fn silent_server(listener: TcpListener) {
+    while let Ok((io, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            let Ok(mut conn) = h2::server::handshake(io).await else { return };
+            // 应答端要留着：一放掉，连接就会被重置，对方马上报错，而不是等到超时
+            let mut held = Vec::new();
+            while let Some(Ok((_req, respond))) = conn.accept().await {
+                held.push(respond);
+            }
+        });
+    }
+}
+
 async fn serve_rpc(req: http::Request<h2::RecvStream>, mut respond: h2::server::SendResponse<Bytes>, cast: Arc<Cast>) {
     let path = req.uri().path().to_string();
     let mut body = req.into_body();
@@ -258,6 +313,10 @@ async fn serve_rpc(req: http::Request<h2::RecvStream>, mut respond: h2::server::
     match path.as_str() {
         "/ScrcpyService/onStart" => {
             cast.starts.lock().unwrap().push(Instant::now());
+            // 可以让第一帧晚一点到（FAKE_HDC_VIDEO_DELAY_MS，毫秒），用来检查收到画面之前程序做了什么
+            if let Ok(ms) = std::env::var("FAKE_HDC_VIDEO_DELAY_MS") {
+                tokio::time::sleep(Duration::from_millis(ms.parse().unwrap_or(0))).await;
+            }
             let mut idr = cast.idr_tx.subscribe();
             let mut drop = cast.drop_tx.subscribe();
             let Ok(mut send) = respond.send_response(Response::new(()), false) else { return };
@@ -303,8 +362,8 @@ async fn serve_rpc(req: http::Request<h2::RecvStream>, mut respond: h2::server::
     }
 }
 
-/// 假 hdc 转来 `add <端口> video|input` / `rm <端口>`：在本机起或停一条通到假服务的转发。处理完回 1 个字节
-async fn forwards(listener: TcpListener, video: u16, input: u16) {
+/// 假 hdc 转来 `add <端口> video|silent|input` / `rm <端口>`：在本机起或停一条通到假服务的转发。处理完回 1 个字节
+async fn forwards(listener: TcpListener, video: u16, silent: u16, input: u16) {
     let mut tasks: std::collections::HashMap<u16, tokio::task::JoinHandle<()>> = Default::default();
     while let Ok((io, _)) = listener.accept().await {
         let (rd, mut wr) = io.into_split();
@@ -316,7 +375,11 @@ async fn forwards(listener: TcpListener, video: u16, input: u16) {
         match (words.next(), words.next(), words.next()) {
             (Some("add"), Some(port), Some(kind)) => {
                 let port: u16 = port.parse().unwrap();
-                let target = if kind == "video" { video } else { input };
+                let target = match kind {
+                    "video" => video,
+                    "silent" => silent,
+                    _ => input,
+                };
                 let service = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
                 tasks.insert(port, tokio::spawn(async move { relay(service, target).await }));
             }
@@ -390,14 +453,17 @@ async fn harmony_mirror_end_to_end() {
     let cast = Arc::new(Cast { starts: Mutex::new(Vec::new()), idr: AtomicUsize::new(0), idr_tx: watch::channel(0).0, drop_tx: watch::channel(0).0, hang_idr: AtomicBool::new(false) });
     let touches: Touches = Arc::default();
     let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let input = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let video_port = video.local_addr().unwrap().port();
+    let silent_port = silent.local_addr().unwrap().port();
     let input_port = input.local_addr().unwrap().port();
     let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control_port = control.local_addr().unwrap().port().to_string();
     tokio::spawn(cast_server(video, cast.clone()));
+    tokio::spawn(silent_server(silent));
     tokio::spawn(input_server(input, touches.clone()));
-    tokio::spawn(forwards(control, video_port, input_port));
+    tokio::spawn(forwards(control, video_port, silent_port, input_port));
     // 进程级环境变量：假 hdc 用它们写日志、读假服务的端口
     unsafe {
         std::env::set_var("FAKE_HDC_LOG", &log);
@@ -463,8 +529,12 @@ async fn harmony_mirror_end_to_end() {
     let starts: Vec<_> = lines.iter().filter(|l| l.contains("--extension-name")).collect();
     assert_eq!(starts.len(), 3, "前两个采集库加载不了，第三个才成功：{starts:?}");
     assert!(starts[0].contains("libscreen_casting_6.6-20260418") && starts[2].contains(LOADABLE), "{starts:?}");
-    // 控制通道在后台启动，不挡着画面：等它就绪（建好了到设备的转发）再测试操作；之前的触摸会被丢弃
-    wait_for("控制通道就绪", || hdc_log(&log).iter().any(|l| l.contains("fport") && l.ends_with("localabstract:uitest_socket"))).await;
+    // 控制通道在后台启动，不挡着画面：等它就绪再测试操作；之前的触摸会被丢弃。
+    // 控制扩展在设备上的监听位置有两种可能（本机的 8012 端口、抽象 socket）：DroidBridge 到 /proc/net/tcp 和 /proc/net/unix 里查，
+    // 哪一种开始监听就把本机端口转发到哪一个。随包附带的扩展用的是 8012 端口
+    wait_for("控制通道就绪", || hdc_log(&log).iter().any(|l| l.contains("fport") && l.ends_with("tcp:8012"))).await;
+    assert!(hdc_log(&log).iter().any(|l| l.ends_with("cat /proc/net/tcp /proc/net/tcp6 /proc/net/unix")), "应该到两张表里查控制通道有没有开始监听");
+    assert!(!hdc_log(&log).iter().any(|l| l.contains("fport") && l.ends_with("localabstract:uitest_socket")), "扩展在 8012 端口上监听时，不应该转发抽象 socket：{:?}", hdc_log(&log).iter().filter(|l| l.contains("fport")).collect::<Vec<_>>());
     assert!(lines.iter().any(|l| l.ends_with("power-shell wakeup; power-shell timeout -o 86400000")), "没有让设备保持亮屏：{lines:?}");
     assert_eq!(cast.starts.lock().unwrap().len(), 1, "只应该有一路画面");
 
@@ -654,8 +724,117 @@ async fn harmony_mirror_end_to_end() {
     .await;
     let lines = hdc_log(&log);
     assert!(lines.iter().filter(|l| l.contains("fport rm")).count() >= 2, "应该撤销两条端口转发：{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("fport rm") && l.ends_with("tcp:8012")), "应该撤销到控制通道的转发：{lines:?}");
     assert!(lines.iter().any(|l| l.ends_with("rm -f /data/local/tmp/agent.so")), "{lines:?}");
     assert!(lines.iter().any(|l| l.ends_with(&format!("rm -f /data/local/tmp/{LOADABLE}"))), "{lines:?}");
     assert!(lines.iter().any(|l| l.ends_with("power-shell timeout -r")), "应该恢复设备的息屏时间：{lines:?}");
+
+    // ---------------------------------------------------------------- 控制通道还没就绪时的触摸
+    // 画面先出来，控制通道要过一会儿才开始监听：这期间点了画面，触摸发不出去，观看者收到提示；连续点击不会刷屏
+    const PENDING_NOTICE: [&str; 2] = ["控制通道正在启动，请稍候再试", "The input channel is starting; try again in a moment"];
+    let since = hdc_log(&log).len();
+    unsafe {
+        std::env::set_var("FAKE_HDC_INPUT_DELAY_MS", "60000");
+    }
+    let mut c = connect(port, "vidC", "Carol").await;
+    recv_all_until(&mut c, "c 的 meta + 关键帧", |msgs| msgs.iter().any(|m| is_type(m, "meta")) && has_key(msgs)).await;
+    send(&mut c, touch(0, -4, 10, 10)).await;
+    send(&mut c, touch(1, -4, 10, 10)).await;
+    let got = recv_all_until(&mut c, "控制通道还在启动的提示", |msgs| !notices(msgs).is_empty()).await;
+    let notes = notices(&got);
+    assert_eq!(notes.len(), 1, "应该提示一次：{notes:?}");
+    assert!(PENDING_NOTICE.contains(&notes[0].as_str()), "提示的文字不对：{notes:?}");
+    // 紧接着再点几下：限速期间不再提示
+    for _ in 0..3 {
+        send(&mut c, touch(0, -4, 10, 10)).await;
+        send(&mut c, touch(1, -4, 10, 10)).await;
+    }
+    let more = notices(&drain_for(&mut c, 800).await);
+    assert!(more.is_empty(), "连续点击不应该反复提示：{more:?}");
+    // 过了限速时间再点，会再提示一次
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    send(&mut c, touch(0, -4, 10, 10)).await;
+    let got = recv_all_until(&mut c, "过了限速时间后的提示", |msgs| msgs.iter().any(|m| is_type(m, "notice"))).await;
+    assert!(PENDING_NOTICE.contains(&notices(&got)[0].as_str()), "{:?}", notices(&got));
+    send(&mut c, touch(1, -4, 10, 10)).await;
+    // 控制通道开始监听后，转发建立，触摸就能发到设备
+    unsafe {
+        std::env::set_var("FAKE_HDC_INPUT_DELAY_MS", "0");
+    }
+    wait_for("控制通道就绪", || hdc_log(&log)[since..].iter().any(|l| l.contains("fport") && l.ends_with("tcp:8012"))).await;
+    let before = touches.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    send(&mut c, touch(0, -4, 10, 10)).await;
+    send(&mut c, touch(1, -4, 10, 10)).await;
+    wait_for("控制通道就绪后收到触摸", || touches.lock().unwrap().len() >= before + 2).await;
+    drop(c);
+    wait_no_session(port, "提示用例结束后").await;
+    unsafe {
+        std::env::remove_var("FAKE_HDC_INPUT_DELAY_MS");
+    }
+
+    // ---------------------------------------------------------------- 控制通道用抽象 socket 的扩展
+    // 2.0 及以上版本的扩展在抽象 socket 上监听，而不是 8012 端口：哪一种开始监听，就把本机端口转发到哪一个
+    let since = hdc_log(&log).len();
+    unsafe {
+        std::env::set_var("FAKE_HDC_INPUT_CHANNEL", "socket");
+    }
+    let mut d = connect(port, "vidD", "Dan").await;
+    recv_all_until(&mut d, "d 的 meta + 关键帧", |msgs| msgs.iter().any(|m| is_type(m, "meta")) && has_key(msgs)).await;
+    wait_for("控制通道就绪（抽象 socket）", || hdc_log(&log)[since..].iter().any(|l| l.contains("fport") && l.ends_with("localabstract:uitest_socket"))).await;
+    assert!(!hdc_log(&log)[since..].iter().any(|l| l.contains("fport") && l.ends_with("tcp:8012")), "扩展在抽象 socket 上监听时，不应该再转发 8012 端口：{:?}", hdc_log(&log)[since..].iter().filter(|l| l.contains("fport")).collect::<Vec<_>>());
+    // 触摸经这条转发到达设备
+    let before = touches.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    send(&mut d, touch(0, -5, 50, 60)).await;
+    send(&mut d, touch(1, -5, 50, 60)).await;
+    wait_for("控制通道收到触摸", || touches.lock().unwrap().len() >= before + 2).await;
+    drop(d);
+    wait_no_session(port, "抽象 socket 用例结束后").await;
+    wait_for("撤销抽象 socket 的转发", || hdc_log(&log)[since..].iter().any(|l| l.contains("fport rm") && l.ends_with("localabstract:uitest_socket"))).await;
+    unsafe {
+        std::env::remove_var("FAKE_HDC_INPUT_CHANNEL");
+    }
+
+    // ---------------------------------------------------------------- 记录里的采集库出不了画面
+    // 能加载的采集库不一定能出画面（有的版本在这台设备的系统上编码器起不来）。记录里存着这样一个库时，
+    // 这一次会话要先试它，等不到画面就换下一个库；而且只有真正收到画面之后，才把能出画面的库写进记录
+    const SILENT: &str = "libscreen_casting_6.5-20260313.z.so";
+    let record = dir.join("hosscrcpy").join("devices.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, json!({ KEY: SILENT }).to_string()).unwrap();
+    let recorded = || std::fs::read_to_string(&record).unwrap_or_default();
+    unsafe {
+        std::env::set_var("FAKE_HDC_LOADABLE", format!("{SILENT},{LOADABLE}"));
+        std::env::set_var("FAKE_HDC_NO_VIDEO", SILENT);
+        // 换到能出画面的库之后，让第一帧晚 4 秒到，好检查这期间记录还没有被改写
+        std::env::set_var("FAKE_HDC_VIDEO_DELAY_MS", "4000");
+    }
+    let since = hdc_log(&log).len();
+    let mut e = connect(port, "vidE", "Erin").await;
+    wait_for("先用记录里的采集库", || hdc_log(&log)[since..].iter().any(|l| l.contains("--extension-name") && l.contains(SILENT))).await;
+    // 记录里的库加载了，但 20 秒内等不到画面；这期间不该把它当成可用的库，也不该写记录
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(recorded(), json!({ KEY: SILENT }).to_string(), "记录不应该在收到画面之前被改写");
+    wait_for_within("换到能出画面的采集库", Duration::from_secs(30), || hdc_log(&log)[since..].iter().any(|l| l.contains("--extension-name") && l.contains(LOADABLE))).await;
+    // 第一帧要再等 4 秒才到：收到之前记录仍然不变
+    for _ in 0..8 {
+        assert_eq!(recorded(), json!({ KEY: SILENT }).to_string(), "收到画面之前不应该把采集库记为可用");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let got = recv_all_within(&mut e, "换库之后的画面", Duration::from_secs(20), |msgs| msgs.iter().any(|m| is_type(m, "meta")) && has_key(msgs)).await;
+    assert!(!got.iter().any(|m| is_type(m, "error")), "换到能出画面的库之后不该报错：{got:?}");
+    let starts: Vec<String> = hdc_log(&log)[since..].iter().filter(|l| l.contains("--extension-name")).cloned().collect();
+    assert!(starts[0].contains(SILENT) && starts[starts.len() - 1].contains(LOADABLE), "应该先用记录里的库，再换到能出画面的库：{starts:?}");
+    assert_eq!(starts.iter().filter(|l| l.contains(SILENT)).count(), 1, "出不了画面的库不应该再试第二次：{starts:?}");
+    assert_eq!(recorded(), json!({ KEY: LOADABLE }).to_string(), "记录应该改成能出画面的库");
+    drop(e);
+    wait_no_session(port, "换库用例结束后").await;
+    unsafe {
+        std::env::set_var("FAKE_HDC_LOADABLE", LOADABLE);
+        std::env::remove_var("FAKE_HDC_NO_VIDEO");
+        std::env::remove_var("FAKE_HDC_VIDEO_DELAY_MS");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

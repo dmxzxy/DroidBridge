@@ -101,6 +101,13 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   ts = JSON.parse(await toasts());
   check('间隔足够后再次提示', ts.length === 2 && ts.some(x => x.includes('小林')), JSON.stringify(ts));
 
+  // 5b. notice：服务端发来的简短提示（例如设备的控制通道还在启动时点了画面）也用提示条显示
+  await ev(`document.querySelector('#toasts').replaceChildren(); 1`);
+  await feed({ type: 'notice', msg: '控制通道正在启动，请稍候再试' });
+  await sleep(150);
+  ts = JSON.parse(await toasts());
+  check('服务端的提示显示出来', ts.length === 1 && ts[0].includes('控制通道正在启动'), JSON.stringify(ts));
+
   // 6. 设置“截屏后复制到剪贴板”：关着时只保存；开着时保存后自动复制（本机走 /api/media/copy），提示文字不同
   const shot = async () => {
     await ev(`document.querySelector('#toasts').replaceChildren(); [...viewers.values()][0].screenshot(); 1`);

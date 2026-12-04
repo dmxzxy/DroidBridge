@@ -6,7 +6,7 @@
 use bytes::Bytes;
 use h2::client::{self, SendRequest};
 use http::Request;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
 /// 一帧画面
@@ -70,19 +70,22 @@ impl Client {
             .send_request(request(port, "/ScrcpyService/onStart"), false)
             .map_err(|e| tr!("画面服务已断开：{e}", "The screen service disconnected: {e}"))?;
         send.send_data(Bytes::from_static(&[0; HEADER]), true).map_err(|e| tr!("画面服务已断开：{e}", "The screen service disconnected: {e}"))?;
-        // 设备只在画面变化时才发第一帧：等一会儿还没来就请它给一帧关键帧
+        // 设备只在画面变化时才发第一帧：等一会儿还没来就请它给一帧关键帧。
+        // 等待按总时间计，请求关键帧本身也受这段时间限制：设备连请求都不回应时，照样按时结束
         tokio::pin!(resp);
-        let resp = {
-            let mut waited = Duration::ZERO;
-            loop {
-                tokio::select! {
-                    r = &mut resp => break r,
-                    _ = tokio::time::sleep(IDR_NUDGE) => {
-                        waited += IDR_NUDGE;
-                        if waited >= timeout {
-                            break Err(h2::Error::from(h2::Reason::INTERNAL_ERROR));
-                        }
-                        let _ = self.request_keyframe(port).await;
+        let deadline = Instant::now() + timeout;
+        let resp = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(h2::Error::from(h2::Reason::INTERNAL_ERROR));
+            }
+            tokio::select! {
+                r = &mut resp => break r,
+                _ = tokio::time::sleep(IDR_NUDGE.min(left)) => {
+                    let nudge = tokio::time::timeout(left, self.request_keyframe(port));
+                    tokio::select! {
+                        r = &mut resp => break r,
+                        _ = nudge => {}
                     }
                 }
             }
