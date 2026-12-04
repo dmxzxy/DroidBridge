@@ -620,19 +620,24 @@ function batchInstallDialog(initial) {
   async function installOne(r) {
     r.failed = false;
     setRes(r, '', t('安装中'), h('span', { class: 'spin sm' }));
+    const spin = h('span', { class: 'spin sm' });
+    // 鸿蒙设备安装得久，后台会报告进行到哪一步
+    const stage = r.d.kind === 'harmony' ? await installStage(r.hst.id, r.d.serial, file.name, text => setRes(r, '', text, spin)) : null;
     // 部分手机（OPPO、vivo、小米等）需要在设备上点“安装”确认
-    const slow = setTimeout(() => setRes(r, '', t('等待设备上确认…'), h('span', { class: 'spin sm' })), 10000);
+    const slow = setTimeout(() => { if (!stage) setRes(r, '', t('等待设备上确认…'), spin); }, 10000);
     try {
       const qs = new URLSearchParams({ serial: r.d.serial, peer: r.hst.id, name: file.name, lang: LANG });
+      if (stage) qs.set('job', stage.job);
       const resp = await fetch(withToken('/api/push?' + qs), { method: 'POST', body: file });
       const j = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(j.error || ('HTTP ' + resp.status));
       setRes(r, 'ok', t('已安装'), h('span', { html: svg('check') }).firstChild);
     } catch (e) {
       r.failed = true;
-      setRes(r, 'bad', installError(e.message));
+      // 鸿蒙设备安装出错时，原因里已经写了接下来该怎么做
+      setRes(r, 'bad', stage || r.d.kind === 'harmony' ? e.message : installError(e.message));
       r.res.title = e.message;
-    } finally { clearTimeout(slow); }
+    } finally { clearTimeout(slow); if (stage) stage.stop(); }
   }
   async function start(list) {
     running = true; done = false; retry.hidden = true;

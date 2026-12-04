@@ -189,6 +189,77 @@ async fn files_call(port: u16, name: &str, body: Value) -> Value {
     serde_json::from_str(&text[start..=end]).unwrap_or_else(|e| panic!("/api/files/{name} 返回的不是 JSON：{e}：{text}"))
 }
 
+/// 用 POST 发送一段内容（`/api/push`、`/api/files/upload`），返回状态码和响应里的 JSON
+async fn post_body(port: u16, path: &str, body: &[u8]) -> (u16, Value) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("连接服务器");
+    let req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    s.write_all(req.as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status: u16 = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).expect("响应里没有状态码");
+    let start = text.find('{').unwrap_or_else(|| panic!("{path} 没有返回 JSON：{text}"));
+    let end = text.rfind('}').unwrap_or(start);
+    (status, serde_json::from_str(&text[start..=end]).unwrap_or_else(|e| panic!("{path} 返回的不是 JSON：{e}：{text}")))
+}
+
+/// 登记一次鸿蒙设备上的安装，返回进度编号
+async fn new_install(port: u16) -> String {
+    let (_, reply) = post_body(port, "/api/harmony/install", br#"{"serial":"HOSFAKE1"}"#).await;
+    reply["job"].as_str().unwrap_or_else(|| panic!("登记安装失败：{reply}")).to_string()
+}
+
+/// 查询一次安装的进度：状态码和响应里的 JSON
+async fn install_state(port: u16, job: &str) -> (u16, Value) {
+    let (status, body) = http_get(port, &format!("/api/harmony/install/{job}")).await;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let start = text.find('{').unwrap_or_else(|| panic!("进度不是 JSON：{text}"));
+    let json = serde_json::from_str(&text[start..]).unwrap_or_else(|e| panic!("进度不是 JSON：{e}：{text}"));
+    (status, json)
+}
+
+/// 把一个 APK 上传到鸿蒙设备并安装；`job` 是登记过的进度编号
+async fn install_apk(port: u16, name: &str, job: Option<&str>, body: &[u8]) -> (u16, Value) {
+    let job = job.map(|job| format!("&job={job}")).unwrap_or_default();
+    post_body(port, &format!("/api/push?serial={KEY}&name={name}{job}"), body).await
+}
+
+/// 在后台把一个 APK 上传到鸿蒙设备并安装，等待的时候可以去看安装进度
+fn spawn_install(port: u16, name: &'static str, job: Option<String>, body: Vec<u8>) -> tokio::task::JoinHandle<(u16, Value)> {
+    tokio::spawn(async move { install_apk(port, name, job.as_deref(), &body).await })
+}
+
+/// 通过 MCP 的 install_apk 工具安装电脑上的一个 APK（AI 发起的安装），返回工具的回应
+async fn mcp_install(port: u16, path: String) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "install_apk", "arguments": {"device": KEY, "path": path}}}).to_string();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("连接服务器");
+    let req = format!("POST /mcp HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}", body.len());
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let start = text.find('{').unwrap_or_else(|| panic!("MCP 没有返回 JSON：{text}"));
+    let end = text.rfind('}').unwrap_or(start);
+    serde_json::from_str(&text[start..=end]).unwrap_or_else(|e| panic!("MCP 返回的不是 JSON：{e}：{text}"))
+}
+
+/// MCP 工具回应里的文字
+fn mcp_text(reply: &Value) -> &str {
+    reply["result"]["content"][0]["text"].as_str().unwrap_or("")
+}
+
+/// 暂停或者恢复这台设备的 AI
+async fn set_pause(port: u16, paused: bool) -> u16 {
+    post_body(port, "/api/agent/pause", format!(r#"{{"serial":"{KEY}","paused":{paused}}}"#).as_bytes()).await.0
+}
+
 /// 轮询到 `f` 成立
 async fn wait_for(what: &str, f: impl FnMut() -> bool) {
     wait_for_within(what, TIMEOUT, f).await;
@@ -835,6 +906,356 @@ async fn harmony_mirror_end_to_end() {
         std::env::remove_var("FAKE_HDC_NO_VIDEO");
         std::env::remove_var("FAKE_HDC_VIDEO_DELAY_MS");
     }
+
+    // ---------------------------------------------------------------- 安装 APK
+    // 鸿蒙设备不能直接安装 APK：放进“下载”，在“文件”应用里点它，再在安装确认页上点“继续安装”。
+    // 自动操作只点认得出的控件，还要核对安装确认页上的应用名称；对不上、AI 被暂停、有人在操作手机、请求方断开时都停下来，
+    // 提示用户在手机上手动完成
+    const DOWNLOAD: &str = "/storage/media/100/local/files/Docs/Download";
+    let docs = dir.join("state/dev/storage/media/100/local/files/Docs");
+    let downloads = || {
+        std::fs::create_dir_all(docs.join("Download")).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(docs.join("Download")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".apk")).collect();
+        names.sort();
+        names
+    };
+    let clear_downloads = || {
+        std::fs::create_dir_all(docs.join("Download")).unwrap();
+        for e in std::fs::read_dir(docs.join("Download")).unwrap().flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    };
+    let env = |name: &str, value: Option<&str>| unsafe {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    };
+    // 这一段日志里的点击：(x, y)
+    let clicks = |lines: &[String]| -> Vec<String> {
+        lines.iter().filter(|l| l.contains("uiInput click")).map(|l| l.rsplit(' ').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ")).collect()
+    };
+    // 测试用的最小 APK：应用名称是“计算器”，和假设备安装确认页上显示的一样
+    let apk = {
+        let exe = fake_hdc().with_file_name(if cfg!(windows) { "mini_apk.exe" } else { "mini_apk" });
+        let out = dir.join("mini.apk");
+        assert!(std::process::Command::new(exe).arg(&out).status().unwrap().success(), "生成测试用的 APK 失败（先运行 cargo build --examples）");
+        std::fs::read(&out).unwrap()
+    };
+    let upload = |dir_path: &str, name: &str| {
+        let body = apk.clone();
+        let path = format!("/api/files/upload?serial={KEY}&path={dir_path}&name={name}");
+        async move { post_body(port, &path, &body).await }
+    };
+    // 等待时间调短，不用真的等几十秒
+    env("DROIDBRIDGE_INSTALL_WAIT_MS", Some("1500"));
+    env("FAKE_HDC_UI_MS", Some("400"));
+    env("FAKE_HDC_SERVER_PORT", Some(&port.to_string()));
+    let either_str = |v: &str, zh: &str, en: &str| assert!(either(v, zh, en), "提示文字不对：{v}");
+    // 提示里点名的是这次放进“下载”的文件（名字带着随机后缀）
+    let hint = |file: &str, v: &str| assert!((v.contains(&format!("点击 {file}")) && v.contains("再点“继续安装”")) || (v.contains(&format!("tap {file}")) && v.contains("then confirm the installation")), "应该提示怎么手动完成：{v}");
+
+    // 一键安装：登记、上传；传到“下载”→ 打开“文件”应用 → 点“下载”、点文件 → 核对安装确认页上的应用名称后点“继续安装”→
+    // 装完回到桌面并删掉 APK。期间只按了主页键，界面能查到进行到哪一步
+    let job = new_install(port).await;
+    assert_eq!(install_state(port, &job).await, (200, json!({"state": "queued", "msg": null})));
+    let since = hdc_log(&log).len();
+    let task = spawn_install(port, "game.apk", Some(job.clone()), apk.clone());
+    let deadline = Instant::now() + TIMEOUT;
+    let mut states = Vec::new();
+    while states.last().is_none_or(|s| s != "installing") && !task.is_finished() {
+        let state = install_state(port, &job).await.1["state"].as_str().unwrap_or("").to_string();
+        if states.last() != Some(&state) {
+            states.push(state);
+        }
+        assert!(Instant::now() < deadline, "安装进度没有走到 installing：{states:?}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let (status, reply) = task.await.unwrap();
+    assert_eq!((status, reply["ok"].clone()), (200, json!(true)), "一键安装：{reply}");
+    either_str(reply["msg"].as_str().unwrap(), "已安装 game.apk", "Installed game.apk");
+    assert_eq!(install_state(port, &job).await, (200, json!({"state": "succeeded", "msg": reply["msg"]})), "装完后记下结果");
+    let lines: Vec<String> = hdc_log(&log)[since..].to_vec();
+    let mut order = Vec::new();
+    for part in ["bm dump -n com.droi.tong", "file send", "aa force-stop com.huawei.hmos.files", "aa start -b com.huawei.hmos.files -a EntryAbility", "uiInput click 608 1999", "uiInput click 114 686", "uiInput click 608 2311", "uinput -K -d 1 -i 80 -u 1", "shell rm -f '"] {
+        let at = lines.iter().position(|l| l.contains(part)).unwrap_or_else(|| panic!("hdc 日志里没有 {part}：{lines:?}"));
+        assert!(order.last().is_none_or(|prev| *prev < at), "{part} 出现的顺序不对：{lines:?}");
+        order.push(at);
+    }
+    // 放进“下载”的文件带着随机后缀，删掉的也是它
+    let sent = lines[order[1]].rsplit(' ').next().unwrap().to_string();
+    assert!(sent.starts_with(&format!("{DOWNLOAD}/game-")) && sent.ends_with(".apk") && sent.len() > DOWNLOAD.len() + 20, "放进“下载”的文件名要带随机后缀：{sent}");
+    assert!(lines[order[8]].contains(&sent), "删掉的应该是这次放进去的文件：{}", lines[order[8]]);
+    assert_eq!(lines.iter().filter(|l| l.contains("uinput -K")).count(), 1, "操作界面期间只按了主页键：{lines:?}");
+    assert!(downloads().is_empty(), "装完后“下载”里不该留着 APK：{:?}", downloads());
+    assert!(!std::fs::read_dir(dir.join("uploads")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".apk")), "电脑上的临时文件应该删掉");
+
+    // 进度编号：由服务器登记，用过一次就不能再用，没登记过的编号明确报错
+    assert_eq!(install_apk(port, "again.apk", Some(&job), &apk).await.0, 409, "用过的编号不能再用来安装");
+    assert_eq!(install_apk(port, "game.apk", Some("no-such-job"), &apk).await.0, 404);
+    assert_eq!(install_state(port, "no-such-job").await.0, 404);
+    assert_eq!(http_get(port, "/api/harmony/install/not%20a%20job").await.0, 404);
+    let (status, reply) = post_body(port, "/api/harmony/install", br#"{"serial":"NOT-A-HARMONY-DEVICE"}"#).await;
+    assert_eq!(status, 400, "只能给鸿蒙设备登记安装：{reply}");
+    let reply = files_call(port, "install", json!({"serial": KEY, "path": format!("{DOWNLOAD}/x.apk"), "job": "no-such-job"})).await;
+    assert_eq!(reply["error"], json!("安装任务不存在"));
+    assert!(downloads().is_empty(), "编号不对时不该动手机");
+
+    // 手机上没有卓易通：说明要先安装它，不传文件也不动手机
+    env("FAKE_HDC_NO_CONTAINER", Some("1"));
+    let since = hdc_log(&log).len();
+    let (status, reply) = install_apk(port, "game.apk", None, &apk).await;
+    assert_eq!(status, 500, "没有容器时应该安装失败：{reply}");
+    either_str(reply["error"].as_str().unwrap(), "需要先安装卓易通", "Install ZhuoyiTong");
+    assert!(!hdc_log(&log)[since..].iter().any(|l| l.contains("file send") || l.contains("aa start") || l.contains("uiInput")), "没有容器时不该传文件、不该动手机");
+    env("FAKE_HDC_NO_CONTAINER", None);
+
+    // “文件”应用里认不出“下载”：停下来提示用户在手机上自己点，APK 留在“下载”里
+    env("FAKE_HDC_NO_DOWNLOADS", Some("1"));
+    let since = hdc_log(&log).len();
+    let (status, reply) = install_apk(port, "tool.apk", None, &apk).await;
+    assert_eq!(status, 500, "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    either_str(error, "在“文件”应用里没有找到“下载”", "The Downloads folder was not found in the Files app");
+    hint("tool-", error);
+    assert!(clicks(&hdc_log(&log)[since..]).is_empty(), "找不到“下载”时不该乱点");
+    assert_eq!(downloads().len(), 1, "APK 留在“下载”里，用户可以自己点");
+    env("FAKE_HDC_NO_DOWNLOADS", None);
+
+    // “下载”的列表里一直没有这个文件：重新打开“文件”应用看了几次，然后停下来提示用户
+    env("FAKE_HDC_NO_FILE", Some("1"));
+    clear_downloads();
+    let since = hdc_log(&log).len();
+    let (status, reply) = install_apk(port, "late.apk", None, &apk).await;
+    assert_eq!(status, 500, "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    either_str(error, "在“下载”里没有找到 late-", "was not found in Downloads");
+    hint("late-", error);
+    assert!(hdc_log(&log)[since..].iter().filter(|l| l.contains("aa start -b")).count() >= 2, "列表里没有文件时应该重新打开“文件”应用再看");
+    env("FAKE_HDC_NO_FILE", None);
+
+    // 新文件过几秒才出现在“下载”的列表里（真机上的文件索引慢）：重新打开后能找到，照常装上
+    env("FAKE_HDC_INDEX_DELAY_MS", Some("3000"));
+    clear_downloads();
+    let job = new_install(port).await;
+    let since = hdc_log(&log).len();
+    let task = spawn_install(port, "slow.apk", Some(job.clone()), apk.clone());
+    let deadline = Instant::now() + TIMEOUT;
+    let mut saw_opening = false;
+    while !saw_opening && !task.is_finished() {
+        saw_opening = install_state(port, &job).await.1["state"] == "opening";
+        assert!(Instant::now() < deadline, "安装进度里应该看得到 opening（在“文件”应用里打开）");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let (status, reply) = task.await.unwrap();
+    assert_eq!((status, reply["ok"].clone()), (200, json!(true)), "文件索引慢时也应该装上：{reply}");
+    // 调试构建里等待时间被缩短（DROIDBRIDGE_INSTALL_WAIT_MS），第一轮列表等不到文件，一定会重新打开；release 构建里按真实时长等，3 秒后文件在第一轮就出现了
+    let opens = hdc_log(&log)[since..].iter().filter(|l| l.contains("aa start -b")).count();
+    assert!(opens >= if cfg!(debug_assertions) { 2 } else { 1 }, "列表里还没有文件时应该重新打开“文件”应用再看：{opens} 次");
+    env("FAKE_HDC_INDEX_DELAY_MS", None);
+
+    // 屏幕锁定着：点击被锁屏挡住，连续两轮都没有反应时提示先解锁手机，不去试别的办法
+    env("FAKE_HDC_UI_LOCKED", Some("1"));
+    clear_downloads();
+    let since = hdc_log(&log).len();
+    let (status, reply) = install_apk(port, "locked.apk", None, &apk).await;
+    assert_eq!(status, 500, "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    either_str(error, "手机可能已锁定", "the phone may be locked");
+    hint("locked-", error);
+    assert!(!hdc_log(&log)[since..].iter().any(|l| l.contains("swipe") || l.contains("longClick")), "不要自己去解锁");
+    env("FAKE_HDC_UI_LOCKED", None);
+    clear_downloads();
+
+    // 手机是英文界面时同样能找到各个位置
+    env("FAKE_HDC_UI_LANG", Some("en"));
+    let (status, reply) = install_apk(port, "en.apk", None, &apk).await;
+    assert_eq!((status, reply["ok"].clone()), (200, json!(true)), "英文界面：{reply}");
+    env("FAKE_HDC_UI_LANG", None);
+
+    // 安装确认页不是这个安装包的：别的应用先弹出按钮文字相同的对话框，或者页面上的应用名称对不上，都不点“继续安装”
+    for (flag, name, zh, en) in [
+        ("FAKE_HDC_FOREIGN_PROMPT", "other.apk", "没有显示安装确认", "did not show the installation prompt"),
+        ("FAKE_HDC_APP_NAME", "mismatch.apk", "不是这个安装包", "for a different app"),
+    ] {
+        let value = if flag == "FAKE_HDC_APP_NAME" { Some("别的应用") } else { Some("1") };
+        env(flag, value);
+        clear_downloads();
+        let since = hdc_log(&log).len();
+        let (status, reply) = install_apk(port, name, None, &apk).await;
+        assert_eq!(status, 500, "{flag}：{reply}");
+        let error = reply["error"].as_str().unwrap();
+        either_str(error, zh, en);
+        assert!(!clicks(&hdc_log(&log)[since..]).contains(&"608 2311".to_string()), "{flag}：不该点“继续安装”");
+        assert_eq!(downloads().len(), 1, "{flag}：APK 留在“下载”里");
+        env(flag, None);
+    }
+    clear_downloads();
+
+    // 读不到手机的界面时不乱点；安装确认页出来之后才读不到，也不点
+    env("FAKE_HDC_DUMP_FAILS", Some("always"));
+    let since = hdc_log(&log).len();
+    let (status, reply) = install_apk(port, "blind.apk", None, &apk).await;
+    assert_eq!(status, 500, "{reply}");
+    either_str(reply["error"].as_str().unwrap(), "读不到手机的界面", "Cannot read the phone's screen");
+    assert!(clicks(&hdc_log(&log)[since..]).is_empty(), "读不到界面时不该点任何东西");
+    env("FAKE_HDC_DUMP_FAILS", Some("card"));
+    let since = hdc_log(&log).len();
+    let (status, reply) = install_apk(port, "blind2.apk", None, &apk).await;
+    assert_eq!(status, 500, "{reply}");
+    either_str(reply["error"].as_str().unwrap(), "读不到手机的界面", "Cannot read the phone's screen");
+    assert!(!clicks(&hdc_log(&log)[since..]).contains(&"608 2311".to_string()), "看不到安装确认页时不该点“继续安装”");
+    env("FAKE_HDC_DUMP_FAILS", None);
+
+    // 卓易通明确报告安装失败：如实报告，手机停在它的页面上，APK 留着
+    env("FAKE_HDC_INSTALL_FAILS", Some("1"));
+    let since = hdc_log(&log).len();
+    let (status, reply) = install_apk(port, "bad.apk", None, &apk).await;
+    assert_eq!(status, 500, "{reply}");
+    either_str(reply["error"].as_str().unwrap(), "卓易通提示安装失败", "ZhuoyiTong reported that the installation failed");
+    assert!(!hdc_log(&log)[since..].iter().any(|l| l.contains("uinput -K") || l.contains("shell rm -f '")), "安装失败时手机留在卓易通的页面上，APK 也留着");
+    env("FAKE_HDC_INSTALL_FAILS", None);
+
+    // 没有看到明确的结果（安装页面被关掉，或者结果一栏的说法没见过）：不当作成功，APK 留着，手机也不动
+    clear_downloads();
+    for flag in ["FAKE_HDC_CANCEL_INSTALL", "FAKE_HDC_RESULT_UNKNOWN"] {
+        env(flag, Some("1"));
+        let job = new_install(port).await;
+        let since = hdc_log(&log).len();
+        let (status, reply) = install_apk(port, "unsure.apk", Some(&job), &apk).await;
+        env(flag, None);
+        assert_eq!(status, 500, "{flag}：{reply}");
+        either_str(reply["error"].as_str().unwrap(), "没有看到结果", "without a visible result");
+        assert!(!hdc_log(&log)[since..].iter().any(|l| l.contains("uinput -K") || l.contains("shell rm -f '")), "{flag}：结果未知时不动手机、不删 APK");
+        assert_eq!(downloads().len(), 1, "{flag}：APK 留在“下载”里");
+        assert_eq!(install_state(port, &job).await.1["state"], "unknown");
+        clear_downloads();
+    }
+
+    // AI 暂停只管住 AI 和插件发起的安装。使用者在界面上发起的安装（拖放、批量安装、文件面板）是人自己要做的，
+    // 暂停期间照常进行
+    clear_downloads();
+    assert_eq!(set_pause(port, true).await, 200);
+    let (status, reply) = install_apk(port, "ui.apk", None, &apk).await;
+    assert_eq!((status, reply["ok"].clone()), (200, json!(true)), "暂停期间从界面上拖放的安装照常进行：{reply}");
+    assert_eq!(upload(DOWNLOAD, "ui-panel.apk").await.0, 200);
+    let reply = files_call(port, "install", json!({"serial": KEY, "path": format!("{DOWNLOAD}/ui-panel.apk")})).await;
+    assert_eq!(reply["ok"], json!(true), "暂停期间从文件面板发起的安装照常进行：{reply}");
+    clear_downloads();
+
+    // AI 发起的安装（通过 MCP）：开始前已经暂停时不会开始；进行到一半时暂停，立即停下，不再点任何东西
+    let mini = dir.join("mini.apk").to_string_lossy().into_owned();
+    let since = hdc_log(&log).len();
+    let reply = mcp_install(port, mini.clone()).await;
+    assert_eq!(reply["result"]["isError"], json!(true), "暂停期间 AI 发起的安装不该开始：{reply}");
+    either_str(mcp_text(&reply), "暂停", "paused");
+    assert!(!hdc_log(&log)[since..].iter().any(|l| l.contains("file send") || l.contains("uiInput")), "暂停期间 AI 发起的安装不该动手机");
+    assert_eq!(set_pause(port, false).await, 200);
+    for (step, clicks_before) in [("start", 0), ("file", 2), ("confirm", 3)] {
+        clear_downloads();
+        let _ = std::fs::remove_file(dir.join("state/pause-sent"));
+        env("FAKE_HDC_PAUSE_ON", Some(step));
+        let since = hdc_log(&log).len();
+        let reply = mcp_install(port, mini.clone()).await;
+        env("FAKE_HDC_PAUSE_ON", None);
+        assert_eq!(reply["result"]["isError"], json!(true), "{step} 之后暂停：{reply}");
+        either_str(mcp_text(&reply), "AI 已暂停", "AI is paused");
+        assert_eq!(clicks(&hdc_log(&log)[since..]).len(), clicks_before, "{step} 之后暂停：不该再点任何东西");
+        assert_eq!(downloads().len(), 1, "{step}：APK 留在“下载”里，可以手动完成");
+        assert_eq!(set_pause(port, false).await, 200, "取消暂停");
+    }
+    clear_downloads();
+
+    // 请求方断开：停止后面的自动点击，电脑上的临时文件和安装记录都收尾，这台手机又能开始新的安装
+    env("FAKE_HDC_INDEX_DELAY_MS", Some("6000"));
+    let job = new_install(port).await;
+    let since = hdc_log(&log).len();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let head = format!("POST /api/push?serial={KEY}&name=left.apk&job={job} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n", apk.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(&apk).await.unwrap();
+    wait_for("断开前的上传已经开始打开“文件”应用", || hdc_log(&log)[since..].iter().any(|l| l.contains("aa start -b"))).await;
+    drop(s);
+    let deadline = Instant::now() + TIMEOUT;
+    while install_state(port, &job).await.1["state"] != "cancelled" {
+        assert!(Instant::now() < deadline, "请求方断开后安装记录应该记成中断：{}", install_state(port, &job).await.1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(clicks(&hdc_log(&log)[since..]).is_empty(), "请求方断开后不该再点任何东西");
+    assert!(!std::fs::read_dir(dir.join("uploads")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".apk")), "请求方断开后电脑上的临时文件也应该删掉");
+    env("FAKE_HDC_INDEX_DELAY_MS", None);
+    clear_downloads();
+    let (status, reply) = install_apk(port, "after.apk", None, &apk).await;
+    assert_eq!((status, reply["ok"].clone()), (200, json!(true)), "中断的安装不占着这台手机：{reply}");
+
+    // 安装期间有人在投屏画面上操作手机：不管安装是谁发起的，都视为接管，自动安装停下来并提示手动完成
+    for by_ai in [false, true] {
+        env("FAKE_HDC_INDEX_DELAY_MS", Some("6000"));
+        let since = hdc_log(&log).len();
+        let task: tokio::task::JoinHandle<Result<String, String>> = if by_ai {
+            let (port, mini) = (port, mini.clone());
+            tokio::spawn(async move {
+                let reply = mcp_install(port, mini).await;
+                if reply["result"]["isError"] == json!(true) { Err(mcp_text(&reply).to_string()) } else { Ok(String::new()) }
+            })
+        } else {
+            let job = new_install(port).await;
+            let (port, apk) = (port, apk.clone());
+            tokio::spawn(async move {
+                let (status, reply) = install_apk(port, "taken.apk", Some(&job), &apk).await;
+                if status == 200 { Ok(String::new()) } else { Err(reply["error"].as_str().unwrap_or("").to_string()) }
+            })
+        };
+        // 新文件晚几秒才出现在“下载”的列表里，安装会停在重新打开“文件”应用这一步，趁这时操作手机
+        wait_for("安装开始打开“文件”应用", || hdc_log(&log)[since..].iter().any(|l| l.contains("aa start -b"))).await;
+        let mut t = connect(port, "vidT", "Takeover").await;
+        recv_all_until(&mut t, "接管者的 meta + 关键帧", |msgs| msgs.iter().any(|m| is_type(m, "meta")) && has_key(msgs)).await;
+        let taken = hdc_log(&log).len();
+        send(&mut t, touch(0, -7, 10, 10)).await;
+        send(&mut t, touch(1, -7, 10, 10)).await;
+        let result = task.await.unwrap();
+        env("FAKE_HDC_INDEX_DELAY_MS", None);
+        let error = result.expect_err("有人接管后安装不该成功");
+        either_str(&error, "安装期间有人在操作手机", "Someone used the phone during the installation");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(clicks(&hdc_log(&log)[taken..]).is_empty(), "有人接管后不该再点任何东西");
+        drop(t);
+        wait_no_session(port, "接管用例结束后").await;
+        clear_downloads();
+    }
+
+    // 文件面板里安装“下载”里已有的 APK：原样使用，装完后不删；
+    // 安装“文档”目录其他位置的 APK 时，先取回电脑再传进“下载”，装完后只删传进去的那份
+    assert_eq!(upload(DOWNLOAD, "panel.apk").await.0, 200);
+    assert_eq!(upload(DOCS, "root.apk").await.0, 200);
+    let since = hdc_log(&log).len();
+    let job = new_install(port).await;
+    let reply = files_call(port, "install", json!({"serial": KEY, "path": format!("{DOWNLOAD}/panel.apk"), "job": job})).await;
+    assert_eq!(reply["ok"], json!(true), "安装“下载”里的 APK：{reply}");
+    assert_eq!(install_state(port, &job).await.1["state"], "succeeded");
+    let moved = hdc_log(&log).len();
+    let reply = files_call(port, "install", json!({"serial": KEY, "path": format!("{DOCS}/root.apk")})).await;
+    assert_eq!(reply["ok"], json!(true), "安装“文档”目录里的 APK：{reply}");
+    let lines: Vec<String> = hdc_log(&log)[since..moved].to_vec();
+    assert!(!lines.iter().any(|l| l.contains("file send")), "“下载”里已有的文件不用再传一遍");
+    let lines: Vec<String> = hdc_log(&log)[moved..].to_vec();
+    let pulled = lines.iter().position(|l| l.contains("file recv") && l.contains(&format!("{DOCS}/root.apk "))).unwrap_or_else(|| panic!("文档目录里的 APK 应该先取回电脑：{lines:?}"));
+    let local = lines[pulled].rsplit(' ').next().unwrap();
+    let sent = lines.iter().find(|l| l.contains("file send")).unwrap();
+    assert!(sent.contains(&format!("file send {local} ")) && sent.contains(&format!("{DOWNLOAD}/root-")), "取回的文件应该带着随机后缀传进“下载”：{sent}");
+    assert!(!std::path::Path::new(local).exists(), "电脑上中转用的临时文件应该删掉");
+    assert_eq!(downloads(), vec!["panel.apk"], "只有传进“下载”的那一份在装完后删掉");
+    assert!(docs.join("root.apk").is_file(), "“文档”目录里原来的文件不动");
+
+    // “下载”里已经有同名文件时不覆盖它：带随机后缀放进去，装完后只删自己放的那份
+    let (status, reply) = install_apk(port, "panel.apk", None, &apk).await;
+    assert_eq!((status, reply["ok"].clone()), (200, json!(true)), "{reply}");
+    assert_eq!(downloads(), vec!["panel.apk"], "用户自己的文件留着");
+    clear_downloads();
+    env("DROIDBRIDGE_INSTALL_WAIT_MS", None);
+    env("FAKE_HDC_UI_MS", None);
+    env("FAKE_HDC_SERVER_PORT", None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

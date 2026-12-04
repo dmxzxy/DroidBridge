@@ -6,6 +6,8 @@
 //! - 设备只在画面变化时才发帧，静止画面长时间没有数据是正常的。
 
 pub(crate) mod files;
+pub(crate) mod apk;
+pub(crate) mod install;
 mod grpc;
 mod input;
 mod sps;

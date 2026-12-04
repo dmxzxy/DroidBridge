@@ -532,6 +532,8 @@ fn router(state: Shared) -> Router {
         .route("/api/logs/export", get(logs_export))
         .route("/api/files/preview", get(files_preview))
         .route("/api/files/install", post(files_install))
+        .route("/api/harmony/install", post(harmony_install_start))
+        .route("/api/harmony/install/{job}", get(harmony_install_stage))
         .route("/api/agent/pause", post(agent_pause))
         .route("/api/apps", post(apps_list))
         .route("/api/apps/action", post(apps_action))
@@ -1396,8 +1398,33 @@ async fn remove_peer(State(st): State<Shared>, ident: Option<axum::Extension<acc
     }
 }
 
+/// 离开作用域时删除的临时文件：请求被取消时也不留在电脑上
+struct TmpFile(PathBuf);
+
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 登记过的安装编号不能用了：把原因换成给调用方看的回应
+fn job_error(e: harmony::install::JobError) -> Response {
+    const BAD: StatusCode = StatusCode::BAD_REQUEST;
+    match e {
+        harmony::install::JobError::NotFound => err(StatusCode::NOT_FOUND, tr!("安装任务不存在", "Install job not found")),
+        harmony::install::JobError::OtherDevice => err(BAD, tr!("这个安装任务登记的不是这台设备", "This install job was registered for another device")),
+        harmony::install::JobError::OtherCaller => err(StatusCode::FORBIDDEN, tr!("这个安装任务不是你登记的", "This install job was registered by someone else")),
+        harmony::install::JobError::Used => err(StatusCode::CONFLICT, tr!("这个安装任务已经用过了", "This install job has already been used")),
+    }
+}
+
+/// 界面登记的安装进度记录所属的一方
+fn caller(ident: &Option<axum::Extension<access::Ident>>) -> Option<String> {
+    ident.as_ref().map(|ident| ident.key.clone())
+}
+
 /// 上传文件到设备：.apk 安装，其它文件推送到 /sdcard/Download/（流式接收与级联转发，大文件不占内存）
-async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {
+async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {
     let Some(serial) = q.get("serial").filter(|s| !s.is_empty()).cloned() else {
         return err(StatusCode::BAD_REQUEST, tr!("缺少 serial 参数", "Missing serial parameter"));
     };
@@ -1410,32 +1437,46 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
         .map(|c| if c.is_control() || "\"'`$;&|<>*?".contains(c) { '_' } else { c })
         .collect();
     let name = if name.trim().is_empty() { "file".to_string() } else { name };
+    // 鸿蒙设备安装 APK 用的时间长：界面先登记一次安装（/api/harmony/install），带着登记得到的编号来上传，凭编号查询进度
+    let job = q.get("job").map(String::as_str);
 
     if let Some(id) = remote_id(&q) {
         let peer = match peer_or_404(&st, id).await {
             Ok(p) => p,
             Err(r) => return r,
         };
-        let path = format!("/api/push?serial={}&name={}", util::url_encode(&serial), util::url_encode(&name));
+        let path = format!("/api/push?serial={}&name={}{}", util::url_encode(&serial), util::url_encode(&name), job.map(|j| format!("&job={}", util::url_encode(j))).unwrap_or_default());
         let clen = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
-        return match peers::post_body_stream(&peer, &path, &[], clen, body, std::time::Duration::from_secs(600)).await {
+        let timeout = if job.is_some() { std::time::Duration::from_secs(1800) } else { std::time::Duration::from_secs(600) };
+        return match peers::post_body_stream(&peer, &path, &[], clen, body, timeout).await {
             Ok(v) => Json(v).into_response(),
             Err(e) => err(StatusCode::BAD_GATEWAY, e),
         };
     }
 
     let harmony = is_harmony(&st, &serial).await;
-    let is_apk = !harmony && name.to_ascii_lowercase().ends_with(".apk");
+    let is_apk = name.to_ascii_lowercase().ends_with(".apk");
+    let job = match job {
+        Some(id) if harmony && is_apk => match harmony::install::claim(id, &serial, caller(&ident).as_deref()) {
+            Ok(job) => Some(job),
+            Err(e) => return job_error(e),
+        },
+        Some(_) => return err(StatusCode::BAD_REQUEST, tr!("这台设备上安装不需要安装任务编号", "Installing on this device does not use an install job")),
+        None => None,
+    };
     let dir = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&dir).await;
-    let tmp = dir.join(format!("{:08x}{}", util::random_scid(), if is_apk { ".apk" } else { ".bin" }));
-    match peers::save_body_to_file(body, &tmp, peers::PUSH_MAX).await {
+    let tmp = TmpFile(dir.join(format!("{:08x}{}", util::random_scid(), if is_apk { ".apk" } else { ".bin" })));
+    match peers::save_body_to_file(body, &tmp.0, peers::PUSH_MAX).await {
         Ok(0) => return err(StatusCode::BAD_REQUEST, tr!("文件为空", "File is empty")),
         Ok(_) => {}
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    let tmp_s = tmp.to_string_lossy().into_owned();
-    let result = if is_apk {
+    let tmp_s = tmp.0.to_string_lossy().into_owned();
+    let result = if harmony && is_apk {
+        // 鸿蒙设备：经手机上的安卓应用兼容容器安装
+        harmony::install::install(&st, job, &serial, harmony::install::Apk::Local(&tmp.0), &name, harmony::install::By::User).await
+    } else if is_apk {
         // 安装前后对比包名，拿到包名时通知插件 app.installed
         plugins::install_new_package(&st, &serial, || async {
             adb::run_timeout(&st.cfg.adb, &["-s", &serial, "install", "-r", "-t", &tmp_s], std::time::Duration::from_secs(600)).await.map(|_| ())
@@ -1456,7 +1497,7 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
             .await
             .map(|_| tr!("已传到手机 Download/{name}", "Copied to Download/{name} on the device"))
     };
-    let _ = tokio::fs::remove_file(&tmp).await;
+    drop(tmp);
     match result {
         Ok(msg) => Json(json!({"ok": true, "msg": msg})).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1726,7 +1767,75 @@ adb_post!(files_list, files::ListReq, "/api/files/list", files::list);
 adb_post!(files_mkdir, files::TwoReq, "/api/files/mkdir", files::mkdir);
 adb_post!(files_rename, files::TwoReq, "/api/files/rename", files::rename);
 adb_post!(files_delete, files::DeleteReq, "/api/files/delete", files::delete);
-adb_post!(files_install, files::TwoReq, "/api/files/install", files::install);
+
+/// 登记一次鸿蒙设备上的安装，返回它的编号 {"job"}；带 ?peer= 时登记在远程电脑上
+async fn harmony_install_start(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        return match peers::forward(&peer, "POST", "/api/harmony/install", &body, std::time::Duration::from_secs(30)).await {
+            Ok((code, b)) => peer_reply(code, "application/json".into(), b),
+            Err(e) => err(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+    let serial = match serde_json::from_slice::<wireless::SerialReq>(&body) {
+        Ok(r) => r.serial,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if !is_harmony(&st, &serial).await {
+        return err(StatusCode::BAD_REQUEST, tr!("这台设备不是鸿蒙设备", "This device is not a HarmonyOS device"));
+    }
+    Json(json!({"job": harmony::install::new_job(&serial, caller(&ident))})).into_response()
+}
+
+/// 查询一次安装进行到哪一步：{"state": …, "msg": 结束时的说明}；带 ?peer= 时向远程电脑查询
+async fn harmony_install_stage(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(job): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        return match peers::get_json(&peer, &format!("/api/harmony/install/{}", util::url_encode(&job))).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err(StatusCode::NOT_FOUND, e),
+        };
+    }
+    match harmony::install::lookup(&job, caller(&ident).as_deref()) {
+        Ok((state, msg)) => Json(json!({"state": state.name(), "msg": msg})).into_response(),
+        Err(e) => job_error(e),
+    }
+}
+
+/// 安装设备上的 APK。鸿蒙设备装得久，转发给远程电脑时等得比别的操作长
+async fn files_install(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        return match peers::forward(&peer, "POST", "/api/files/install", &body, std::time::Duration::from_secs(1800)).await {
+            Ok((code, b)) => peer_reply(code, "application/json".into(), b),
+            Err(e) => err(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+    let r: files::TwoReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let job = match r.job.as_deref() {
+        Some(id) => match harmony::install::claim(id, &r.serial, caller(&ident).as_deref()) {
+            Ok(job) => Some(job),
+            Err(e) => return job_error(e),
+        },
+        None => None,
+    };
+    match files::install(&st, r, job).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
 
 /// 上传文件到设备：?path=目录&name=文件名，body 为文件内容（流式接收与转发）
 async fn files_upload(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {

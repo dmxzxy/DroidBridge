@@ -84,6 +84,8 @@ const SOURCES: &[(&str, &[u8])] = &[
     src!("src/harmony/input.rs"),
     src!("src/harmony/sps.rs"),
     src!("src/harmony/files.rs"),
+    src!("src/harmony/apk.rs"),
+    src!("src/harmony/install.rs"),
     src!("src/update.rs"),
     src!("src/util.rs"),
     src!("src/bin/desktop.rs"),

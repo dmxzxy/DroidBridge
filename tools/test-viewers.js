@@ -225,6 +225,60 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('悬停提示：名字 · 在看的设备', pp && pp.title === ['Lab-Mac · SM S9180', 'OPD2407 上的浏览器'].join(String.fromCharCode(10)), ppl);
   check('只有自己连着的远程电脑不显示标记', (await ev(`[...document.querySelectorAll('.host:not(.local) .ppl')].length`)) === 0);
 
+  // 8. 鸿蒙设备拖入 APK：安装要操作手机界面，过程中显示进行到哪一步（传输 → 打开 → 安装），安装接口带上进度编号；
+  //    出错时原因里已经写了接下来该怎么做，原样显示
+  const harmonyInstall = (ok) => ev(`(async () => {
+    const of = window.fetch, seen = [], texts = [];
+    const t0 = Date.now();
+    window.fetch = async (url, opts) => {
+      const json = (b, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
+      if (String(url).includes('/api/harmony/install') && opts && opts.method === 'POST') {
+        seen.push(String(url));
+        return json({ job: 'job-1' });
+      }
+      if (String(url).includes('/api/harmony/install/')) {
+        seen.push(String(url));
+        return json({ state: Date.now() - t0 < 400 ? 'pushing' : Date.now() - t0 < 2000 ? 'opening' : 'installing' });
+      }
+      if (String(url).includes('/api/push')) {
+        seen.push(String(url));
+        await new Promise(r => setTimeout(r, ${ok ? 3200 : 900}));
+        return ${ok ? "json({ ok: true, msg: '已安装 demo.apk' })" : "json({ error: '在“文件”应用里点击没有反应，手机可能已锁定，请解锁后再试。' }, 500)"};
+      }
+      return of(url, opts);
+    };
+    const v = { harmony: true, host: { id: '' }, dev: { serial: 'HOS1' }, dropEl: document.createElement('div'), dropTxt: document.createElement('span'), dropIco: document.createElement('span') };
+    v.dropShow = Viewer.prototype.dropShow;
+    const tick = setInterval(() => { if (texts[texts.length - 1] !== v.dropTxt.textContent) texts.push(v.dropTxt.textContent); }, 40);
+    await Viewer.prototype.sendFiles.call(v, [new File(['apk'], 'demo.apk')]);
+    await new Promise(r => setTimeout(r, 900));
+    clearInterval(tick); window.fetch = of;
+    return JSON.stringify({ texts, state: v.dropEl.className, job: seen.find(u => u.includes('/api/push')).includes('job=j') });
+  })()`);
+  // 设备所在的电脑版本太旧、登记不了安装：照常安装，只是不显示进行到哪一步
+  const plain = await ev(`(async () => {
+    const of = window.fetch; const texts = [];
+    window.fetch = async (url, opts) => {
+      if (String(url).includes('/api/harmony/install')) throw new Error('HTTP 404');
+      if (String(url).includes('/api/push')) { await new Promise(r => setTimeout(r, 300)); return new Response(JSON.stringify({ ok: true, msg: '已安装 demo.apk' }), { status: 200, headers: { 'content-type': 'application/json' } }); }
+      return of(url, opts);
+    };
+    const v = { harmony: true, host: { id: '' }, dev: { serial: 'HOS1' }, dropEl: document.createElement('div'), dropTxt: document.createElement('span'), dropIco: document.createElement('span') };
+    v.dropShow = Viewer.prototype.dropShow;
+    await Viewer.prototype.sendFiles.call(v, [new File(['apk'], 'demo.apk')]);
+    window.fetch = of;
+    return JSON.stringify([v.dropTxt.textContent, v.dropEl.className]);
+  })()`);
+  const plainR = JSON.parse(plain);
+  check('鸿蒙安装：登记不了时照常安装，不显示进度', plainR[0] === '已安装 demo.apk' && plainR[1].includes('ok'), plain);
+
+  const hok = JSON.parse(await harmonyInstall(true));
+  const stageText = re => hok.texts.some(x => re.test(x));
+  check('鸿蒙安装：过程中显示“正在打开”“正在安装”', stageText(/^(正在打开|Opening) demo\.apk/) && stageText(/^(正在安装|Installing) demo\.apk/), JSON.stringify(hok));
+  check('鸿蒙安装：装完显示结果，安装接口带上了进度编号', hok.texts[hok.texts.length - 1] === '已安装 demo.apk' && hok.state.includes('ok') && hok.job === true, JSON.stringify(hok));
+  const hbad = JSON.parse(await harmonyInstall(false));
+  check('鸿蒙安装出错：原样显示原因和下一步', /可能已锁定|may be locked/.test(hbad.texts[hbad.texts.length - 1]) && hbad.state.includes('bad'), JSON.stringify(hbad));
+
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
   ws.close(); p.kill(); srv.close(); process.exit(fails ? 1 : 0);

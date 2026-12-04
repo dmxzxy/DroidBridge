@@ -414,6 +414,19 @@ struct SessionTask {
     stop: Option<oneshot::Sender<()>>,
 }
 
+/// 每台设备收到过的控制指令数。手机上别的自动操作（例如鸿蒙设备安装 APK）开始时记下这个数，
+/// 之后数字变了就说明有人在操作手机，自动操作要让开
+static INPUTS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+fn note_input(serial: &str) {
+    *INPUTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(serial.to_string()).or_insert(0) += 1;
+}
+
+/// 这台设备到现在收到过多少条控制指令
+pub(crate) fn inputs(serial: &str) -> u64 {
+    INPUTS.lock().unwrap().as_ref().and_then(|inputs| inputs.get(serial)).copied().unwrap_or(0)
+}
+
 /// 一个设备的共享投屏会话：一个画面来源 + 多个观看者
 pub struct Mirror {
     pub serial: String,
@@ -709,6 +722,7 @@ impl Mirror {
             }
         }
         let _ = tx.send(Cmd::Ctl(ctl.clone()));
+        note_input(&self.serial);
         SendResult::Sent { changed }
     }
 

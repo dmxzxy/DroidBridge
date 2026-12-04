@@ -119,7 +119,7 @@ function viewerWho() {
 class Viewer {
   constructor(host, dev) {
     this.host = host; this.dev = dev; this.key = host.id + '|' + dev.serial;
-    // 鸿蒙设备：没有声音，不能旋转、粘贴剪贴板、安装 APK，插件和性能数据也只支持安卓
+    // 鸿蒙设备：没有声音，不能旋转、粘贴剪贴板，插件和性能数据也只支持安卓；安装 APK 走手机上的应用兼容容器
     this.harmony = dev.kind === 'harmony';
     this.audioOn = !this.harmony && pref.get('audio', '0') === '1'; this.fails = 0;
     this.vid = viewerVid(); this.forceNext = false; this.busyAt = 0;
@@ -195,7 +195,7 @@ class Viewer {
       ib('home', pill ? t('主页') : t('主页 (中键)'), key(AKEY.HOME)),
       ib('recent', t('最近任务'), key(AKEY.APP_SWITCH)));
     // 拖文件进来时提示“松开以安装”，松开后在同一块地方显示进度和结果
-    this.dropTxt = h('span', { class: 'drop-txt' }, t(this.harmony ? '松开以传到手机' : '松开以安装 APK 或传到手机'));
+    this.dropTxt = h('span', { class: 'drop-txt' }, t('松开以安装 APK 或传到手机'));
     const rotate = ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' }));
     rotate.hidden = this.harmony;
     this.dropIco = h('span', { class: 'drop-ico', html: svg('check') });
@@ -236,7 +236,7 @@ class Viewer {
       android({ icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) }),
       '-',
       android({ icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() }),
-      { icon: 'upload', label: t(this.harmony ? '传文件…' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
+      { icon: 'upload', label: t(this.harmony ? '安装 APK / 传文件…（手机需亮屏并解锁）' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
       '-',
       android(this.dev.wireless
         ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
@@ -911,20 +911,25 @@ class Viewer {
   }
   async sendFiles(files) {
     for (const f of files) {
-      const apk = !this.harmony && /\.apk$/i.test(f.name);
-      this.dropShow('busy', (apk ? t('正在安装 ') : t('正在传输 ')) + f.name + '…');
+      const apk = /\.apk$/i.test(f.name);
+      // 鸿蒙设备安装得久，后台会报告进行到哪一步；安装时出错，原因里已经写了接下来该怎么做
+      const stage = apk && this.harmony ? await installStage(this.host.id, this.dev.serial, f.name, text => { if (this.dropEl.classList.contains('busy')) this.dropTxt.textContent = text; }) : null;
+      this.dropShow('busy', ((apk && !this.harmony ? t('正在安装 ') : t('正在传输 ')) + f.name + '…'));
       // 有的手机要在设备上点“安装”，稍久时提醒一句
-      const hint = setTimeout(() => { if (apk && this.dropEl.classList.contains('busy')) this.dropTxt.textContent = t('设备上如出现安装提示，请点“允许”'); }, 10000);
+      const hint = setTimeout(() => { if (apk && !stage && this.dropEl.classList.contains('busy')) this.dropTxt.textContent = t('设备上如出现安装提示，请点“允许”'); }, 10000);
       try {
         const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.host.id, name: f.name, lang: LANG });
+        if (stage) qs.set('job', stage.job);
         const r = await fetch(withToken('/api/push?' + qs), { method: 'POST', body: f });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
         this.dropShow('ok', j.msg || t('完成'));
       } catch (e) {
-        this.dropShow('bad', apk ? installError(e.message) : t('传输失败：') + e.message, e.message);
+        // 鸿蒙设备安装出错时，原因里已经写了接下来该怎么做
+        this.dropShow('bad', apk && !this.harmony ? installError(e.message) : (this.harmony && apk ? '' : t('传输失败：')) + e.message, e.message);
       }
       clearTimeout(hint);
+      if (stage) stage.stop();
     }
   }
   /** 画面上的提示：state 为 busy（进行中）/ ok / bad，空字符串为隐藏；失败时多留一会儿，点一下关掉 */

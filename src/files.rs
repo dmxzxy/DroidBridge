@@ -28,6 +28,9 @@ pub struct TwoReq {
     pub path: String,
     #[serde(default)]
     pub to: String,
+    /// 鸿蒙设备安装时界面查询进度用的编号（先由 /api/harmony/install 登记）
+    #[serde(default)]
+    pub job: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -257,10 +260,13 @@ pub async fn upload(st: &AppState, serial: &str, dir: &str, name: &str, body: &[
     upload_body(st, serial, dir, name, Body::from(body.to_vec())).await
 }
 
-/// 安装设备上的 APK（pm install 直接读设备上的文件，不用先下载）
-pub async fn install(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String> {
+/// 安装设备上的 APK（直接读设备上的文件，不用先下载）。`job` 是鸿蒙设备安装时界面查询进度用的记录
+pub(crate) async fn install(st: &AppState, r: TwoReq, job: Option<crate::harmony::install::Job>) -> Result<serde_json::Value, String> {
     if crate::is_harmony(st, &r.serial).await {
-        return Err(tr!("鸿蒙设备不能安装 APK", "HarmonyOS devices cannot install APKs"));
+        // 鸿蒙设备：经手机上的安卓应用兼容容器安装
+        let name = r.path.rsplit('/').next().unwrap_or("").to_string();
+        let msg = crate::harmony::install::install(st, job, &r.serial, crate::harmony::install::Apk::Device(&r.path), &name, crate::harmony::install::By::User).await?;
+        return Ok(json!({"ok": true, "msg": msg}));
     }
     let path = check_path(&r.path, false)?;
     if !path.to_ascii_lowercase().ends_with(".apk") {

@@ -457,7 +457,7 @@ class FileBrowser {
     return [
       e.dir ? { icon: 'folder', label: t('打开'), fn: () => this.go(full) }
         : ['image', 'video', 'audio', 'text'].includes(kind) ? { icon: 'max', label: t('预览'), fn: () => this.open(e) } : null,
-      kind === 'apk' && !this.harmony ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
+      kind === 'apk' ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
       e.dir ? null : { icon: 'download', label: t('下载到电脑'), fn: () => this.download(e) },
       '-',
       this.harmony ? null : { icon: 'edit', label: t('重命名…'), fn: () => this.rename(e) },
@@ -677,12 +677,19 @@ class FileBrowser {
     } catch (err) { toast(err.message, { kind: 'bad', ms: 5000 }); }
   }
   async installApk(full, e) {
-    if (!await confirmDialog(t('安装“{0}”？', e.name), t('部分手机会在设备上弹出安装确认。'), t('安装'))) return;
-    const tt = toast(t('正在安装 {0}…', e.name), { sticky: true });
+    // 鸿蒙设备：会在手机上打开这个文件并点完安装，手机要亮屏并解锁
+    const tip = this.harmony ? t('会在手机上打开这个文件并完成安装，手机需要亮屏并解锁。') : t('部分手机会在设备上弹出安装确认。');
+    if (!await confirmDialog(t('安装“{0}”？', e.name), tip, t('安装'))) return;
+    const tt = toast(t((this.harmony ? '正在传输 ' : '正在安装 ') + '{0}…', e.name), { sticky: true });
+    // 鸿蒙设备安装得久，后台会报告进行到哪一步
+    const stage = this.harmony ? await installStage(this.hst.id, this.dev.serial, e.name, text => tt.set(text)) : null;
     try {
-      const r = await this.call('install', { path: full });
+      const r = await this.call('install', { path: full, ...(stage ? { job: stage.job } : {}) });
       tt.set(r.msg || t('已安装'), 'ok'); tt.close(3000);
-    } catch (err) { tt.set(t('安装失败：') + installError(err.message), 'bad'); tt.close(7000); }
+    } catch (err) {
+      // 鸿蒙设备安装出错时，原因里已经写了接下来该怎么做
+      tt.set((this.harmony ? err.message : t('安装失败：') + installError(err.message)), 'bad'); tt.close(7000);
+    } finally { if (stage) stage.stop(); }
   }
   destroy() {
     if (this.io) this.io.disconnect();

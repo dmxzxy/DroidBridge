@@ -177,3 +177,27 @@ function installError(msg) {
     .replace(/^Failure \[([^\]]*)\]$/, '$1')
     .replace(/\s+/g, ' ').slice(0, 200) || t('安装失败');
 }
+
+// ---------------- 鸿蒙设备安装 APK 的进度 ----------------
+/** 鸿蒙设备安装 APK 要在手机上操作几步。先向后台登记这次安装，之后后台会报告进行到哪一步，每一步都调用 `set` 显示。
+ *  返回 { job, stop }：job 交给安装接口，安装结束后调用 stop。
+ *  这台电脑（或者设备所在的远程电脑）版本太旧、登记不了时返回 null：照常安装，只是不显示进行到哪一步 */
+async function installStage(peer, serial, name, set) {
+  let job = null;
+  try { job = (await api(`/api/harmony/install?peer=${encodeURIComponent(peer || '')}`, { method: 'POST', body: JSON.stringify({ serial }) })).job || null; } catch {}
+  if (!job) return null;
+  const words = { queued: t('排队中 ') + name + '…', pushing: t('正在传输 ') + name + '…', opening: t('正在打开 ') + name + '…', installing: t('正在安装 ') + name + '…' };
+  let stopped = false;
+  (async () => {
+    while (!stopped) {
+      await new Promise(r => setTimeout(r, 700));
+      if (stopped) return;
+      try {
+        const r = await fetch(withToken(`/api/harmony/install/${job}?peer=${encodeURIComponent(peer || '')}`), { headers: tokenHeader() });
+        const state = r.ok ? (await r.json()).state : null;
+        if (!stopped && words[state]) set(words[state]);
+      } catch {}
+    }
+  })();
+  return { job, stop: () => { stopped = true; } };
+}

@@ -67,7 +67,7 @@ fn tools() -> Value {
         t("launch_app", "Launch an app by package name (opens its launcher activity).", json!({"package": {"type": "string"}}), &["package"], false),
         t("stop_app", "Force-stop an app by package name.", json!({"package": {"type": "string"}}), &["package"], false),
         t("clear_app_data", "Clear all data and cache of an app (like a fresh install). Cannot be undone.", json!({"package": {"type": "string"}}), &["package"], false),
-        t("install_apk", "Install an APK file from this computer onto the device. Replaces an existing install, keeping its data.", json!({
+        t("install_apk", "Install an APK file from this computer onto the device. Replaces an existing install, keeping its data. On a HarmonyOS device the phone must have an Android app compatibility app (such as 卓易通 / ZhuoyiTong), with its screen on and unlocked.", json!({
             "path": {"type": "string", "description": "Absolute path of the .apk on this computer"},
             "grant": {"type": "boolean", "description": "Grant all runtime permissions"},
             "downgrade": {"type": "boolean", "description": "Allow installing an older version"}
@@ -298,7 +298,9 @@ async fn file_tool(st: &AppState, peer: Option<String>, serial: &str, name: &str
     match (name, r) {
         (_, Err(e)) => err(e),
         ("install_apk", Ok(Value::String(pkg))) => json!({"content": [{"type": "text", "text": format!("Installed {pkg}")}]}),
-        ("install_apk", Ok(_)) => json!({"content": [{"type": "text", "text": "Installed (updated an existing app)"}]}),
+        ("install_apk", Ok(Value::Null)) => json!({"content": [{"type": "text", "text": "Installed (updated an existing app)"}]}),
+        // 鸿蒙设备：经手机上的安卓应用兼容容器安装
+        ("install_apk", Ok(_)) => json!({"content": [{"type": "text", "text": "Installed on the HarmonyOS device through its Android compatibility app"}]}),
         ("push_file", Ok(_)) => json!({"content": [{"type": "text", "text": format!("Copied to {}", s("remote"))}]}),
         (_, Ok(_)) => json!({"content": [{"type": "text", "text": format!("Saved to {}", s("local"))}]}),
     }

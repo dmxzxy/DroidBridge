@@ -138,7 +138,7 @@
 - `prop` `{serial, name}` → string
 - `shell` `{serial, cmd, timeout?}` → `{out, code}`（timeout 秒，默认 30，最大 600）
 - `push` `{serial, local, remote}` / `pull` `{serial, remote, local}` → `true`
-- `install` `{serial, path, replace?, grant?, downgrade?}` → `true`；`uninstall` `{serial, package}`
+- `install` `{serial, path, replace?, grant?, downgrade?}` → 包名（替换安装时为 null）；鸿蒙设备经手机上的卓易通安装，返回 `{via: "container"}`；`uninstall` `{serial, package}`
 - `apps` `{serial, system?}` → `[{package, name, version}]`
 - `hasApp` `{serial, package}` → bool
 - `launch` `{serial, package, activity?}`；`stop` `{serial, package}`；`clear` `{serial, package}`

@@ -19,7 +19,7 @@ async fn shell(hdc: &Path, serial: &str, cmd: &str, secs: u64) -> Result<String,
 }
 
 /// 校验并规范化设备路径：只允许根目录及其子路径
-fn check_path(p: &str, allow_root: bool) -> Result<String, String> {
+pub(crate) fn check_path(p: &str, allow_root: bool) -> Result<String, String> {
     let p = if p.trim().is_empty() { ROOT } else { p.trim() };
     if !p.starts_with('/') {
         return Err(tr!("路径必须是以 / 开头的绝对路径", "Path must be absolute (start with /)"));

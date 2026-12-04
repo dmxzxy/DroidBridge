@@ -106,10 +106,11 @@ Wireless addresses are remembered and reconnected in the background; paired devi
 
 HarmonyOS NEXT (5.0 and later) has no adb support, so DroidBridge connects to these devices through `hdc`; they carry a **HarmonyOS** tag in the device list. The computer must be able to find hdc: it comes with DevEco Studio, or can be set with `--hdc <path>` or the `HDC` environment variable.
 
-- Supported: mirroring, clicking and dragging, Back / Home / volume / power keys, letters and digits, screenshots and recording, the device log, and browsing, uploading, downloading and deleting files in the **Documents** folder
-- Not yet supported: audio, multi-touch, scroll wheel, clipboard sync, installing apps, the app list, the performance overlay, plugins, wireless connections
+- Supported: mirroring, clicking and dragging, Back / Home / volume / power keys, letters and digits, screenshots and recording, the device log, installing APKs, and browsing, uploading, downloading and deleting files in the **Documents** folder
+- Not yet supported: audio, multi-touch, scroll wheel, clipboard sync, the app list, the performance overlay, plugins, wireless connections
+- Installing APKs requires an Android compatibility app on the phone (卓易通 / ZhuoyiTong): DroidBridge copies the APK to **Downloads**, opens it in the phone's Files app and confirms the installation. The app name on the installation prompt has to match the APK; otherwise nothing is tapped. The automatic installation also stops and tells you what to tap when it cannot find its way on the phone's screen or when someone operates the phone through the mirror; while AI control is paused, only installs started by an AI or a plugin are stopped
 - The **Resolution** option under Settings → General → Video has no effect yet: the picture always comes at the phone's own resolution
-- The phone's screen must be on and unlocked to produce video. While mirroring, DroidBridge lengthens the phone's screen-off timeout and restores it afterwards
+- The phone's screen must be on and unlocked to produce video, and to install APKs. While mirroring, DroidBridge lengthens the phone's screen-off timeout and restores it afterwards
 - The phone only sends a new frame when the picture changes, so a still screen produces no frames
 
 ### Audio
