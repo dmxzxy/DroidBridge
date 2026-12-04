@@ -59,6 +59,11 @@ fn is_type(m: &Message, ty: &str) -> bool {
     json_of(m).is_some_and(|v| v["type"] == ty)
 }
 
+/// 提示文字跟随系统语言（CI 上是英文）：中文、英文都认
+fn either(s: &str, zh: &str, en: &str) -> bool {
+    s.contains(zh) || s.contains(en)
+}
+
 /// 二进制视频包的 flags（bit0 配置包、bit1 关键帧）
 fn flags(m: &Message) -> Option<u8> {
     match m {
@@ -495,7 +500,7 @@ async fn harmony_mirror_end_to_end() {
     send(&mut a, json!({"t":"cmd","name":"notif"})).await;
     let got = recv_all_until(&mut a, "不支持的提示", |msgs| msgs.iter().any(|m| is_type(m, "log"))).await;
     let note = got.iter().find_map(|m| json_of(m).filter(|v| v["type"] == "log")).unwrap();
-    assert!(note["msg"].as_str().unwrap().contains("不支持"), "{note}");
+    assert!(either(note["msg"].as_str().unwrap(), "不支持", "not support"), "{note}");
     assert!(!hdc_log(&log).iter().any(|l| l.contains("uitest uiInput")), "不应该用 uitest uiInput：{lines:?}");
 
     // 请求关键帧：转成设备的 onRequestIDRFrame
@@ -569,8 +574,8 @@ async fn harmony_mirror_end_to_end() {
     assert!(list["parent"].is_null(), "文档目录上面没有可访问的目录：{list}");
     assert_eq!(list["items"][0]["name"], "hello.txt");
     assert_eq!(list["space"]["free"], 900 * 1024);
-    assert!(files_call(port, "list", json!({"serial": KEY, "path": "/sdcard/DCIM"})).await["error"].as_str().unwrap().contains("文档目录"));
-    assert!(files_call(port, "mkdir", json!({"serial": KEY, "path": "", "to": "新建"})).await["error"].as_str().unwrap().contains("新建文件夹"));
+    assert!(either(files_call(port, "list", json!({"serial": KEY, "path": "/sdcard/DCIM"})).await["error"].as_str().unwrap(), "文档目录", "Documents"));
+    assert!(either(files_call(port, "mkdir", json!({"serial": KEY, "path": "", "to": "新建"})).await["error"].as_str().unwrap(), "新建文件夹", "creating folders"));
 
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let body = b"notes from the computer";
