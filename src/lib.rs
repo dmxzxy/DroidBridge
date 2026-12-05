@@ -549,6 +549,8 @@ fn router(state: Shared) -> Router {
         .route("/api/update/check", get(update_check))
         .route("/api/update/apply", post(update_apply))
         .route("/api/settings", axum::routing::get(media::settings_get_handler).put(media::settings_put_handler))
+        .route("/api/device-settings", get(media::device_quality_get_handler))
+        .route("/api/device-settings/{id}", put(media::device_quality_put_handler))
         .route("/ws/stream", get(ws_stream))
         .route("/ws/logcat", get(ws_logcat))
         .route("/ws/perf", get(ws_perf))
@@ -2798,6 +2800,66 @@ mod tests {
         assert!(rx.try_recv().is_err());
         st.plugins.remote_detach("pc/S2", &tx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 按设备保存的投屏参数：本机保存后读取一致，清除后消失；需要管理权限；写到远程电脑时落在它的 settings.json 里
+    #[tokio::test]
+    async fn device_quality_settings_roundtrip() {
+        use tower::Service;
+        let base = std::env::temp_dir().join(format!("droidbridge-devq-{:08x}", util::random_scid()));
+        let _ = std::fs::create_dir_all(&base);
+        let a = test_state_in(base.join("a"), "NodeA");
+        let b = test_state_in(base.join("b"), "NodeB");
+        let b_token = b.access.issue("NodeA", "127.0.0.1", "manage");
+        let b_use = b.access.issue("Viewer", "127.0.0.2", "use");
+        let b_app = router(b.clone()).layer(axum::middleware::map_request(|mut req: Request| async move {
+            req.extensions_mut().insert(ConnectInfo("192.0.2.88:41000".parse::<SocketAddr>().unwrap()));
+            req
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, b_app.into_make_service()).await.unwrap() });
+        let pid = save_peer(&a, None, &b_addr, "NodeB", Some(b_token)).await.unwrap()["id"].as_str().unwrap().to_string();
+        let app = router(a.clone());
+        let call = |method: &str, uri: &str, body: &str, auth: Option<String>| {
+            let mut b = axum::http::Request::builder().method(method).uri(uri).header("host", "127.0.0.1:8730").header("content-type", "application/json");
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            let mut req = b.body(axum::body::Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+            app.clone().call(req)
+        };
+        let body = axum::body::to_bytes;
+        // 本机：保存、读取、合并更新、清除
+        let r = call("PUT", "/api/device-settings/uid1", r#"{"size":"1920","rate":"4000000","fps":"30"}"#, None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}
+{}", r.status(), std::fs::read_to_string(base.join("a/settings.json")).unwrap_or_default());
+        let r = call("PUT", "/api/device-settings/uid1", r#"{"fps":"60"}"#, None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body(call("GET", "/api/device-settings", "", None).await.unwrap().into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v, json!({"uid1": {"size": "1920", "rate": "4000000", "fps": "60"}}));
+        // 设置里的其他项不受影响
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(base.join("a/settings.json")).unwrap()).unwrap();
+        assert!(raw.get("device_quality").is_some());
+        let r = call("PUT", "/api/device-settings/uid1", "{}", None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body(call("GET", "/api/device-settings", "", None).await.unwrap().into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v, json!({}), "清除后为空");
+        // 非法的值与标识
+        assert_eq!(call("PUT", "/api/device-settings/uid1", r#"{"rate":"1"}"#, None).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(call("PUT", "/api/device-settings/a%2Fb", "{}", None).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        // 远程电脑：写在 NodeB 上；NodeB 要求管理权限（“使用”权限的令牌被拒绝）
+        let pid_enc = format!("?peer={pid}");
+        let r = call("PUT", &format!("/api/device-settings/uid2{pid_enc}"), r#"{"rate":"2000000"}"#, None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "经本机（管理权限）写到远程电脑");
+        let raw_b: serde_json::Value = serde_json::from_slice(&std::fs::read(base.join("b/settings.json")).unwrap()).unwrap();
+        assert_eq!(raw_b["device_quality"]["uid2"]["rate"], "2000000", "落在远程电脑的 settings.json");
+        let v: serde_json::Value = serde_json::from_slice(&body(call("GET", &format!("/api/device-settings{pid_enc}"), "", None).await.unwrap().into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["uid2"]["rate"], "2000000", "从远程电脑读取");
+        let (code, _) = peers::http_request_token(&b_addr, "PUT", "/api/device-settings/uid9", Some(&b_use), br#"{"rate":"2000000"}"#, std::time::Duration::from_secs(5)).await.unwrap();
+        assert_eq!(code, 403, "只有“使用”权限不能修改");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 流式保存请求体超过上限时中止并删除文件

@@ -132,6 +132,71 @@ const QUALITY = {
 };
 const q = (k) => pref.get(k, QUALITY[k] ? QUALITY[k].def : '');
 
+// ---------------- 每台设备的投屏参数 ----------------
+/** 设备的稳定标识：uid（USB 与无线连接相同），没有时用 serial */
+const devQId = (dev) => String(dev.uid || dev.serial);
+/** 存放处：设备所在电脑的 DroidBridge（服务端，换浏览器、换电脑都一致）；旧版本或没有权限时只在当前浏览器里 */
+const qualityStore = (host) => (host && host.devq && typeof host.devq === 'object' ? 'server' : 'local');
+const devQLocalKey = (dev) => 'db_devq_' + devQId(dev);
+/** 设备单独的投屏参数（没有时为 null）：{ size, rate, fps }，缺少的项用全局默认 */
+function devQuality(dev, host) {
+  // 没有权限或对方版本较旧时保存在浏览器里的设置优先（它比服务端的新）
+  const local = devQualityLocal(dev);
+  if (local) return local;
+  if (qualityStore(host) === 'server') { const v = host.devq[devQId(dev)]; return v && typeof v === 'object' ? v : null; }
+  return null;
+}
+function devQualityLocal(dev) { try { const v = JSON.parse(localStorage.getItem(devQLocalKey(dev)) || 'null'); return v && typeof v === 'object' ? v : null; } catch { return null; } }
+/** 保存（v 为 null 表示清除）。服务端可用时写到服务端；失败时退回为只存在当前浏览器，返回 { store, error } */
+async function setDevQuality(dev, host, v) {
+  if (qualityStore(host) === 'server') {
+    try {
+      const body = v ? Object.fromEntries(['size', 'rate', 'fps'].filter(k => v[k] !== undefined).map(k => [k, String(v[k])])) : {};
+      await api(`/api/device-settings/${encodeURIComponent(devQId(dev))}?peer=${encodeURIComponent(host.id)}`, { method: 'PUT', body: JSON.stringify(body) });
+      host.devq = await api(`/api/device-settings?peer=${encodeURIComponent(host.id)}`).catch(() => host.devq);
+      return { store: 'server' };
+    } catch (e) {
+      if (v) localStorage.setItem(devQLocalKey(dev), JSON.stringify(v)); else localStorage.removeItem(devQLocalKey(dev));
+      return { store: 'local', error: e };
+    }
+  }
+  if (v) localStorage.setItem(devQLocalKey(dev), JSON.stringify(v)); else localStorage.removeItem(devQLocalKey(dev));
+  return { store: 'local' };
+}
+/** 原来只存在浏览器里的设置：能写到服务端就迁移过去，不能就继续在本地用 */
+async function migrateLocalQuality(hst) {
+  if (qualityStore(hst) !== 'server') return;
+  for (const dev of hst.devices || []) {
+    const k = devQLocalKey(dev), raw = localStorage.getItem(k);
+    if (!raw) continue;
+    try {
+      const v = JSON.parse(raw);
+      await api(`/api/device-settings/${encodeURIComponent(devQId(dev))}?peer=${encodeURIComponent(hst.id)}`, { method: 'PUT', body: JSON.stringify(Object.fromEntries(['size', 'rate', 'fps'].filter(c => v && v[c] !== undefined).map(c => [c, String(v[c])]))) });
+      localStorage.removeItem(k);
+      if (hst.devq) hst.devq[devQId(dev)] = v;
+    } catch {}
+  }
+}
+/** 当前生效的投屏参数：设备单独设置 > 全局默认；经中继连接的远程电脑受中继上限约束 */
+function effectiveQuality(dev, host) {
+  const d = devQuality(dev, host);
+  const size = d && d.size !== undefined ? String(d.size) : q('size');
+  const rate = d && d.rate !== undefined ? String(d.rate) : q('rate');
+  const fps = d && d.fps !== undefined ? String(d.fps) : q('fps');
+  const cap = host && host.link && host.link.path === 'relay' && Array.isArray(host.link.relay_limits) ? host.link.relay_limits : null;
+  let limited = false, r = +rate, f = +fps;
+  if (cap) {
+    if (r > +cap[0]) { r = +cap[0]; limited = true; }
+    if (f > +cap[1]) { f = +cap[1]; limited = true; }
+  }
+  return { size, rate: String(r), fps: String(f), source: d ? 'device' : 'global', limited, local: !!devQualityLocal(dev) };
+}
+/** 1920p · 8 Mbps · 60 fps */
+function fmtQuality(e) {
+  return `${e.size === '0' ? t('原始') : e.size + 'p'} · ${fmtRate(e.rate)} · ${e.fps} fps`;
+}
+const fmtRate = (v) => (+v >= 1000000 ? (+v / 1000000).toFixed(+v % 1000000 ? 1 : 0) + ' Mbps' : Math.round(+v / 1000) + ' Kbps');
+
 // ---------------- 提示 ----------------
 function toast(text, opt = {}) {
   const dot = h('span', { class: 'dot' + (opt.kind ? ' ' + opt.kind : '') });

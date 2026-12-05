@@ -120,6 +120,21 @@
       asset: 'DroidBridge-0.8.0-windows-x64.zip', page: 'https://github.com/dmxzxy/DroidBridge/releases/tag/v0.8.0',
       download: 'https://github.com/dmxzxy/DroidBridge/releases/download/v0.8.0/DroidBridge-0.8.0-windows-x64.zip' });
     if (u.pathname === '/api/settings') return json({ media_dir: 'C:\\DroidBridge\\data\\media' });
+    // 按设备保存的投屏参数：?devq=off 模拟旧版本没有接口；?devq=forbid 模拟没有修改权限
+    if (u.pathname === '/api/device-settings') {
+      if (QS.get('devq') === 'off') return json({ error: 'Not Found' }, 404);
+      window.__devq = window.__devq || {};
+      return json(window.__devq);
+    }
+    if (u.pathname.startsWith('/api/device-settings/')) {
+      (window.__devqPuts = window.__devqPuts || []).push({ id: decodeURIComponent(u.pathname.split('/').pop()), body: post });
+      if (QS.get('devq') === 'forbid') return json({ error: 'Management permission on this computer is required', code: 'manage_required' }, 403);
+      window.__devq = window.__devq || {};
+      const id = decodeURIComponent(u.pathname.split('/').pop());
+      if (!post.size && !post.rate && !post.fps) delete window.__devq[id];
+      else window.__devq[id] = Object.assign({}, window.__devq[id] || {}, post);
+      return json(window.__devq[id] || null);
+    }
     // ---- 跨网络连接（界面测试用）：?link=off 模拟没有 tailcat ----
     if (u.pathname === '/api/link') {
       if (opts && opts.method === 'PUT') {

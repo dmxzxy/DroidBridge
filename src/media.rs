@@ -147,6 +147,100 @@ async fn save_settings(st: &AppState, media_dir: PathBuf, hdc: Option<String>, k
     save_settings_raw(st, v).await
 }
 
+// ---------------------------------------------------------------- 按设备保存的投屏参数
+
+/// 设备标识（uid 或 serial）的合法形式
+fn valid_device_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
+}
+
+/// 全部设备的投屏参数：{ <设备标识>: { size, rate, fps } }
+pub async fn device_quality_get_handler(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let st2 = st.clone();
+    crate::local_or_peer(&st, &q, "GET", "/api/device-settings", b"", || async move {
+        let v = load_settings_raw(&st2).await;
+        Ok(v.get("device_quality").cloned().unwrap_or_else(|| serde_json::json!({})))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+pub struct DeviceQualityReq {
+    /// 留空（None）的项表示不改；三项都没有表示清除这台设备的单独设置
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub rate: Option<String>,
+    #[serde(default)]
+    pub fps: Option<String>,
+}
+
+/// 保存（或清除）一台设备的投屏参数；需要管理权限。远程电脑上的设备写到那台电脑上
+pub async fn device_quality_put_handler(
+    State(st): State<Shared>,
+    ident: Option<axum::Extension<crate::access::Ident>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = crate::require_manage(&ident).err() {
+        return r;
+    }
+    if !valid_device_id(&id) {
+        return err_resp(StatusCode::BAD_REQUEST, &tr!("设备标识不正确", "Invalid device id"));
+    }
+    if let Some(r) = parse_device_quality(&body).err() {
+        return r;
+    }
+    let st2 = st.clone();
+    let b = body.clone();
+    let path = format!("/api/device-settings/{}", crate::util::url_encode(&id));
+    crate::local_or_peer(&st, &q, "PUT", &path, &body, || async move {
+        let req: DeviceQualityReq = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+        let mut v = load_settings_raw(&st2).await;
+        let mut map = v.get("device_quality").and_then(|d| d.as_object().cloned()).unwrap_or_default();
+        let entry = map.get_mut(&id).and_then(|e| e.as_object_mut());
+        let update = |e: &mut serde_json::Map<String, serde_json::Value>, k: &str, val: &Option<String>| {
+            if let Some(s) = val {
+                e.insert(k.to_string(), serde_json::json!(s));
+            }
+        };
+        match (entry, req.size.is_none() && req.rate.is_none() && req.fps.is_none()) {
+            (_, true) => {
+                map.remove(&id);
+            }
+            (Some(e), false) => {
+                update(e, "size", &req.size);
+                update(e, "rate", &req.rate);
+                update(e, "fps", &req.fps);
+            }
+            (None, false) => {
+                let mut e = serde_json::Map::new();
+                update(&mut e, "size", &req.size);
+                update(&mut e, "rate", &req.rate);
+                update(&mut e, "fps", &req.fps);
+                map.insert(id.clone(), serde_json::Value::Object(e));
+            }
+        }
+        v.insert("device_quality".into(), serde_json::Value::Object(map.clone()));
+        save_settings_raw(&st2, v).await?;
+        Ok(map.get(&id).cloned().unwrap_or(serde_json::Value::Null))
+    })
+    .await
+}
+
+/// 请求体里的参数只能是允许的选项值
+fn parse_device_quality(body: &[u8]) -> Result<DeviceQualityReq, Response> {
+    let req: DeviceQualityReq = serde_json::from_slice(body).map_err(|_| err_resp(StatusCode::BAD_REQUEST, &tr!("请求内容不正确", "Invalid request")))?;
+    let ok = |v: &Option<String>, allowed: &[&str]| v.as_deref().map_or(true, |s| allowed.contains(&s));
+    if !ok(&req.size, &["720", "1280", "1920", "0"]) || !ok(&req.rate, &["2000000", "4000000", "8000000", "16000000", "32000000"]) || !ok(&req.fps, &["30", "60", "90"]) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, &tr!("投屏参数不正确", "Invalid picture settings")));
+    }
+    Ok(req)
+}
+
+
+
 /// 解析安全的文件名（校验目录穿越），并返回其在媒体目录中的绝对路径。
 async fn resolve_path(st: &AppState, name: &str) -> Result<PathBuf, String> {
     if !valid_name(name) {

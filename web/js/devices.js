@@ -121,6 +121,8 @@ async function refreshHost(hst) {
     hst.error = hst.link.error || t('跨网络连接已断开'); hst.errCode = 'link_down'; hst.devices = []; hst.loaded = true;
     return;
   }
+  // 按设备保存的投屏参数：存在这台电脑上；旧版本没有这个接口（或没有权限）时为 null，界面退回为只存在浏览器里
+  const devq = api('/api/device-settings?peer=' + encodeURIComponent(hst.id)).then(r => { hst.devq = r; }, () => { hst.devq = null; });
   // 共享会话概况（谁在看、谁在操作）：旧版本或没有这个接口时忽略，不影响设备列表
   const mirrors = api('/api/mirrors?peer=' + encodeURIComponent(hst.id)).then(r => {
     const m = new Map();
@@ -132,6 +134,8 @@ async function refreshHost(hst) {
   try { hst.devices = await api('/api/devices?peer=' + encodeURIComponent(hst.id)); hst.error = null; hst.errCode = null; }
   catch (e) { hst.error = e.message; hst.errCode = (e.body && (e.body.peer_code || e.body.code)) || null; hst.devices = []; }
   hst.loaded = true;
+  await devq;
+  try { await migrateLocalQuality(hst); } catch {}
   // 远程电脑的版本信息：每 60 秒取一次，用于显示“可更新”
   if (hst.remote && !hst.error && (!hst.infoAt || Date.now() - hst.infoAt > 60000)) {
     try { hst.info = await api('/api/node?peer=' + encodeURIComponent(hst.id)); hst.infoAt = Date.now(); } catch {}

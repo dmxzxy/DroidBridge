@@ -113,6 +113,10 @@ HarmonyOS NEXT (5.0 and later) has no adb support, so DroidBridge connects to th
 - The phone's screen must be on and unlocked to produce video, and to install APKs. While mirroring, DroidBridge lengthens the phone's screen-off timeout and restores it afterwards
 - The phone only sends a new frame when the picture changes, so a still screen produces no frames
 
+### Picture settings per device
+
+The resolution, bitrate and frame rate in Settings are the defaults. **⋯ → Picture settings for this device** in a mirror window sets them for that one device; the same menu shows the values in effect and where they come from (global default or this device), and saving reconnects with the new values. Remote computers reached through a relay are capped at the relay limit (2 Mbit/s, 15 fps); higher per-device values are clamped to it. Resolution cannot be chosen on HarmonyOS devices yet.
+
 ### Audio
 
 Click the headphones icon in the side toolbar, or turn on **Settings → Audio → Forward audio by default**. Requires Android 11+ (on Android 11 the device must be unlocked when mirroring starts). Audio is Opus-encoded, or raw PCM when the browser lacks an Opus decoder. **Also play on the device** keeps sound on the phone too (Android 13+).
@@ -200,7 +204,7 @@ Computers on different networks can connect without an account, routing or DNS c
 1. On the computer to be reached: turn on **Settings → Connection → Security → Cross-network connection (experimental)**; an address and a QR code appear.
 2. On the connecting computer: **Add remote computer → Cross-network address** and paste the address. DroidBridge maps the other computer's port 8730 to a free local port, and from then on it works like a LAN remote computer: the other side still has to **Allow** the first connection (6-digit code), and permissions, tokens and revocation work the same way.
 
-Once connected, DroidBridge tells whether the path is direct or relayed: direct streams use the normal settings; on a relay (the public relays offer only a few Mbit/s) the remote computer shows a **Relay** badge and streams are capped at 2 Mbit/s and 15 fps.
+Once connected, DroidBridge tells whether the path is direct or relayed: direct streams use the normal settings; on a relay (the public relays offer only a few Mbit/s) the remote computer shows a **Relay** badge and streams are capped at 2 Mbit/s and 15 fps (an upper limit; **Picture settings for this device** in the mirror window shows the values in effect).
 
 **The address works like a key: give it only to people you trust and never publish it.** It stops working as soon as the switch is turned off or DroidBridge quits; turning the switch on again produces a new address. **Who can connect** applies to cross-network connections too (**Only this computer** refuses them; **After my approval** still asks). If the helper process exits unexpectedly, the remote computer shows **Disconnected**; click **Retry** to reconnect. To use your own relays, set the relay map URL in the `DROIDBRIDGE_TAILCAT_DERPMAP` environment variable.
 

@@ -609,9 +609,15 @@ impl Mirror {
         self.broadcast(&m);
     }
 
+    /// 会话使用的画面参数（界面显示“当前生效”用）
+    fn opts_json(&self) -> Value {
+        let st = self.st.lock().unwrap();
+        json!({"max_size": st.opts.max_size, "bit_rate": st.opts.bit_rate, "max_fps": st.opts.max_fps})
+    }
+
     /// 画面尺寸（旋转等）：缓存并广播
     pub(crate) fn publish_session(&self, w: u32, h: u32) {
-        let m = text(json!({"type":"session","width":w,"height":h}));
+        let m = text(json!({"type":"session","width":w,"height":h,"opts":self.opts_json()}));
         self.st.lock().unwrap().session = Some((w, h));
         self.broadcast(&m);
     }
@@ -877,7 +883,7 @@ impl Mirror {
             msgs.push(text(m.clone()));
         }
         if let Some((w, h)) = st.session {
-            msgs.push(text(json!({"type":"session","width":w,"height":h})));
+            msgs.push(text(json!({"type":"session","width":w,"height":h,"opts":self.opts_json()})));
         }
         if let Some(c) = &st.config {
             msgs.push(Message::Binary(c.clone()));

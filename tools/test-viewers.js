@@ -326,6 +326,87 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   const hbad = JSON.parse(await harmonyInstall(false));
   check('鸿蒙安装出错：原样显示原因和下一步', /可能已锁定|may be locked/.test(hbad.texts[hbad.texts.length - 1]) && hbad.state.includes('bad'), JSON.stringify(hbad));
 
+  // N. 每台设备的画面设置：存在服务端（设备所在的电脑），单独设置覆盖全局默认，清除后回到默认；
+  //    菜单显示当前生效值和来源；中继上限；鸿蒙不显示分辨率；没有权限 / 旧版本时退回为只存在浏览器里；迁移旧的本地设置
+  const q = (expr) => ev(`(() => { const v = [...viewers.values()][0]; ${expr} })()`);
+  const params = () => q(`const u = new URL(v.wsUrl()); return JSON.stringify({ size: u.searchParams.get('max_size'), rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps') });`);
+  const loadPage = async (query) => {
+    await send('Page.navigate', { url: 'http://127.0.0.1:8895/?s=mview&' + query });
+    await sleep(500);
+    for (let i = 0; i < 40; i++) { if ((await ev(`typeof viewers === 'object' && viewers.size > 0 && [...viewers.values()][0].gotFrame && [...hosts.values()].every(h => h.devq !== undefined)`)) === true) break; await sleep(250); }
+  };
+  const saveDialog = async (useDefault, values) => {
+    await q(`v.qualityDialog(); 1`); await sleep(200);
+    await ev(`(() => { const d = [...document.querySelectorAll('dialog')].pop(); if (${useDefault} !== d.querySelector('.check input').checked) d.querySelector('.check input').click(); const s = d.querySelectorAll('select'); ${values || ''} d.querySelector('button[type=submit]').click(); return 1; })()`);
+    await sleep(400);
+  };
+  await loadPage('lang=zh');
+  const globals = JSON.parse(await params());
+  check('默认使用全局设置', globals.rate === '8000000' && globals.fps === '60', JSON.stringify(globals));
+  const label0 = JSON.parse(await q(`return JSON.stringify([v.qualityLabel(), v.qualitySummary()]);`));
+  check('菜单项显示当前生效值和来源（全局默认）', label0[0].includes('8 Mbps · 60 fps') && label0[1].includes('全局默认'), JSON.stringify(label0));
+  // 保存：写到服务端（按设备标识），并按新参数重连
+  await saveDialog(false, "s[1].value = '4000000'; s[2].value = '30';");
+  const after = JSON.parse(await params());
+  const stored = JSON.parse(await ev(`JSON.stringify(window.__devq && window.__devq['R5CT20ABCDE'])`));
+  check('保存后按新参数重连', after.rate === '4000000' && after.fps === '30' && after.size === globals.size, JSON.stringify(after));
+  check('保存到服务端（设备所在电脑）', stored && stored.rate === '4000000' && stored.fps === '30', JSON.stringify(stored));
+  check('没有存在浏览器里', (await ev(`localStorage.getItem('db_devq_R5CT20ABCDE')`)) === null);
+  check('重连用了 force（重启共享会话）', (await q(`return v.ws.url;`)).includes('force=1'));
+  const label1 = JSON.parse(await q(`return JSON.stringify([v.qualityLabel(), v.qualitySummary()]);`));
+  check('来源变为“此设备”，不注明仅此浏览器', label1[1].includes('此设备') && !label1[1].includes('仅在此浏览器生效'), JSON.stringify(label1));
+  // 另一处读取一致：换一个 Viewer 看到同样的值
+  check('设备列表与投屏窗口读取同一处', (await ev(`JSON.stringify(hosts.get('local').devq['R5CT20ABCDE'])`)) === JSON.stringify(stored));
+  // 清除后回到全局默认
+  await saveDialog(true);
+  const back = JSON.parse(await params());
+  check('清除单独设置后跟随全局默认', back.rate === '8000000' && back.fps === '60' && (await ev(`JSON.stringify(window.__devq['R5CT20ABCDE'] || null)`)) === 'null', JSON.stringify(back));
+  // 走中继：按上限执行，并显示限制
+  await q(`v.host.link = { kind: 'tailcat', path: 'relay', relay_limits: [2000000, 15] }; 1`);
+  const relay = JSON.parse(await q(`const u = new URL(v.wsUrl()); return JSON.stringify({ rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps'), label: v.qualityLabel(), summary: v.qualitySummary() });`));
+  check('中继时按上限执行', relay.rate === '2000000' && relay.fps === '15', JSON.stringify(relay));
+  check('中继时显示限制', relay.label.includes('中继上限') && relay.summary.includes('因中继连接限制为 2 Mbps、15 fps'), relay.summary);
+  await q(`v.onText({ type: 'session', width: 720, height: 1600, opts: { max_size: 1280, bit_rate: 8000000, max_fps: 60 } }); 1`);
+  check('会话参数与当前不同时注明', (await q(`return v.qualitySummary();`)).includes('其他观看者的设置'));
+  await q(`v.host.link = null; v.sessionOpts = null; 1`);
+  // 鸿蒙：不显示分辨率
+  await q(`v.dev.kind = 'harmony'; v.harmony = true; v.qualityDialog(); 1`);
+  await sleep(200);
+  const hz = JSON.parse(await ev(`(() => { const d = [...document.querySelectorAll('dialog')].pop(); return JSON.stringify([...d.querySelectorAll('select')].map(s => s.getAttribute('aria-label'))); })()`));
+  check('鸿蒙设备的面板不显示分辨率', hz.length === 2 && !hz.includes('分辨率') && hz.includes('码率'), JSON.stringify(hz));
+  await ev(`[...document.querySelectorAll('dialog')].pop().close(); 1`);
+  await q(`v.dev.kind = ''; v.harmony = false; 1`);
+  // 迁移：原来只存在浏览器里的设置，读到服务端可用后迁移过去
+  await ev(`localStorage.setItem('db_devq_R5CT20ABCDE', JSON.stringify({ rate: '16000000' })); window.__devq = {}; 1`);
+  await loadPage('lang=zh');
+  const migrated = JSON.parse(await ev(`JSON.stringify({ server: window.__devq['R5CT20ABCDE'] || null, local: localStorage.getItem('db_devq_R5CT20ABCDE') })`));
+  const mp = JSON.parse(await params());
+  check('迁移旧的本地设置到服务端', migrated.server && migrated.server.rate === '16000000' && migrated.local === null && mp.rate === '16000000', JSON.stringify(migrated));
+  // 没有修改权限：退回为只存在当前浏览器，并注明
+  await ev(`localStorage.removeItem('db_devq_R5CT20ABCDE'); 1`);
+  await loadPage('lang=zh&devq=forbid');
+  await saveDialog(false, "s[1].value = '2000000';");
+  const fb = JSON.parse(await q(`return JSON.stringify({ rate: new URL(v.wsUrl()).searchParams.get('bit_rate'), summary: v.qualitySummary(), local: localStorage.getItem('db_devq_R5CT20ABCDE') });`));
+  check('没有权限时退回为只存在浏览器里并注明', fb.rate === '2000000' && fb.local && fb.summary.includes('仅在此浏览器生效'), JSON.stringify(fb));
+  check('没有权限时的提示', (await toasts()).includes('已保存到当前浏览器'));
+  // 远程电脑是旧版本：读取失败时退回为浏览器本地，不报错
+  await ev(`localStorage.removeItem('db_devq_R5CT20ABCDE'); window.__devq = {}; 1`);
+  await loadPage('lang=zh&devq=off');
+  await saveDialog(false, "s[1].value = '4000000';");
+  const old = JSON.parse(await q(`return JSON.stringify({ rate: new URL(v.wsUrl()).searchParams.get('bit_rate'), summary: v.qualitySummary(), local: localStorage.getItem('db_devq_R5CT20ABCDE') });`));
+  check('旧版本没有接口时退回为浏览器本地', old.rate === '4000000' && old.local && old.summary.includes('仅在此浏览器生效'), JSON.stringify(old));
+  // 英文
+  await ev(`localStorage.removeItem('db_devq_R5CT20ABCDE'); window.__devq = {}; 1`);
+  await loadPage('lang=en');
+  await q(`v.host.link = { kind: 'tailcat', path: 'relay', relay_limits: [2000000, 15] }; 1`);
+  const en = JSON.parse(await q(`return JSON.stringify([v.qualityLabel(), v.qualitySummary()]);`));
+  check('English: effective values, source and relay limit', en[0].includes('Picture settings for this device') && en[0].includes('relay cap') && en[1].includes('global default') && en[1].includes('Limited by the relay connection to 2 Mbps, 15 fps'), JSON.stringify(en));
+  await loadPage('lang=en&devq=forbid');
+  await saveDialog(false, "s[1].value = '2000000';");
+  const enf = JSON.parse(await q(`return JSON.stringify([v.qualitySummary(), localStorage.getItem('db_devq_R5CT20ABCDE') !== null]);`));
+  check('English: fallback note', enf[1] && enf[0].includes('(this browser only)'), JSON.stringify(enf));
+  check('English: fallback toast', JSON.parse(await toasts()).some(x => x.includes('Saved in this browser')));
+
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
   ws.close(); p.kill(); srv.close(); process.exit(fails ? 1 : 0);

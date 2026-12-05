@@ -224,6 +224,61 @@ class Viewer {
   }
 
   moreMenu() { menu(this.moreBtn, this.moreItems()); }
+
+  /** 菜单项：此设备的画面设置 · 当前生效的参数 */
+  qualityLabel() {
+    const e = effectiveQuality(this.dev, this.host);
+    return `${t('此设备的画面设置')} · ${fmtQuality(e)}${e.limited ? `（${t('中继上限')}）` : ''}`;
+  }
+
+  /** 当前生效参数的说明（含来源）；会话由别人的设置启动时注明 */
+  qualitySummary() {
+    const e = effectiveQuality(this.dev, this.host);
+    const src = e.source === 'device' ? t('此设备') : t('全局默认');
+    let s = t('当前生效：{0}（{1}）', fmtQuality(e), src);
+    if (e.limited) s += ' ' + t('因中继连接限制为 {0}、{1} fps', fmtRate(e.rate), e.fps);
+    if (e.local) s += ' ' + t('仅在此浏览器生效');
+    const so = this.sessionOpts;
+    if (so && so.bit_rate && (+so.bit_rate !== +e.rate || +so.max_fps !== +e.fps)) {
+      s += ' ' + t('当前会话由其他观看者的设置启动：{0}', fmtQuality({ size: String(so.max_size ?? 0), rate: String(so.bit_rate), fps: String(so.max_fps ?? 0) }));
+    }
+    return s;
+  }
+
+  /** 此设备的画面设置：分辨率、码率、帧率，或跟随全局默认；保存后按新参数重新连接 */
+  qualityDialog() {
+    const cur = effectiveQuality(this.dev, this.host);
+    const saved = devQuality(this.dev) || {};
+    const useDefault = h('input', { type: 'checkbox' }); useDefault.checked = !devQuality(this.dev);
+    const sel = (k, val) => { const s = h('select', { class: 'select', 'aria-label': QUALITY[k].label }, QUALITY[k].opts.map(([v, l]) => h('option', { value: v }, l))); s.value = val; return s; };
+    const size = sel('size', cur.size), rate = sel('rate', cur.rate), fps = sel('fps', cur.fps);
+    const fields = [];
+    if (!this.harmony) fields.push(field(t('分辨率'), size));
+    fields.push(field(t('码率'), rate), field(t('帧率'), fps));
+    const sync = () => { for (const s of [size, rate, fps]) s.disabled = useDefault.checked; };
+    useDefault.onchange = sync; sync();
+    const err = h('div', { class: 'dlg-err' });
+    const ok = h('button', { class: 'btn primary', type: 'submit' }, t('保存并重新连接'));
+    const dlg = dialog({
+      title: t('此设备的画面设置'),
+      desc: h('div', {}, this.qualitySummary(), this.harmony ? h('div', { class: 'hint' }, t('鸿蒙设备暂不支持选择分辨率')) : null),
+      body: [h('label', { class: 'check' }, useDefault, h('span', {}, t('使用全局默认'))), h('div', { class: 'grid-b' }, fields), err],
+      actions: [h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, t('取消')),
+        ok],
+      onsubmit: async () => {
+        err.textContent = '';
+        ok.disabled = true;
+        const v = useDefault.checked ? null : Object.assign({}, saved, !this.harmony && { size: size.value }, { rate: rate.value, fps: fps.value });
+        const r = await setDevQuality(this.dev, this.host, v);
+        ok.disabled = false;
+        if (r.error && r.error.status !== 403 && r.error.status !== 404) { err.textContent = r.error.message; return; }
+        dlg.close();
+        toast(r.store === 'local' && v ? t('已保存到当前浏览器（没有权限或对方版本较旧），正在按新参数重新连接…') : t('已保存，正在按新参数重新连接…'), { kind: 'ok' });
+        this.reconnect(true);
+      },
+    });
+    dlg.classList.add('wide');
+  }
   moreItems() {
     const android = item => this.harmony ? null : item;
     const items = [
@@ -243,6 +298,7 @@ class Viewer {
       android(this.dev.wireless
         ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
         : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) }),
+      { icon: 'sliders', label: this.qualityLabel(), fn: () => this.qualityDialog() },
       { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
       { icon: 'x', label: t('关闭投屏'), fn: () => this.close() },
     ].filter(Boolean);
@@ -251,7 +307,8 @@ class Viewer {
   }
 
   wsUrl() {
-    let maxSize = +q('size'), bitRate = +q('rate'), maxFps = +q('fps');
+    const eq = effectiveQuality(this.dev, this.host);
+    let maxSize = +eq.size, bitRate = +eq.rate, maxFps = +eq.fps;
     // 矩阵缩略墙或高密度小尺寸同屏时自动降档流参数，减轻多路解码负载
     if (!this.forceNext && (stageMode() === 'wall' || (viewers.size >= 4 && stageScale() <= 60))) {
       maxSize = maxSize > 0 ? Math.min(maxSize, 640) : 640;
@@ -547,6 +604,8 @@ class Viewer {
       case 'meta': this.setDevNav(m.nav_buttons === true); if (m.device_name && !(typeof devAliasOf === 'function' && devAliasOf(this.dev))) this.nameEl.textContent = m.device_name; this.showOverlay(t('等待画面…'), { spin: true }); break;
       case 'session':
         this.vw = m.width; this.vh = m.height;
+        // 会话实际使用的参数（由第一个观看者的设置决定）
+        this.sessionOpts = m.opts || null;
         if (this.canvas.width !== m.width || this.canvas.height !== m.height) { this.canvas.width = m.width; this.canvas.height = m.height; }
         this.fit();
         break;
