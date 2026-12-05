@@ -158,7 +158,7 @@ impl Proc {
         unsafe {
             // 父进程不在时让内核结束它（DroidBridge 被强制结束时也不留下子进程）
             cmd.as_std_mut().pre_exec(|| {
-                extern "C" {
+                unsafe extern "C" {
                     fn prctl(option: i32, ...) -> i32;
                 }
                 let _ = prctl(1 /* PR_SET_PDEATHSIG */, 9 /* SIGKILL */);
