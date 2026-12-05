@@ -116,6 +116,11 @@ async function loadPeers() {
   for (const p of peers) hosts.set(p.id, Object.assign(hosts.get(p.id) || { devices: [] }, p, { remote: true }));
 }
 async function refreshHost(hst) {
+  // 跨网络连接没有建立：不请求对方，直接显示状态
+  if (hst.link && hst.link.state !== 'running') {
+    hst.error = hst.link.error || t('跨网络连接已断开'); hst.errCode = 'link_down'; hst.devices = []; hst.loaded = true;
+    return;
+  }
   // 共享会话概况（谁在看、谁在操作）：旧版本或没有这个接口时忽略，不影响设备列表
   const mirrors = api('/api/mirrors?peer=' + encodeURIComponent(hst.id)).then(r => {
     const m = new Map();
@@ -230,6 +235,16 @@ function findViewer(hst, dev) {
 /** 授权相关的错误码；旧版本没有错误码时才看文字 */
 const AUTH_ERROR_CODES = new Set(['peer_unauthorized', 'need_pair', 'token_invalid', 'local_only']);
 
+/** 重新建立到远程电脑的跨网络连接（进程意外退出后） */
+async function retryLink(hst) {
+  const tt = toast(t('正在连接…'), { sticky: true });
+  try {
+    await api('/api/peers/' + encodeURIComponent(hst.id) + '/link/retry', { method: 'POST', body: '{}' });
+    tt.close();
+  } catch (e) { tt.set(e.message, 'bad'); tt.close(6000); }
+  await refreshHost(hst); renderSide();
+}
+
 /** 远程电脑的错误是否表示“未授权本机 / 令牌错误 / 只允许本机” */
 const needsAuth = (msg, code) => code ? AUTH_ERROR_CODES.has(code) : /授权|令牌|token|authoriz/i.test(msg || '');
 
@@ -266,7 +281,7 @@ function devRows(hst, emptyEl) {
       ' · ', h('button', { class: 'linkbtn', type: 'button', onclick: () => peerDialog(hst) }, t('填写令牌')))];
   }
   if (hst.error) return [h('div', { class: 'empty' },
-    h('button', { class: 'linkbtn', type: 'button', onclick: async () => { await refreshHost(hst); renderSide(); if (hst.error) toast(hst.error, { kind: 'bad', ms: 5000 }); } }, t('重试')),
+    h('button', { class: 'linkbtn', type: 'button', onclick: async () => { if (hst.errCode === 'link_down') await retryLink(hst); else { await refreshHost(hst); renderSide(); } if (hst.error) toast(hst.error, { kind: 'bad', ms: 5000 }); } }, t('重试')),
     hst.remote ? [' · ', h('button', { class: 'linkbtn', type: 'button', onclick: () => peerDialog(hst) }, t('编辑'))] : null)];
   if (!hst.devices.length) return [emptyEl];
   // 同型号多台时追加短序列号区分
@@ -353,7 +368,7 @@ function hostGroup(hst, emptyEl) {
   const folded = pref.get(key, '0') === '1';
   const devs = hst.devices || [];
   const viewing = [...viewers.values()].filter(v => v.host.id === hst.id).length;
-  const short = hst.error ? (needsAuth(hst.error) ? t('需要授权') : t('无法连接')) : null;
+  const short = hst.error ? (needsAuth(hst.error) ? t('需要授权') : hst.errCode === 'link_down' ? t('连接已断开') : t('无法连接')) : null;
   // 设备数只用角标显示，数字含义放在悬停提示里
   const count = !short && hst.loaded && devs.length
     ? h('span', { class: 'cnt' + (viewing ? ' on' : ''), title: t('{0} 台设备', devs.length) + (viewing ? ' · ' + t('{0} 台投屏中', viewing) : '') }, String(devs.length))
@@ -361,7 +376,7 @@ function hostGroup(hst, emptyEl) {
   const upd = local ? null : hst.updating
     ? h('span', { class: 'upd busy' }, h('span', { class: 'spin sm' }), t('更新中'))
     : needsUpdate(hst) ? h('button', { class: 'upd', type: 'button', title: t('对方 {0}，本机 {1}，点击更新', hst.info.version, INFO.version), onclick: e => { e.stopPropagation(); updatePeer(hst); } }, t('可更新')) : null;
-  const tip = local ? (INFO ? INFO.name : '') : hst.name + '\n' + hst.addr + (hst.info ? ' · v' + hst.info.version : '') + (hst.error ? '\n' + hst.error : '');
+  const tip = local ? (INFO ? INFO.name : '') : hst.name + '\n' + (hst.link ? t('跨网络连接（{0}）', hst.link.kind) + (hst.link.path === 'relay' ? ' · ' + t('经中继') : hst.link.path === 'direct' ? ' · ' + t('直连') : '') : hst.addr) + (hst.info ? ' · v' + hst.info.version : '') + (hst.error ? '\n' + hst.error : '');
   const ppl = short ? null : presenceBadge(hst);
   const head = ctxMenu(h('div', {
     class: 'host' + (local ? ' local' : ''), title: tip,
@@ -369,7 +384,8 @@ function hostGroup(hst, emptyEl) {
   },
     h('span', { class: 'chev', html: svg('chevDown') }),
     h('span', { class: 'hi' + (short ? ' err' : ''), html: svg('monitor') }),
-    h('div', { class: 't' }, h('div', { class: 'nm' }, h('b', {}, local ? t('本机') : hst.name), count),
+    h('div', { class: 't' }, h('div', { class: 'nm' }, h('b', {}, local ? t('本机') : hst.name),
+      hst.link && hst.link.path === 'relay' ? h('span', { class: 'meta-tag', title: t('经中继连接，较慢；投屏已自动降低码率和帧率') }, t('中继')) : null, count),
       // 第二行只在有事时出现：连不上 / 可更新 / 还有别人连着
       short || upd || ppl ? h('div', { class: 'sub' }, short ? h('small', { class: 'err' }, short) : null, upd, ppl) : null),
     // 操作按钮悬停时浮在右侧，平时不占宽度，名称可以显示完整

@@ -13,6 +13,17 @@ mkdir -p "$OUT"
 echo "Downloading platform-tools (Linux)…"
 curl -fsSL -o "$TMP/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-linux.zip
 unzip -q "$TMP/pt.zip" -d "$TMP"
+
+# tailcat（跨网络连接，实验性）：按 third_party/tailcat.sha256 校验；下载不了就不附带，界面里会提示找不到
+TCV=$(sed 's/^v//' third_party/tailcat-version.txt)
+case "$ARCH" in x86_64|amd64) TCARCH=amd64 ;; aarch64|arm64) TCARCH=arm64 ;; armv7|armhf) TCARCH=armv7 ;; *) TCARCH="" ;; esac
+TC="$TMP/tailcat"
+if [ -n "$TCARCH" ] && curl -fsSL -o "$TMP/tailcat.tgz" "https://github.com/tailscale/tailcat/releases/download/v$TCV/tailcat_${TCV}_linux_${TCARCH}.tar.gz"; then
+  echo "$(grep " tailcat_${TCV}_linux_${TCARCH}.tar.gz\$" third_party/tailcat.sha256 | cut -d' ' -f1)  $TMP/tailcat.tgz" | sha256sum -c - || { echo "tailcat checksum mismatch" >&2; exit 1; }
+  mkdir -p "$TC" && tar -xzf "$TMP/tailcat.tgz" -C "$TC" tailcat LICENSE && chmod +x "$TC/tailcat"
+else
+  echo "WARNING: tailcat for $ARCH was not downloaded; the cross-network connection will be unavailable" >&2
+fi
 cargo run -q --release --example icons -- "$TMP/icons"
 
 pack() {
@@ -21,6 +32,7 @@ pack() {
   mkdir -p "$dir"
   for f in "$@"; do cp "$f" "$dir/"; done
   cp -R "$TMP/platform-tools" "$dir/platform-tools"
+  [ -d "$TC" ] && cp -R "$TC" "$dir/tailcat"
   cp README.md LICENSE "$dir/"
   cp third_party/scrcpy-LICENSE "$dir/scrcpy-LICENSE.txt"
   cp third_party/hosscrcpy/LICENSE "$dir/hosscrcpy-LICENSE.txt"

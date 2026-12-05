@@ -13,6 +13,7 @@ pub mod files;
 pub mod harmony;
 pub mod hdc;
 pub mod icon;
+pub mod link;
 pub mod logcat;
 pub mod mcp;
 pub mod mdns;
@@ -322,6 +323,8 @@ pub struct AppState {
     pub mirrors: scrcpy::Mirrors,
     /// 各设备保存在磁盘上的日志记录
     pub logs: logcat::Hub,
+    /// 跨网络连接（实验性）：本机发布与到各远程电脑的连接
+    pub links: Arc<link::Manager>,
 }
 
 type Shared = Arc<AppState>;
@@ -349,7 +352,7 @@ impl std::fmt::Display for StartError {
 }
 
 /// 准备数据目录与 scrcpy-server，绑定端口并在后台启动 HTTP/HTTPS 服务。
-pub async fn start(cfg: Config) -> Result<Started, StartError> {
+pub async fn start(mut cfg: Config) -> Result<Started, StartError> {
     std::fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| { let d = cfg.data_dir.display(); StartError::Other(tr!("无法创建数据目录 {d}：{e}", "Cannot create data directory {d}: {e}")) })?;
     std::fs::write(&cfg.server_jar, SCRCPY_SERVER)
@@ -374,6 +377,8 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
 
     let media_dir_override = cfg.media_dir.clone();
     let plugins = plugins::Plugins::new(&cfg.data_dir);
+    // 实际监听的端口（--port 0 时由系统分配）
+    cfg.port = port;
     let state = Arc::new(AppState {
         peers: peers::PeerStore::load(cfg.data_dir.join("peers.json")),
         jobs: std::sync::Mutex::new(HashMap::new()),
@@ -386,9 +391,31 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
         plugins,
         mirrors: scrcpy::Mirrors::default(),
         logs: logcat::Hub::default(),
+        links: Arc::new(link::Manager::new(Arc::new(link::Tailcat::default()))),
         cfg,
     });
     let app = router(state.clone());
+    // 跨网络入口：tailcat 把其他网络的连接转到这里；从这里进来的请求来源不是回环地址，仍要经过授权检查
+    let ingress = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|e| StartError::Other(tr!("无法监听跨网络入口端口：{e}", "Cannot listen on the cross-network ingress port: {e}")))?;
+    state.links.set_ingress_port(ingress.local_addr().map_err(|e| StartError::Other(e.to_string()))?.port());
+    let ingress_app = ingress_router(app.clone());
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(ingress, ingress_app.into_make_service_with_connect_info::<SocketAddr>()).await {
+            tracing::error!("cross-network ingress stopped: {e}");
+        }
+    });
+    if state.access.cross_network() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = st.links.start_publish(&st).await {
+                tracing::warn!("cross-network publishing not started: {e}");
+            }
+        });
+    }
+    let st = state.clone();
+    tokio::spawn(async move { st.links.restore(&st).await });
     if state.cfg.discovery {
         tokio::spawn(discovery::run(state.clone(), port));
     }
@@ -495,6 +522,10 @@ fn router(state: Shared) -> Router {
         .route("/api/access", get(access_get).put(access_put))
         .route("/api/install", post(install_start))
         .route("/api/peers/{id}/update", post(peer_update))
+        .route("/api/peers/link", post(peer_link_add))
+        .route("/api/peers/{id}/link/retry", post(peer_link_retry))
+        .route("/api/link", get(link_get).put(link_put))
+        .route("/api/link/restart", post(link_restart))
         .route("/api/node", get(node_info))
         .route("/api/install/{id}", get(install_status))
         .route("/api/ssh/keys", get(ssh_keys))
@@ -555,6 +586,14 @@ fn router(state: Shared) -> Router {
         .route("/plugin-web/{id}/{*path}", get(plugins::plugin_web_file))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
+}
+
+/// 跨网络入口上的服务：与主服务相同的路由，但请求的来源一律记为 INGRESS_IP（不是本机）
+pub fn ingress_router(app: Router) -> Router {
+    app.layer(middleware::map_request(|mut req: Request| async move {
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(link::INGRESS_IP, 0)));
+        req
+    }))
 }
 
 /// 检查某地址上是否已经运行着 DroidBridge
@@ -664,7 +703,7 @@ async fn auth_inner(st: Shared, req: Request, next: Next) -> Response {
     }
     let q = util::parse_query(req.uri().query());
     let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let ip_s = peer_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+    let ip_s = peer_ip.map(client_ip).unwrap_or_default();
     let local = is_local_request(&st, headers, peer_ip, &q);
     // 2. 仅本机模式：其他电脑 / 浏览器一律拒绝，即使带着有效令牌；配对与邀请码兑换也不例外
     //    （--open 明确要求局域网开放，优先于保存的模式）
@@ -849,8 +888,23 @@ async fn devices(State(st): State<Shared>, Query(q): Query<HashMap<String, Strin
     }
 }
 
-async fn list_peers(State(st): State<Shared>) -> Json<Vec<peers::PeerPublic>> {
-    Json(st.peers.list().await)
+async fn list_peers(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>) -> Json<Vec<peers::PeerPublic>> {
+    let manage = ident.as_ref().is_some_and(|e| e.0.manage);
+    let mut list = st.peers.list().await;
+    for p in list.iter_mut() {
+        if st.peers.get(&p.id).await.is_some_and(|p| p.link.is_some()) {
+            p.link = st.links.forward_json(&p.id, manage).await.map(|j| peers::LinkInfo {
+                kind: "tailcat",
+                state: j["state"].as_str().unwrap_or("").to_string(),
+                error: j["error"].as_str().map(String::from),
+                address: j["address"].as_str().map(String::from),
+                // direct / relay / unknown
+                path: j["path"].as_str().unwrap_or("unknown").to_string(),
+                relay_limits: j["relay_limits"].as_array().and_then(|a| a.iter().map(|v| v.as_u64()).collect::<Option<Vec<u64>>>()).map(|v| v.iter().map(|x| *x as u32).collect()),
+            });
+        }
+    }
+    Json(list)
 }
 
 /// 本机（或 ?peer= 指定的远程电脑）当前所有共享投屏会话的概况，供侧栏显示
@@ -863,9 +917,66 @@ async fn mirrors_list(State(st): State<Shared>, Query(q): Query<HashMap<String, 
 struct NewPeer {
     #[serde(default)]
     name: String,
+    #[serde(default)]
     addr: String,
     #[serde(default)]
     token: Option<String>,
+    /// 对方的跨网络地址（tailcat）：有值时本机启动 tailcat forward，把 addr 设为本机的转发端口
+    #[serde(default)]
+    link: Option<String>,
+}
+
+/// 用跨网络地址添加（或修改）远程电脑：先建立到对方的连接，再按现有方式校验并保存。
+/// 返回 {id, name, addr, need_pair}；need_pair 表示对方需要批准本机
+pub async fn save_link_peer(st: &AppState, id: Option<String>, address: &str, name: &str, token: Option<String>) -> Result<serde_json::Value, String> {
+    let address = address.trim();
+    if !link::valid_address(address) {
+        return Err(tr!("跨网络地址格式不正确", "Invalid cross-network address"));
+    }
+    let id = match &id {
+        Some(id) => id.clone(),
+        None => format!("p{:08x}", util::random_scid()),
+    };
+    // 先把记录写进去（还没有令牌）：连接进程按记录管理，重启后自动重建
+    let old = st.peers.get(&id).await;
+    if old.is_none() {
+        let peer = peers::Peer { id: id.clone(), name: name.trim().to_string(), addr: String::new(), token: None, ssh: None, link: Some(address.to_string()) };
+        st.peers.upsert(peer).await?;
+    } else if old.as_ref().and_then(|p| p.link.as_deref()) != Some(address) {
+        let mut peer = old.clone().unwrap();
+        peer.link = Some(address.to_string());
+        st.peers.update(peer).await?;
+    }
+    let port = st.links.start_forward(st, &id, address).await?;
+    let addr = format!("127.0.0.1:{port}");
+    let mut peer = st.peers.get(&id).await.ok_or_else(|| tr!("远程电脑不存在", "Remote computer not found"))?;
+    peer.name = if name.trim().is_empty() { peer.name.clone() } else { name.trim().to_string() };
+    peer.addr = addr.clone();
+    peer.token = token.clone().filter(|t| !t.is_empty()).or_else(|| peer.token.clone());
+    // 刚建立的连接可能还在握手（经中继要一两秒）：最多试 4 次
+    let mut info = serde_json::Value::Null;
+    for attempt in 0..4 {
+        match peers::get_json(&peer, "/api/info").await {
+            Ok(v) => {
+                info = v;
+                break;
+            }
+            Err(e) if attempt == 3 => {
+                return Err(tr!("无法通过跨网络地址访问对方：{e}", "Cannot reach the other side through the cross-network address: {e}"));
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(1500)).await,
+        }
+    }
+    if info.get("app").and_then(|v| v.as_str()) != Some("droidbridge") {
+        return Err(tr!("对方不是 DroidBridge", "The other side is not DroidBridge"));
+    }
+    let (code, _) = peers::forward(&peer, "GET", "/api/devices", b"", std::time::Duration::from_secs(10)).await?;
+    if peer.name.is_empty() {
+        peer.name = info.get("name").and_then(|v| v.as_str()).unwrap_or(&peer.addr).to_string();
+    }
+    st.peers.update(peer.clone()).await?;
+    let need_pair = code == 401;
+    Ok(json!({"id": peer.id, "name": peer.name, "addr": peer.addr, "need_pair": need_pair}))
 }
 
 /// 校验对端（确认是 DroidBridge、令牌正确）并保存。id 为 None 时新增（同地址则覆盖），否则编辑；
@@ -882,7 +993,7 @@ pub async fn save_peer(
     let mut peer = match &id {
         Some(id) => {
             let old = st.peers.get(id).await.ok_or_else(|| tr!("远程电脑不存在", "Remote computer not found"))?;
-            peers::Peer { id: id.clone(), name: name.trim().to_string(), addr, token: token.or(old.token), ssh: old.ssh }
+            peers::Peer { id: id.clone(), name: name.trim().to_string(), addr, token: token.or(old.token), ssh: old.ssh, link: old.link }
         }
         None => {
             // 同一地址已在列表中（如重新安装、更新）：沿用原来的 id、名称和令牌，已打开的投屏不受影响
@@ -894,6 +1005,7 @@ pub async fn save_peer(
                 addr,
                 token: token.or_else(|| old.as_ref().and_then(|p| p.token.clone())),
                 ssh: None,
+                link: None,
             }
         }
     };
@@ -940,20 +1052,134 @@ async fn add_peer(State(st): State<Shared>, ident: Option<axum::Extension<access
     if let Err(r) = require_manage(&ident) {
         return r;
     }
+    if let Some(link) = np.link.as_deref().filter(|l| !l.trim().is_empty()) {
+        return save_peer_reply(save_link_peer(&st, None, link, &np.name, np.token).await);
+    }
     save_peer_reply(save_peer(&st, None, &np.addr, &np.name, np.token).await)
+}
+
+/// 用跨网络地址添加远程电脑
+async fn peer_link_add(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Json(np): Json<NewPeer>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let Some(link) = np.link.as_deref().filter(|l| !l.trim().is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, tr!("请填写跨网络地址", "Enter the cross-network address"));
+    };
+    save_peer_reply(save_link_peer(&st, None, link, &np.name, np.token).await)
+}
+
+/// 重新建立到某台远程电脑的跨网络连接
+async fn peer_link_retry(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(id): Path<String>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let peer = match peer_or_404(&st, &id).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(address) = peer.link.as_deref() else {
+        return err(StatusCode::BAD_REQUEST, tr!("这台远程电脑不是通过跨网络地址添加的", "This remote computer was not added with a cross-network address"));
+    };
+    match st.links.start_forward(&st, &id, address).await {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 async fn edit_peer(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(id): Path<String>, Json(np): Json<NewPeer>) -> Response {
     if let Err(r) = require_manage(&ident) {
         return r;
     }
+    if let Some(link) = np.link.as_deref().filter(|l| !l.trim().is_empty()) {
+        return save_peer_reply(save_link_peer(&st, Some(id), link, &np.name, np.token).await);
+    }
+    // 从跨网络地址改成普通地址：结束连接进程
+    if let Some(mut peer) = st.peers.get(&id).await.filter(|p| p.link.is_some()) {
+        peer.link = None;
+        let _ = st.peers.update(peer).await;
+        st.links.remove_forward(&id).await;
+    }
     save_peer_reply(save_peer(&st, Some(id), &np.addr, &np.name, np.token).await)
+}
+
+// ---------------------------------------------------------------- 跨网络连接（实验性）
+
+/// 本机发布状态：开关、是否可用、地址与二维码
+async fn link_get(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let publish = st.links.publish_json().await;
+    let svg = publish["address"].as_str().filter(|a| !a.is_empty()).and_then(|a| wireless::qr_svg(a).ok());
+    Json(json!({
+        "enabled": st.access.cross_network(),
+        "available": st.links.link_available(),
+        "kind": "tailcat",
+        "publish": publish,
+        "svg": svg,
+        // 只允许这些电脑连入（公钥）；本机作为连接方的公钥
+        "allow": st.access.link_allow(),
+        "client_key": st.links.client_key(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LinkPut {
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// 只允许这些电脑（公钥）连入；给出时替换整个列表（空列表 = 不限制）
+    #[serde(default)]
+    allow: Option<Vec<String>>,
+}
+
+/// 打开或关闭本机发布；可以同时修改允许连入的电脑
+async fn link_put(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Json(r): Json<LinkPut>) -> Response {
+    if let Err(resp) = require_manage(&ident) {
+        return resp;
+    }
+    if let Some(keys) = &r.allow {
+        if let Some(bad) = keys.iter().map(|k| k.trim()).find(|k| !k.is_empty() && !st.links.valid_client_key(k)) {
+            return err(StatusCode::BAD_REQUEST, tr!("电脑公钥格式不正确：{k}", "Invalid computer key: {k}", k = crate::util::url_encode(bad)));
+        }
+        if let Err(e) = st.access.set_link_allow(keys.clone()) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        // 正在发布时按新的名单重新启动（新地址）
+        if st.access.cross_network() && r.enabled.is_none() {
+            return match st.links.start_publish(&st).await {
+                Ok(()) => Json(json!({"ok": true})).into_response(),
+                Err(e) => err(StatusCode::BAD_GATEWAY, e),
+            };
+        }
+    }
+    match st.links.set_enabled(&st, r.enabled.unwrap_or(false)).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+
+/// 重新启动本机发布（进程意外退出后重试）；开关关闭时不动
+async fn link_restart(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>) -> Response {
+    if let Err(resp) = require_manage(&ident) {
+        return resp;
+    }
+    if !st.access.cross_network() {
+        return err(StatusCode::BAD_REQUEST, tr!("跨网络连接没有打开", "Cross-network connection is off"));
+    }
+    match st.links.start_publish(&st).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 // ---------------------------------------------------------------- 授权（配对）
 
-fn client_ip(addr: SocketAddr) -> String {
-    addr.ip().to_canonical().to_string()
+fn client_ip(ip: std::net::IpAddr) -> String {
+    let ip = ip.to_canonical();
+    if ip == link::INGRESS_IP { tr!("跨网络", "cross-network") } else { ip.to_string() }
 }
 
 #[derive(Deserialize)]
@@ -964,7 +1190,7 @@ struct PairReq {
 
 /// 对方（其他电脑或浏览器）请求授权：不需要令牌
 async fn pair_request(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(r): Json<PairReq>) -> Response {
-    let ip = client_ip(addr);
+    let ip = client_ip(addr.ip());
     match st.access.pair_request(&r.name, &ip) {
         Ok((id, code)) => {
             tracing::info!("authorization request from {} ({ip})", r.name);
@@ -1147,7 +1373,7 @@ struct RedeemReq {
 
 /// 用邀请码兑换访问令牌（公共接口，只给“使用”权限）
 async fn pair_redeem(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(r): Json<RedeemReq>) -> Response {
-    let ip = client_ip(addr);
+    let ip = client_ip(addr.ip());
     if st.access.redeem_blocked(&ip) {
         return err_code(StatusCode::TOO_MANY_REQUESTS, tr!("尝试次数过多，请稍后再试", "Too many attempts; try again later"), "too_many");
     }
@@ -1392,7 +1618,10 @@ async fn remove_peer(State(st): State<Shared>, ident: Option<axum::Extension<acc
         return r;
     }
     match st.peers.remove(&id).await {
-        Ok(true) => Json(json!({"ok": true})).into_response(),
+        Ok(true) => {
+            st.links.remove_forward(&id).await;
+            Json(json!({"ok": true})).into_response()
+        }
         Ok(false) => err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found")),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -1581,7 +1810,15 @@ async fn ws_stream(State(st): State<Shared>, ident: Option<axum::Extension<acces
         };
         let dev_id = format!("{id}/{serial}");
         let tap = Some((st.clone(), dev_id));
-        return ws.on_upgrade(move |socket| peers::proxy_ws_with_ctl(socket, peer, "/ws/stream", raw_query, tap));
+        // 经中继的跨网络连接：带宽只有几 Mbit/s，把码率和帧率降下来
+        let query = match st.links.stream_limits(&id).await {
+            Some((bit_rate, max_fps)) => {
+                tracing::info!("remote computer {id} is reached via a relay; limiting the stream to {bit_rate} bit/s, {max_fps} fps");
+                link::limit_stream_query(raw_query.as_deref(), bit_rate, max_fps)
+            }
+            None => raw_query,
+        };
+        return ws.on_upgrade(move |socket| peers::proxy_ws_with_ctl(socket, peer, "/ws/stream", query, tap));
     }
 
     let num = |k: &str, d: u32| q.get(k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(d);
@@ -2046,6 +2283,7 @@ mod tests {
             plugins: plugins::Plugins::new(&cfg.data_dir),
             mirrors: scrcpy::Mirrors::default(),
             logs: logcat::Hub::default(),
+            links: Arc::new(link::Manager::new(Arc::new(link::Tailcat::default()))),
             cfg,
         })
     }

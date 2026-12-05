@@ -11,7 +11,9 @@ function hostItems(r) {
     { icon: 'edit', label: t('编辑'), fn: () => peerDialog(r) },
     r.error || (ME && !ME.manage) ? null : { icon: 'lock', label: t('访问设置…'), fn: () => clientsDialog(r) },
     { icon: 'download', label: t('通过 SSH 重新安装…'), fn: () => peerDialog(r, { install: true }) },
-    { icon: 'copy', label: t('复制地址'), fn: () => copyText(r.addr) },
+    { icon: 'copy', label: t('复制地址'), fn: () => copyText(r.link && r.link.address ? r.link.address : r.addr) },
+    // 跨网络连接的进程意外退出：重新建立
+    r.link && r.link.state === 'failed' ? { icon: 'refresh', label: t('重新连接'), fn: () => retryLink(r) } : null,
     '-',
     { icon: 'trash', label: t('移除'), danger: true, fn: () => removePeer(r) },
   ];
@@ -27,6 +29,10 @@ function peerDialog(p, opts = {}) {
 
   // ---- 输入框 ----
   const addr = h('input', { class: 'input', value: p ? p.addr : '', autofocus: true, required: true, autocomplete: 'off', spellcheck: 'false' });
+  // 跨网络地址（实验性）：对方在设置里打开“跨网络连接”后显示的地址
+  const linkAddr = h('textarea', { class: 'input', rows: 3, autocomplete: 'off', spellcheck: 'false', placeholder: 'tc…',
+    style: 'height:auto;padding:8px 10px;font:12px Consolas,"SF Mono",monospace;resize:vertical' });
+  if (p && p.link) linkAddr.value = p.link.address || '';
   const name = h('input', { class: 'input', value: p && p.name ? p.name : '', placeholder: t('默认使用对方的计算机名'), autocomplete: 'off' });
   const token = h('input', { class: 'input', type: 'password', autocomplete: 'new-password' });
   const user = h('input', { class: 'input', value: sshPref('user', ''), autocomplete: 'off', spellcheck: 'false' });
@@ -49,6 +55,8 @@ function peerDialog(p, opts = {}) {
   // ---- “已运行”模式：地址、名称；访问令牌默认收起 ----
   const addrHint = h('div', { class: 'hint' });
   const addrField = h('div', { class: 'field' }, h('label', {}, t('地址')), addr, addrHint);
+  const linkField = h('div', { class: 'field' }, h('label', {}, t('跨网络地址（实验性）')), linkAddr,
+    h('div', { class: 'hint' }, t('对方在“设置 → 连接 → 安全”里打开“跨网络连接（实验性）”后显示的地址。粘贴到这里即可通过中继连接对方，无需在同一网络。')));
   const nameSlot = h('div'), tokenSlot = h('div');
   const nameField = field(t('名称'), nameSlot);
   const tokenField = field(t('访问令牌'), tokenSlot, t('对方启动时用 --token 设置的令牌'));
@@ -132,25 +140,29 @@ function peerDialog(p, opts = {}) {
     field(t('用户名'), user), pwField, rememberRow, keyField, ppField, adv);
 
   const tabs = {};
-  const seg = h('div', { class: 'seg' }, [['run', t('已运行 DroidBridge')], ['ssh', t('通过 SSH 安装')]]
+  const seg = h('div', { class: 'seg' }, [['run', t('已运行 DroidBridge')], ['link', t('跨网络地址')], ['ssh', t('通过 SSH 安装')]]
     .map(([k, l]) => (tabs[k] = h('button', { type: 'button', onclick: () => setMode(k) }, l))));
-
+  const viaLink = !!(p && p.link);
   const dlg = dialog({
     title: editing ? t('编辑远程电脑') : opts.install ? t('通过 SSH 重新安装') : t('添加远程电脑'),
-    body: editing ? [addrField, runBox, err] : [seg, intro, foundBox, manualTitle, addrField, runBox, sshBox, err],
+    body: editing ? [viaLink ? linkField : addrField, runBox, err] : [seg, intro, foundBox, manualTitle, addrField, linkField, runBox, sshBox, err],
     actions: [cancel, ok], onsubmit: submit,
   });
   dlg.classList.add('wide');
+  if (viaLink) addr.required = false;
 
   function setMode(m) {
     mode = m; err.textContent = '';
     for (const k in tabs) tabs[k].classList.toggle('on', k === m);
-    const ssh = m === 'ssh';
+    const ssh = m === 'ssh', link = m === 'link';
     runBox.hidden = ssh; sshBox.hidden = !ssh;
-    foundBox.hidden = ssh; manualTitle.hidden = ssh;
+    foundBox.hidden = ssh || link; manualTitle.hidden = ssh || link;
+    addrField.hidden = link; linkField.hidden = !link; addr.required = !link;
     intro.textContent = ssh
       ? t('用 SSH 登录一台 macOS 或 Linux 电脑，自动安装 DroidBridge 并设为开机启动，然后添加到列表。Windows 电脑请在对方直接运行安装包。')
+      : link ? t('对方电脑需要已运行 DroidBridge。连接经 Tailscale 的公共中继（海外）转发，可能较慢。')
       : t('对方电脑已经运行着 DroidBridge（桌面版或服务版），并与本机在同一局域网。');
+    if (link) { nameSlot.append(name); tokenSlot.append(token); }
     addr.placeholder = ssh ? t('IP 或主机名，如 192.168.1.20') : '192.168.1.20';
     addrHint.textContent = ssh ? '' : t('端口默认 8730，可写成 IP:端口');
     // 名称、令牌输入框在两种模式间共用
@@ -176,13 +188,18 @@ function peerDialog(p, opts = {}) {
   async function submit() {
     err.textContent = '';
     if (mode === 'ssh' && !editing) return runInstall();
-    ok.disabled = true; const label = ok.textContent; ok.textContent = t('正在连接…');
+    const useLink = editing ? viaLink : mode === 'link';
+    if (useLink && !linkAddr.value.trim()) { err.textContent = t('请粘贴对方的跨网络地址'); linkAddr.focus(); return; }
+    ok.disabled = true; const label = ok.textContent; ok.textContent = useLink ? t('正在连接…') : label;
     try {
       const res = await api(editing ? '/api/peers/' + encodeURIComponent(p.id) : '/api/peers', {
-        method: editing ? 'PUT' : 'POST', body: JSON.stringify({ addr: addr.value, name: name.value, token: token.value }),
+        method: editing ? 'PUT' : 'POST',
+        body: JSON.stringify(useLink ? { link: linkAddr.value.trim(), name: name.value, token: token.value } : { addr: addr.value, name: name.value, token: token.value }),
       });
       dlg.close();
       toast((editing ? t('已保存 ') : t('已添加 ')) + res.name, { kind: 'ok' });
+      // 对方需要批准：按现有流程请求授权（地址是本机的转发端口）
+      if (useLink && res.need_pair) requestPeerAuth({ addr: res.addr, name: res.name, id: res.id });
       refreshAll();
     } catch (e) {
       ok.disabled = false; ok.textContent = label;
@@ -193,15 +210,17 @@ function peerDialog(p, opts = {}) {
       }
       err.replaceChildren(e.message);
       if (/令牌|token/i.test(e.message)) { tokenLink.hidden = true; tokenField.hidden = false; token.focus(); }
-      else if (!editing && /无法连接|无法访问|拒绝|refused|超时|timed out|cannot (connect|reach)/i.test(e.message)) {
+      else if (!editing && !useLink && /无法连接|无法访问|拒绝|refused|超时|timed out|cannot (connect|reach)/i.test(e.message)) {
         err.replaceChildren(t('连不上这台电脑上的 DroidBridge，它可能还没安装或没有运行。'), ' ',
           h('button', { class: 'linkbtn', type: 'button', onclick: () => setMode('ssh') }, t('改为通过 SSH 安装')));
       }
     }
   }
 
-  if (editing) { ok.textContent = t('保存'); nameSlot.append(name); tokenSlot.append(token); token.placeholder = p.has_token ? t('已设置，留空保持不变') : ''; addrHint.textContent = t('端口默认 8730，可写成 IP:端口'); }
-  else { setMode(mode); renderFound(); pollFound(); }
+  if (editing) {
+    ok.textContent = t('保存'); nameSlot.append(name); tokenSlot.append(token); token.placeholder = p.has_token ? t('已设置，留空保持不变') : '';
+    addrHint.textContent = viaLink ? t('地址改变后在这里更新') : t('端口默认 8730，可写成 IP:端口');
+  } else { setMode(mode); renderFound(); pollFound(); }
 
   // ---- SSH 安装：表单替换为步骤进度 ----
   async function runInstall() {

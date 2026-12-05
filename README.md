@@ -193,6 +193,17 @@ To update everything: update DroidBridge on your own computer, then click **Upda
 
 For networks without GitHub access, host the release files (the `droidbridge-server-*.tar.gz` packages and `SHA256SUMS.txt`) on an internal web server and start DroidBridge with the environment variable `DROIDBRIDGE_RELEASE_BASE=http://server/path`.
 
+### Cross-network connection (experimental)
+
+Computers on different networks can connect without an account, routing or DNS changes: traffic is end-to-end encrypted, the two sides find each other through Tailscale's public relays (overseas, so it may be slow) and switch to a direct connection when possible. This is experimental and off by default; it relies on the bundled [tailcat](https://github.com/tailscale/tailcat) (or the path in the `DROIDBRIDGE_TAILCAT` environment variable).
+
+1. On the computer to be reached: turn on **Settings → Connection → Security → Cross-network connection (experimental)**; an address and a QR code appear.
+2. On the connecting computer: **Add remote computer → Cross-network address** and paste the address. DroidBridge maps the other computer's port 8730 to a free local port, and from then on it works like a LAN remote computer: the other side still has to **Allow** the first connection (6-digit code), and permissions, tokens and revocation work the same way.
+
+Once connected, DroidBridge tells whether the path is direct or relayed: direct streams use the normal settings; on a relay (the public relays offer only a few Mbit/s) the remote computer shows a **Relay** badge and streams are capped at 2 Mbit/s and 15 fps.
+
+**The address works like a key: give it only to people you trust and never publish it.** It stops working as soon as the switch is turned off or DroidBridge quits; turning the switch on again produces a new address. **Who can connect** applies to cross-network connections too (**Only this computer** refuses them; **After my approval** still asks). If the helper process exits unexpectedly, the remote computer shows **Disconnected**; click **Retry** to reconnect. To use your own relays, set the relay map URL in the `DROIDBRIDGE_TAILCAT_DERPMAP` environment variable.
+
 ### AI assistant
 
 The built-in AI assistant plugin lets you chat inside DroidBridge: troubleshoot crashes, jank and errors on a device, have it carry out tasks on the device, or ask how to use DroidBridge.
@@ -260,6 +271,7 @@ DroidBridge gives full control over the attached devices, so access is limited:
 - `--token <token>` sets a fixed token that is accepted everywhere (also needed on this computer when set). Scripts, AI clients and older DroidBridge versions can also use a token created under **Create access token**.
 - `--open` forces **Anyone on the LAN**: nobody is asked for approval. Not recommended.
 - Do not expose the ports to the internet.
+- The address shown by the cross-network connection (experimental) works like a key: anyone who has it can reach this computer's DroidBridge (still subject to **Who can connect**). Give it only to people you trust; never post it in public.
 - Authorized tokens are stored as SHA-256 hashes in `clients.json`; the tokens this computer uses for remote computers are stored in plain text in `peers.json` in the data directory.
 
 ## Command line
@@ -356,7 +368,9 @@ examples/fakeadb.rs fake adb used by tests (simulated device storage)
 |---|---|
 | `GET /api/info` | Node info |
 | `GET /api/devices?peer=` | Devices (`peer` = remote computer id; omit for this computer) |
-| `GET/POST /api/peers`, `PUT/DELETE /api/peers/{id}` | Remote computers |
+| `GET/POST /api/peers`, `PUT/DELETE /api/peers/{id}` | Remote computers (`link` = a cross-network address) |
+| `POST /api/peers/{id}/link/retry` | Reconnect a remote computer added with a cross-network address |
+| `GET/PUT /api/link`, `POST /api/link/restart` | Cross-network connection (experimental): publishing switch, address, restart |
 | `POST /api/install`, `GET /api/install/{job}` | Install over SSH |
 | `POST /api/push?serial=&name=&peer=` | Upload a file (APKs are installed, others copied to Download) |
 | `GET /api/media` | List screenshots and recordings (`items` with `name`, `kind`, `device`, `size`, `time`, `url`) |

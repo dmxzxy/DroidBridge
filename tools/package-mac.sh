@@ -18,6 +18,22 @@ unzip -q "$TMP/pt.zip" -d "$TMP"
 
 cargo run -q --release --example icons -- "$TMP/icons"
 
+# tailcat（跨网络连接，实验性）：没有 macOS 预编译包，用 Go 从固定版本的源码构建（编译参数与官方发布相同，见 third_party/tailcat-gotags.txt）；
+# 没有 Go 时退回到 Homebrew 装的那个（brew install tailcat）；都没有就不附带
+TCV=$(sed 's/^v//' third_party/tailcat-version.txt)
+TC="$TMP/tailcat"
+if command -v go >/dev/null 2>&1; then
+  echo "Building tailcat v$TCV from source…"
+  mkdir -p "$TC"
+  CGO_ENABLED=0 GOBIN="$TC" go install -tags "$(sed -n s/^tagged=//p third_party/tailcat-gotags.txt)" -ldflags "-s -w" "github.com/tailscale/tailcat/cmd/tailcat@v$TCV"
+  cp "$(go env GOMODCACHE)/github.com/tailscale/tailcat@v$TCV/LICENSE" "$TC/LICENSE"
+elif command -v tailcat >/dev/null 2>&1; then
+  echo "WARNING: Go not found; using the Homebrew tailcat" >&2
+  mkdir -p "$TC" && cp "$(python3 -c 'import os,shutil; print(os.path.realpath(shutil.which("tailcat")))')" "$TC/tailcat"
+  curl -fsSL -o "$TC/LICENSE" https://raw.githubusercontent.com/tailscale/tailcat/v$TCV/LICENSE
+else
+  echo "WARNING: neither Go nor tailcat is available; the cross-network connection will be unavailable" >&2
+fi
 # ---- DroidBridge.app ----
 APP="$OUT/DroidBridge.app"
 rm -rf "$APP"
@@ -25,6 +41,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/droidbridge-desktop" "$APP/Contents/MacOS/DroidBridge"
 cp "$TMP/icons/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp -R "$TMP/platform-tools" "$APP/Contents/Resources/platform-tools"
+[ -d "$TC" ] && cp -R "$TC" "$APP/Contents/Resources/tailcat"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -53,6 +70,7 @@ SRV="$TMP/droidbridge-server-$VERSION-macos-universal"
 mkdir -p "$SRV"
 cp "$BIN/droidbridge" "$SRV/droidbridge"
 cp -R "$TMP/platform-tools" "$SRV/platform-tools"
+[ -d "$TC" ] && cp -R "$TC" "$SRV/tailcat"
 cp README.md LICENSE "$SRV/"
 cp third_party/scrcpy-LICENSE "$SRV/scrcpy-LICENSE.txt"
 cp third_party/hosscrcpy/LICENSE "$SRV/hosscrcpy-LICENSE.txt"

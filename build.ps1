@@ -19,6 +19,8 @@ Get-ChildItem $dist | Where-Object { $_.Name -ne 'data' } | Remove-Item -Recurse
 Copy-Item target\release\droidbridge-desktop.exe (Join-Path $dist 'DroidBridge.exe')
 Copy-Item target\release\droidbridge.exe (Join-Path $dist 'droidbridge-server.exe')
 Copy-Item third_party\platform-tools (Join-Path $dist 'platform-tools') -Recurse
+# tailcat（跨网络连接，实验性）：没有下载时跳过，界面里会提示找不到
+if (Test-Path third_party	ailcat	ailcat.exe) { Copy-Item third_party	ailcat (Join-Path $dist 'tailcat') -Recurse }
 Copy-Item start-server.bat, README.md, LICENSE $dist
 Copy-Item third_party\scrcpy-LICENSE (Join-Path $dist 'scrcpy-LICENSE.txt')
 Copy-Item third_party\hosscrcpy\LICENSE (Join-Path $dist 'hosscrcpy-LICENSE.txt')

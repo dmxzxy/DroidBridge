@@ -7,3 +7,4 @@ tmp_*
 /docs/check-*.png
 *.pem
 peers.json
+/third_party/tailcat/

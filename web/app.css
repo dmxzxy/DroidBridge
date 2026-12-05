@@ -65,7 +65,8 @@ button.logo.side-tog:hover .tog{opacity:1}
 .side-peek:hover{width:18px;color:var(--accent)}
 body.side-collapsed:not(.has-tb) .side-peek{display:grid}
 @media (max-width:720px){.side-peek{display:none !important}}
-.dev .meta-tag{flex:none;font:10px Consolas,"SF Mono",monospace;color:var(--faint);padding:1px 5px;border-radius:4px;background:var(--hover)}
+.dev .meta-tag,.host .meta-tag{flex:none;font:10px Consolas,"SF Mono",monospace;color:var(--faint);padding:1px 5px;border-radius:4px;background:var(--hover)}
+.host .meta-tag{margin-left:6px;color:var(--warn)}
 .brand{display:flex;align-items:center;gap:8px;height:52px;padding:0 10px 0 16px;font-weight:600;font-size:14px}
 .brand .logo{color:var(--accent)}
 .brand .logo svg{width:18px;height:18px}

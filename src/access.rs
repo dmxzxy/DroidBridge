@@ -141,6 +141,10 @@ pub struct Access {
     settings_path: PathBuf,
     /// 是否让局域网内其他电脑发现本机
     pub discoverable: AtomicBool,
+    /// 跨网络连接（实验性）：用附带的 tailcat 把本机发布到其他网络
+    pub cross_network: AtomicBool,
+    /// 跨网络连接只允许这些电脑（公钥）连入；为空时不限制（仍需通过本机的授权检查）
+    link_allow: Mutex<Vec<String>>,
     /// 局域网访问模式（界面设置）
     mode: Mutex<Mode>,
     /// 一次性邀请码
@@ -210,6 +214,8 @@ impl Access {
         let settings: serde_json::Value = std::fs::read(&settings_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let discoverable = settings.get("discoverable").and_then(|d| d.as_bool()).unwrap_or(true);
         let open = settings.get("open").and_then(|d| d.as_bool()).unwrap_or(false);
+        let cross_network = settings.get("cross_network").and_then(|d| d.as_bool()).unwrap_or(false);
+        let link_allow: Vec<String> = settings.get("link_allow").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
         // 旧版本的 access.json 只有 open 开关：打开即“局域网开放”，否则“需要批准”
         let mode = settings
             .get("mode")
@@ -233,6 +239,8 @@ impl Access {
             outgoing: Mutex::new(HashMap::new()),
             allow_hosts: allow_hosts.into_iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(),
             discoverable: AtomicBool::new(discoverable),
+            cross_network: AtomicBool::new(cross_network),
+            link_allow: Mutex::new(link_allow),
             mode: Mutex::new(mode),
             invites: Mutex::new(Vec::new()),
             blocked: Mutex::new(HashMap::new()),
@@ -247,6 +255,26 @@ impl Access {
 
     pub fn set_discoverable(&self, on: bool) -> Result<(), String> {
         self.discoverable.store(on, Ordering::Relaxed);
+        self.save_settings()
+    }
+
+    /// 是否打开了跨网络连接（实验性）
+    pub fn cross_network(&self) -> bool {
+        self.cross_network.load(Ordering::Relaxed)
+    }
+
+    pub fn set_cross_network(&self, on: bool) -> Result<(), String> {
+        self.cross_network.store(on, Ordering::Relaxed);
+        self.save_settings()
+    }
+
+    /// 跨网络连接允许连入的电脑公钥
+    pub fn link_allow(&self) -> Vec<String> {
+        self.link_allow.lock().unwrap().clone()
+    }
+
+    pub fn set_link_allow(&self, keys: Vec<String>) -> Result<(), String> {
+        *self.link_allow.lock().unwrap() = keys.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
         self.save_settings()
     }
 
@@ -271,7 +299,7 @@ impl Access {
 
     /// 写入设置；同时写旧的 open 开关，旧版本读到时行为不变
     fn save_settings(&self) -> Result<(), String> {
-        let v = serde_json::json!({ "discoverable": self.is_discoverable(), "open": self.is_open(), "mode": self.mode().as_str() });
+        let v = serde_json::json!({ "discoverable": self.is_discoverable(), "open": self.is_open(), "mode": self.mode().as_str(), "cross_network": self.cross_network(), "link_allow": self.link_allow() });
         let data = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
         std::fs::write(&self.settings_path, data).map_err(|e| e.to_string())
     }

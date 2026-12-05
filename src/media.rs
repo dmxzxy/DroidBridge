@@ -112,25 +112,39 @@ fn settings_path(st: &AppState) -> PathBuf {
     st.cfg.data_dir.join("settings.json")
 }
 
-pub async fn load_settings(st: &AppState) -> Settings {
+/// settings.json 的完整内容（读不到或格式错误时为空对象）；其他键原样保留
+async fn load_settings_raw(st: &AppState) -> serde_json::Map<String, serde_json::Value> {
     let p = settings_path(st);
     let raw = tokio::fs::read(&p).await.ok();
-    let v = raw.as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
-    let media_dir = v.as_ref().and_then(|v| v.get("media_dir")).and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from);
-    let hdc = v.as_ref().and_then(|v| v.get("hdc")).and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    raw.as_deref()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+async fn save_settings_raw(st: &AppState, v: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let p = settings_path(st);
+    if let Some(dir) = p.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    let data = serde_json::to_vec_pretty(&serde_json::Value::Object(v)).map_err(|e| e.to_string())?;
+    tokio::fs::write(&p, data).await.map_err(|e| e.to_string())
+}
+
+pub async fn load_settings(st: &AppState) -> Settings {
+    let v = load_settings_raw(st).await;
+    let media_dir = v.get("media_dir").and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let hdc = v.get("hdc").and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
     Settings { media_dir, hdc }
 }
 
 /// 保存设置；`keep_hdc` 为 true 时保留原来的 hdc 路径
 async fn save_settings(st: &AppState, media_dir: PathBuf, hdc: Option<String>, keep_hdc: bool) -> Result<(), String> {
-    let p = settings_path(st);
-    if let Some(dir) = p.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
-    }
-    let hdc = if keep_hdc { load_settings(st).await.hdc } else { hdc };
-    let v = serde_json::json!({ "media_dir": media_dir.to_string_lossy(), "hdc": hdc });
-    let data = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
-    tokio::fs::write(&p, data).await.map_err(|e| e.to_string())
+    let mut v = load_settings_raw(st).await;
+    let hdc = if keep_hdc { v.get("hdc").and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(str::to_string) } else { hdc };
+    v.insert("media_dir".into(), serde_json::json!(media_dir.to_string_lossy()));
+    v.insert("hdc".into(), serde_json::json!(hdc));
+    save_settings_raw(st, v).await
 }
 
 /// 解析安全的文件名（校验目录穿越），并返回其在媒体目录中的绝对路径。
@@ -855,6 +869,7 @@ mod tests {
             plugins: crate::plugins::Plugins::new(dir),
             mirrors: crate::scrcpy::Mirrors::default(),
             logs: crate::logcat::Hub::default(),
+            links: std::sync::Arc::new(crate::link::Manager::new(std::sync::Arc::new(crate::link::Tailcat::default()))),
             cfg,
         })
     }

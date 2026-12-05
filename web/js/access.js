@@ -426,5 +426,64 @@ function securityGroup(group, row) {
   if (ME && !ME.manage) return null;
   return group(t('安全'),
     ...accessRows(row, null),
+    ...linkRows(row),
     row(t('已授权的电脑和浏览器'), h('button', { class: 'btn sm', type: 'button', onclick: () => clientsDialog(null) }, t('管理…'))));
+}
+
+// ---------------- 跨网络连接（实验性） ----------------
+/** 本机发布：开关、地址（复制 / 二维码）、状态 */
+function linkRows(row) {
+  let st = null;
+  const sw = h('input', { type: 'checkbox', 'aria-label': t('跨网络连接（实验性）') });
+  const swEl = h('label', { class: 'switch', title: t('通过 Tailscale 的公共中继让其他网络里的电脑连接本机。') }, sw, h('i'));
+  const addrEl = h('span', { class: 'v mono', style: 'max-width:44%' }, '…');
+  const copyBtn = ib('copy', t('复制'), () => st && st.publish.address && copyText(st.publish.address));
+  const qrBtn = h('button', { class: 'btn sm', type: 'button', onclick: () => st && linkQrDialog(st.publish.address, st.svg) }, t('二维码'));
+  const addrRow = row(t('地址'), addrEl, copyBtn, qrBtn);
+  const stateEl = h('small', {});
+  const retryBtn = h('button', { class: 'linkbtn', type: 'button', onclick: async () => {
+    try { await api('/api/link/restart', { method: 'POST', body: '{}' }); } catch (e) { toast(e.message, { kind: 'bad', ms: 6000 }); }
+    load();
+  } }, t('重试'));
+  const stateRow = row(stateEl, retryBtn);
+  const hint = h('div', { class: 'hint', style: 'padding:0 12px 8px;font-size:11px;color:var(--faint)' },
+    t('地址相当于钥匙，只能交给信任的人；关闭开关后立即失效。依赖 Tailscale 的公共中继（海外），可能较慢。'));
+  function show(a) {
+    st = a;
+    swEl.dataset.loaded = '1';
+    sw.checked = !!a.enabled;
+    sw.disabled = !a.available && !a.enabled;
+    swEl.title = a.available ? t('通过 Tailscale 的公共中继让其他网络里的电脑连接本机。') : t('没有找到 tailcat，无法使用');
+    const p = a.publish || {};
+    const running = a.enabled && p.state === 'running' && p.address;
+    addrRow.hidden = !running;
+    hint.hidden = !a.enabled;
+    stateRow.hidden = !(a.enabled && !running);
+    if (running) { addrEl.textContent = p.address; addrEl.title = p.address; }
+    else if (a.enabled) {
+      stateEl.textContent = p.state === 'starting' ? t('正在启动…') : (p.error || t('跨网络连接已断开'));
+      stateEl.style.color = p.state === 'starting' ? '' : 'var(--bad)';
+      retryBtn.hidden = p.state === 'starting';
+    }
+  }
+  async function load() { try { show(await api('/api/link')); } catch {} }
+  sw.onchange = async () => {
+    sw.disabled = true;
+    try { await api('/api/link', { method: 'PUT', body: JSON.stringify({ enabled: sw.checked }) }); }
+    catch (e) { toast(e.message, { kind: 'bad', ms: 8000 }); }
+    await load();
+  };
+  load();
+  return [row(t('跨网络连接（实验性）'), swEl), addrRow, stateRow, hint];
+}
+
+/** 跨网络地址的二维码：扫出来是地址文本，粘贴到另一台电脑的“添加远程电脑”里 */
+function linkQrDialog(address, svgText) {
+  const dlg = dialog({
+    title: t('跨网络地址'),
+    body: [h('div', { class: 'qrbox', html: svgText || '' }),
+      h('div', { class: 'hint', style: 'text-align:center' }, t('只能交给信任的人。关闭开关后这个地址立即失效。'))],
+    actions: [h('button', { class: 'btn', type: 'button', onclick: () => copyText(address) }, t('复制')),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => dlg.close() }, t('完成'))],
+  });
 }

@@ -72,6 +72,7 @@ const SOURCES: &[(&str, &[u8])] = &[
     src!("src/wireless.rs"),
     src!("src/i18n.rs"),
     src!("src/icon.rs"),
+    src!("src/link.rs"),
     src!("src/logcat.rs"),
     src!("src/media.rs"),
     src!("src/peers.rs"),
@@ -441,7 +442,7 @@ async fn install(ctx: &Ctx, req: &InstallReq, addr: &str) -> Result<serde_json::
     let dir = format!("{home}/.droidbridge");
 
     // 已在运行相同版本时跳过安装
-    let probe_peer = peers::Peer { id: String::new(), name: String::new(), addr: addr.to_string(), token: token.clone(), ssh: None };
+    let probe_peer = peers::Peer { id: String::new(), name: String::new(), addr: addr.to_string(), token: token.clone(), ssh: None, link: None };
     let same = match peers::get_json(&probe_peer, "/api/info").await {
         Ok(v) => v.get("build").and_then(|b| b.as_str()) == Some(build_id()),
         Err(_) => false,

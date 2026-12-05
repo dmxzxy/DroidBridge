@@ -17,6 +17,17 @@
   const PAIR = [{ id: 'r1', name: 'QA-Phone', ip: '192.168.1.77', code: '314159', age: 3, expires: 177 }];
   window.__access = ACCESS;
   window.__clients = CLIENTS;
+  // 跨网络连接：?link=off 没有可执行文件；?link=down 模拟进程意外退出
+  // 这段在页面脚本之前运行，LANG 还不存在：按 ?lang= 和浏览器语言判断英文
+  const EN = !/^zh/i.test(QS.get('lang') || navigator.language || 'en');
+  const LINK = { enabled: QS.get('link') === 'down', available: QS.get('link') !== 'off', kind: 'tailcat', allow: [],
+    client_key: 'nodekey:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    publish: QS.get('link') === 'down' ? { state: 'failed', address: '', error: EN ? 'tailcat exited unexpectedly; the address no longer works' : 'tailcat 已意外退出，地址失效' } : { state: 'failed', address: '', error: null }, svg: null };
+  window.__link = LINK;
+  if (QS.get('link') === 'relay') PEERS.push({ id: 'pL', name: 'Far-PC', addr: '127.0.0.1:52341', has_token: false,
+    link: { kind: 'tailcat', state: 'running', error: null, path: 'relay', address: 'tcMOCK_ADDRESS_000000000000000000000000000000000000000000' } });
+  if (QS.get('link') === 'down') PEERS.push({ id: 'pL', name: 'Far-PC', addr: '127.0.0.1:52341', has_token: false,
+    link: { kind: 'tailcat', state: 'failed', error: EN ? 'The cross-network connection closed' : '跨网络连接已断开', address: 'tcMOCK_ADDRESS_000000000000000000000000000000000000000000' } });
   const d = (serial, state, model) => ({ serial, state, model, product: '', device: '', transport_id: '1', wireless: serial.includes(':'), uid: serial });
   const DEV = {
     local: [d('R5CT20ABCDE', 'device', 'SM S9180'), d('7HX5T19B28', 'unauthorized', '')],
@@ -51,7 +62,7 @@
     const u = new URL(url, 'http://x');
     const post = typeof opts?.body === 'string' ? JSON.parse(opts.body) : {};
     if (u.pathname === '/api/info') return json(INFO);
-    if (u.pathname === '/api/peers') return json(PEERS);
+    if (u.pathname === '/api/peers' && !(opts && opts.method === 'POST' && post.link)) return json(PEERS);
     if (u.pathname === '/api/node') return json(u.searchParams.get('peer') === 'pB' ? { version: '0.0.9', build: 'old', os: 'macos' } : INFO);
     if (u.pathname === '/api/discovered') return json({ enabled: true, list: [{ name: 'QA-Bench-04', addr: '192.168.1.44:8730', auth: false, version: '0.2.0', os: 'windows' }] });
     if (u.pathname === '/api/adb/qr') return json({ job: 'q1', name: 'DroidBridge-demo', svg: fakeQr() });
@@ -109,6 +120,37 @@
       asset: 'DroidBridge-0.8.0-windows-x64.zip', page: 'https://github.com/dmxzxy/DroidBridge/releases/tag/v0.8.0',
       download: 'https://github.com/dmxzxy/DroidBridge/releases/download/v0.8.0/DroidBridge-0.8.0-windows-x64.zip' });
     if (u.pathname === '/api/settings') return json({ media_dir: 'C:\\DroidBridge\\data\\media' });
+    // ---- 跨网络连接（界面测试用）：?link=off 模拟没有 tailcat ----
+    if (u.pathname === '/api/link') {
+      if (opts && opts.method === 'PUT') {
+        if (post.allow) { LINK.allow = post.allow; (window.__linkAllow = window.__linkAllow || []).push(post.allow); }
+        (window.__linkPuts = window.__linkPuts || []).push(post.enabled);
+        LINK.enabled = !!post.enabled;
+        LINK.publish = post.enabled ? { state: 'running', address: 'tcMOCK_ADDRESS_000000000000000000000000000000000000000000', error: null } : { state: 'failed', address: '', error: null };
+        LINK.svg = post.enabled ? fakeQr() : null;
+      }
+      return json(LINK);
+    }
+    if (u.pathname === '/api/link/restart') {
+      (window.__linkRestarts = window.__linkRestarts || 0);
+      window.__linkRestarts++;
+      LINK.publish = { state: 'running', address: 'tcMOCK_ADDRESS_000000000000000000000000000000000000000000', error: null };
+      LINK.svg = fakeQr();
+      return json({ ok: true });
+    }
+    // 用跨网络地址添加远程电脑：?link=pair 模拟对方需要批准
+    if (u.pathname === '/api/peers' && opts && opts.method === 'POST' && post.link) {
+      (window.__linkAdds = window.__linkAdds || []).push(post);
+      const peer = { id: 'pL', name: post.name || 'Far-PC', addr: '127.0.0.1:52341', has_token: false, link: { kind: 'tailcat', state: 'running', error: null, address: post.link } };
+      PEERS.push(peer);
+      return json({ id: peer.id, name: peer.name, addr: peer.addr, need_pair: QS.get('link') === 'pair' });
+    }
+    if (/^\/api\/peers\/[^/]+\/link\/retry$/.test(u.pathname)) {
+      window.__linkRetries = (window.__linkRetries || 0) + 1;
+      const p = PEERS.find(x => x.id === u.pathname.split('/')[3]);
+      if (p) p.link = Object.assign({ kind: 'tailcat', error: null, address: null }, p.link, { state: 'running', error: null });
+      return json({ ok: true });
+    }
     // ---- 访问控制（界面测试用） ----
     if (u.pathname === '/api/me') return json(ME_INFO);
     if (u.pathname === '/api/access') {
@@ -217,7 +259,7 @@
     pB: [{ serial: '2A281FDH3000XY', viewers: ['小王'], controller: null }],
   };
   class FakeWS {
-    constructor(url) { this.readyState = 0; this.isLog = url.includes('/ws/logcat'); this.isPerf = url.includes('/ws/perf'); if (this.isPerf) { this.readyState = 1; const hist = () => { for (let i = 0; i < 30; i++) this.emit(perfSample()); }; setTimeout(hist, 50); this.timer = setInterval(() => this.emit(perfSample()), 1000); return; } const p = new URLSearchParams(url.split('?')[1] || ''); this.serial = p.get('serial'); this.isV2 = p.get('v') === '2'; setTimeout(() => this.isLog ? this.startLog() : this.start(), 50); }
+    constructor(url) { this.url = url; this.readyState = 0; this.isLog = url.includes('/ws/logcat'); this.isPerf = url.includes('/ws/perf'); if (this.isPerf) { this.readyState = 1; const hist = () => { for (let i = 0; i < 30; i++) this.emit(perfSample()); }; setTimeout(hist, 50); this.timer = setInterval(() => this.emit(perfSample()), 1000); return; } const p = new URLSearchParams(url.split('?')[1] || ''); this.serial = p.get('serial'); this.isV2 = p.get('v') === '2'; setTimeout(() => this.isLog ? this.startLog() : this.start(), 50); }
     startLog() {
       this.readyState = 1;
       if (!this.isV2) {
