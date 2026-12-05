@@ -156,6 +156,7 @@ impl Proc {
         cmd.creation_flags(0x0800_0000);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         unsafe {
+            use std::os::unix::process::CommandExt;
             // 父进程不在时让内核结束它（DroidBridge 被强制结束时也不留下子进程）
             cmd.as_std_mut().pre_exec(|| {
                 unsafe extern "C" {
