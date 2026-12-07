@@ -1,0 +1,75 @@
+/* iOS 投屏：侧栏分区（#iosLists）与投屏面板（.ios-stage）
+   由 index.html 通过 <link rel="stylesheet" href="ios.css"> 加载。
+   只补齐 app.css 没有的部分；面板内部复用 .vhead / .overlay / .ctlbar / .screen / .vtools。 */
+
+/* ---------------- 侧栏 iOS 分区 ---------------- */
+/* 与 #lists（Android 设备）是兄弟节点：#lists 占满剩余高度，iOS 分区自己限高滚动 */
+#iosLists{flex:none;max-height:46%;overflow:auto;margin-top:2px;padding:0 8px 12px;border-top:1px solid var(--line)}
+#iosLists:empty{display:none}
+
+.ios-dev .ico{flex:none;display:grid;place-items:center;width:22px;height:22px;border-radius:6px;background:var(--hover);color:var(--sub)}
+.ios-dev .ico svg{width:14px;height:14px}
+.ios-dev .st{flex:none;font-size:11px;color:var(--faint)}
+.ios-dev.na .st{color:var(--warn)}
+
+/* 组件缺失提示 + 安装按钮 */
+.ios-setup{display:grid;gap:6px;padding:4px 8px 8px;font-size:12px}
+.ios-setup-t{color:var(--faint);line-height:1.5}
+.ios-setup .linkbtn{justify-self:start;font-size:12px}
+
+/* 读取失败：错误原文 + 重试 */
+.ios-err{display:flex;align-items:baseline;gap:6px;font-size:12px;word-break:break-word}
+.ios-err>span{min-width:0}
+
+/* ---------------- 投屏面板 ---------------- */
+.ios-stage{position:relative;width:320px;max-width:100%;display:flex;flex-direction:column;
+  background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;outline:none}
+.ios-stage .vhead{flex:none}
+.ios-stage .vhead .name{flex:none;max-width:45%}
+.ios-body{display:flex;flex:1;min-height:0;min-width:0}
+.ios-main{display:flex;flex:1;min-width:0;min-height:0}
+.ios-col{flex:1;min-width:0;display:flex;flex-direction:column}
+
+.ios-stage .screen{position:relative;display:flex;align-items:center;justify-content:center;
+  min-height:160px;padding:0;background:#000;overflow:hidden}
+.ios-stage .screen canvas{display:block;width:auto;height:auto;max-width:100%;max-height:none;background:#000;
+  touch-action:none;outline:none;cursor:default;user-select:none;-webkit-user-select:none}
+.ios-stage .ctlbar{z-index:3}
+.ios-stage .overlay .ovtext{white-space:pre-line;line-height:1.6}
+.ios-stage .vtools .ib{width:32px;height:30px}
+
+/* 日志面板：停靠在画面右侧（和安卓的 logcat 面板一样），窄屏落到下面 */
+.ios-stage .lpanel{position:static;inset:auto;flex:none;width:520px;min-width:260px;height:auto;
+  border-left:1px solid var(--line)}
+.ios-stage .lpanel .lbody{font-size:11px}
+/* 应用筛选行：下拉框 + ⊙ 跟随当前前台应用 */
+.ios-stage .lbar-app{display:flex;gap:6px;align-items:center}
+.ios-stage .lbar-app .select{flex:1;min-width:0}
+.ios-stage .lbar-app .ib{width:28px;height:28px;flex:none;border-radius:7px}
+.ios-stage .lbar-app .ib.on{background:var(--hover);color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
+.ios-stage.with-log .vtools{overflow:auto}
+@media (max-width:720px){
+  .ios-body{flex-direction:column}
+  .ios-stage .lpanel{width:auto;height:44%;min-height:150px;border-left:0;border-top:1px solid var(--line)}
+}
+
+/* 全屏：只有画面 */
+.ios-stage:fullscreen{width:100vw!important;border:0;border-radius:0;background:#000}
+.ios-stage:fullscreen .vhead,
+.ios-stage:fullscreen .vtools,
+.ios-stage:fullscreen .lpanel{display:none}
+.ios-stage:fullscreen .ios-body,
+.ios-stage:fullscreen .ios-main,
+.ios-stage:fullscreen .ios-col,
+.ios-stage:fullscreen .screen{flex:1;min-height:0;min-width:0}
+.ios-stage:fullscreen .screen canvas{width:auto;height:100%;max-width:100%;max-height:100%}
+
+/* 帮助窗口 */
+.ios-help{display:grid;gap:8px;font-size:12px;color:var(--sub);line-height:1.6}
+.ios-help-l{padding-left:2px}
+
+/* 窄屏：面板铺满，工具条横过来放不下就让它继续竖着贴右边 */
+@media (max-width:720px){
+  .ios-stage{width:100%!important}
+  .ios-stage .vhead .name{max-width:none}
+}

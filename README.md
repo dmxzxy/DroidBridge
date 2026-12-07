@@ -7,6 +7,7 @@ See and control Android devices from your computer — not only the ones plugged
 ![DroidBridge](docs/screenshots/en/1-desktop-dark.png)
 
 - **Mirror & control** — low-latency hardware-encoded mirroring powered by [scrcpy](https://github.com/Genymobile/scrcpy); touch, multi-touch, scroll, keyboard, clipboard, screenshots, screen recording
+- **iPhone / iPad** — the same window also mirrors and controls iOS 17.4+ devices (USB or Wi-Fi), through a separate sidecar process; the iOS stack shares nothing with the Android one ([docs/ios/DESIGN.md](docs/ios/DESIGN.md))
 - **Many computers, one view** — run DroidBridge on every computer with phones attached; computers on the same LAN are discovered automatically and added with one click
 - **Wireless adb** — pair with a QR code or pairing code (Android 11+), connect by IP, or switch a USB device to Wi-Fi
 - **Auto-reconnect** — after a cable is re-plugged, the device reboots or Wi-Fi drops, mirroring resumes by itself (and falls back to USB / Wi-Fi if the same phone is reachable another way)
@@ -100,6 +101,20 @@ Click the Wi-Fi icon next to **This computer** (or **Connect device wirelessly�
 - For a USB device, **…** → **Switch to wireless** runs `adb tcpip 5555` and connects; then you can unplug it
 
 Wireless addresses are remembered and reconnected in the background; paired devices advertised over mDNS are reconnected too.
+
+### iOS devices
+
+iPhone and iPad support is a **separate subsystem** (`src/ios/` in Rust plus a Python sidecar), so it can be used alongside Android devices on the same computer.
+
+1. **Requirements**: iOS / iPadOS 17.4 or later, **Developer Mode** on the phone (Settings → Privacy & Security → Developer Mode), the phone unlocked and trusting this computer, and Apple's USB service — install *Apple Devices* (or iTunes) on Windows, or `usbmuxd` on Linux. macOS has it built in.
+2. **One-time setup**: open the iOS section in the sidebar and click **Install iOS components**. DroidBridge creates a Python environment in `<data>/ios/venv` and installs `pymobiledevice3`. A Python 3.10+ must be present — on Windows install it from python.org, or point at an existing interpreter with `DROIDBRIDGE_IOS_PYTHON`.
+   **Windows also needs an HEVC decoder**: the iPhone streams HEVC and Chromium (including WebView2) decodes it through the system. Install *HEVC Video Extensions* from the Microsoft Store — when it is missing the app says so and offers a shortcut to the Store.
+3. **Use it**: click an iPhone in the sidebar. Tap, drag, type, and use the side toolbar for Home, lock, volume, mute, Siri and rotate. Drag up from the bottom edge to go Home; pause before releasing for the app switcher. Screenshots and recordings land in the same gallery. The **Logs** button opens the device's live syslog docked to the right, with the same filter / pause / clear / save controls as the Android log panel; the ⊙ button follows the foreground app (and the drop-down filters to any installed app), so you can see just one app's output.
+4. **Wireless**: connect the cable once, then use the Wi-Fi button in the iPhone's menu to write the pairing record; afterwards the phone can be mirrored over the network.
+
+The desktop app opens its window **with Chrome / Edge in app mode** (no address bar), because the built-in WebView2 cannot decode HEVC — the iPhone's video is HEVC. If no Chrome or Edge is installed it falls back to the WebView2 window; run with `--webview` to force that window (it has the tray icon, but iOS devices will show no picture).
+
+`pymobiledevice3`'s userspace tunnel is per process, so one iPhone at a time can be mirrored per computer; this does not affect Android devices or remote computers.
 
 ### Audio
 
@@ -301,6 +316,8 @@ src/wireless.rs     wireless adb: connect, pairing, QR pairing, background recon
 src/remote.rs       install over SSH to macOS / Linux
 src/i18n.rs         Chinese / English messages
 src/icon.rs         generated app icon
+src/ios/            iOS subsystem: sidecar supervision, sessions, routes, AI tools (independent of the Android path; see docs/ios/DESIGN.md)
+tools/ios/bridge.py iOS sidecar: pymobiledevice3 screen stream + HID input (embedded into the binary at build time)
 src/agent.rs         AI tools: screenshot, UI reading, input, apps (used by the MCP server)
 src/mcp.rs           MCP server (/mcp): tool list, device routing, remote forwarding
 web/index.html      page markup; loads app.css and js/*.js in order
@@ -375,7 +392,7 @@ Binary messages on `/ws/stream` are `[flags u8][pts u64 BE][H.264 Annex-B]` (fla
 - Crash / ANR capture
 - AI: record actions as replayable scripts, wait for elements, run on many devices in parallel
 - Performance recording and export
-- iOS devices (via WebDriverAgent)
+- iOS: audio forwarding, files and apps, and AI screen reading (an element tree needs WebDriverAgent)
 
 ## Acknowledgements
 

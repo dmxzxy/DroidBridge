@@ -25,6 +25,7 @@ for (const r of refs) {
 // 样式表的花括号必须配对：多出或缺少一个，后面整条规则都会被丢掉（比如全局的 box-sizing），界面就错位了
 const cssFiles = [
   'web/app.css',
+  'web/ios.css',
   ...fs.readdirSync(path.join(root, 'src/builtin')).flatMap((d) => {
     const dir = path.join(root, 'src/builtin', d, 'web');
     return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.css')).map((f) => `src/builtin/${d}/web/${f}`) : [];

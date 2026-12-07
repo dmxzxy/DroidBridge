@@ -7,6 +7,7 @@
 ![DroidBridge](docs/screenshots/zh/1-desktop-dark.png)
 
 - **投屏与操作**：基于 [scrcpy](https://github.com/Genymobile/scrcpy) 的设备端硬件编码，低延迟；支持点击、多指触控、滚轮、键盘、剪贴板、截图、录屏
+- **iPhone / iPad**：同一个窗口也能投屏并控制 iOS 17.4+ 设备（USB 或 Wi-Fi），走独立的边车进程；iOS 链路与安卓链路互不依赖（[docs/ios/DESIGN.md](docs/ios/DESIGN.md)）
 - **多电脑统一管理**：每台插着手机的电脑运行一个 DroidBridge；同一局域网内的电脑会被自动发现，点一下即可添加
 - **无线 adb**：扫码或配对码配对（Android 11+）、按 IP 连接，或把 USB 设备切换为无线
 - **断线自动重连**：重新插拔、手机重启或 Wi-Fi 断开后自动恢复投屏；同一台手机另有 USB / 无线连接时会自动切换过去
@@ -100,6 +101,20 @@
 - USB 设备可在 “…” 菜单选“切换为无线连接”，自动执行 `adb tcpip 5555` 并连接，之后可以拔掉数据线
 
 无线地址会被记住并在后台自动重连；通过 mDNS 公布的已配对设备也会自动重连。
+
+### iOS 设备
+
+iPhone / iPad 支持是一套**独立子系统**（Rust 侧的 `src/ios/` + 一个 Python 边车），可以和安卓设备在同一台电脑上同时使用。
+
+1. **前提**：iOS / iPadOS 17.4 及以上；手机上打开**开发者模式**（设置 → 隐私与安全性 → 开发者模式）；手机解锁并信任本机；装好 Apple 的 USB 服务——Windows 装 *Apple 设备*（或 iTunes），Linux 装 `usbmuxd`，macOS 自带。
+2. **首次准备**：展开侧栏的 iOS 分区，点**安装 iOS 组件**。DroidBridge 会在 `<data>/ios/venv` 建一个 Python 环境并安装 `pymobiledevice3`。需要本机有 Python 3.10+（Windows 可从 python.org 安装，或用环境变量 `DROIDBRIDGE_IOS_PYTHON` 指向已有的解释器）。
+   **Windows 还需要 HEVC 解码器**：iPhone 的画面是 HEVC，Chromium（含 WebView2）通过系统解码。请从 Microsoft Store 安装**“HEVC 视频扩展”**——缺少时程序会直接说明，并给出打开商店的按钮。
+3. **使用**：点侧栏里的 iPhone 即可投屏。点击、拖动、键盘输入，侧边工具条提供 Home、锁屏、音量、静音、Siri、旋转；从画面底边向上滑是 Home 手势，滑到顶端停顿再松手是多任务。截图与录屏会进同一个相册。**日志**按钮会把设备的实时 syslog 停靠在画面右侧，过滤 / 暂停 / 清空 / 保存与安卓的日志面板一致；⊙ 按钮跟随当前前台应用，下拉框可以直接只看某个已安装应用的输出。
+4. **无线**：先用数据线连接一次，在 iPhone 的菜单里点 Wi-Fi 配对写入配对记录，之后就能走局域网投屏。
+
+桌面版的窗口**用 Chrome / Edge 的 app 模式打开**（没有地址栏），因为内置的 WebView2 解不了 HEVC——iPhone 的画面就是 HEVC。机器上没有 Chrome / Edge 时退回 WebView2 窗口；加 `--webview` 可以强制用那个窗口（有托盘图标，但 iOS 设备会没有画面）。
+
+`pymobiledevice3` 的用户态隧道是**进程级**的，所以一台电脑同时只能投一台 iPhone；这不影响安卓设备，也不影响远程电脑。
 
 ### 声音
 
@@ -293,7 +308,7 @@ sh tools/package-linux.sh 0.2.0             # Linux
 - 崩溃 / ANR 捕获
 - AI：把操作录成可重复执行的脚本、等待元素出现、多设备并行执行
 - 性能数据记录与导出
-- iOS 设备（基于 WebDriverAgent）
+- iOS：声音转发、文件与应用管理、AI 读屏（元素树需要 WebDriverAgent）
 
 ## 致谢
 

@@ -117,12 +117,18 @@ fn with_device(tool: &Value) -> Value {
     t
 }
 
-/// 完整工具列表：内置工具 + 本机插件工具
+/// 完整工具列表：内置工具 + 本机插件工具 + iOS 工具
 async fn all_tools(st: &AppState) -> Value {
     let mut base = tools();
     let extra = plugin_tools(st);
     if let (Some(arr), true) = (base.as_array_mut(), !extra.is_empty()) {
         arr.extend(extra);
+    }
+    // iOS 工具（`ios_` 前缀，只在本机有 iOS 子系统时出现）
+    if crate::ios::get().is_some() {
+        if let Some(arr) = base.as_array_mut() {
+            arr.extend(crate::ios::agent::tools());
+        }
     }
     base
 }
@@ -225,6 +231,10 @@ async fn call(st: &AppState, name: &str, mut args: Value, manage: bool) -> Value
             Ok(content) => json!({"content": content}),
             Err(e) => err(e),
         };
+    }
+    // iOS 工具走 iOS 子系统（独立的设备空间，不影响上面的 Android 解析）
+    if crate::ios::agent::is_ios_tool(name) {
+        return crate::ios::agent::call(name, args).await;
     }
     if name == "list_devices" {
         let (list, errors) = all_devices(st).await;

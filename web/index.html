@@ -13,6 +13,7 @@
 })();
 </script>
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="ios.css">
 </head>
 <body>
 <header class="titlebar" id="titlebar" hidden></header>
@@ -27,6 +28,8 @@
   <div id="sideSearch" hidden></div>
   <div id="noticeSide"></div>
   <div class="lists" id="lists"></div>
+  <!-- iOS 分区：独立容器，renderSide() 只替换它自己的 #lists，不会碰这里 -->
+  <div class="lists ios-lists" id="iosLists"></div>
   <div class="side-foot" id="sideFoot"></div>
   <div class="side-resizer" id="sideResizer"></div>
 </aside>
@@ -56,6 +59,7 @@
 <script src="js/plugin-sources.js"></script>
 <script src="js/contextmenu.js"></script>
 <script src="js/access.js"></script>
+<script src="js/ios.js"></script>
 <!-- 初始化脚本（必须最后加载） -->
 <script>
 // ---------------- 初始化 ----------------

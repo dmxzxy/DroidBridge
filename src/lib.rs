@@ -11,6 +11,8 @@ pub mod control;
 pub mod discovery;
 pub mod files;
 pub mod icon;
+/// iOS 远程控制（独立子系统：与 Android 链路零耦合，见 docs/ios/DESIGN.md）
+pub mod ios;
 pub mod logcat;
 pub mod mcp;
 pub mod mdns;
@@ -66,6 +68,8 @@ pub(crate) const ASSETS: &[(&str, &str, &str)] = &[
     ("js/access.js", "text/javascript; charset=utf-8", include_str!("../web/js/access.js")),
     ("js/plugins.js", "text/javascript; charset=utf-8", include_str!("../web/js/plugins.js")),
     ("js/plugin-sources.js", "text/javascript; charset=utf-8", include_str!("../web/js/plugin-sources.js")),
+    ("js/ios.js", "text/javascript; charset=utf-8", include_str!("../web/js/ios.js")),
+    ("ios.css", "text/css; charset=utf-8", include_str!("../web/ios.css")),
 ];
 
 async fn asset_root(Path(file): Path<String>, headers: HeaderMap) -> Response {
@@ -156,6 +160,7 @@ const HELP_ZH: &str = "DroidBridge — 安卓设备投屏与远程操作
   --lang <zh|en>        界面与提示语言（默认跟随系统）
   --no-discovery        不参与局域网自动发现
   --no-plugins          安全模式：不加载任何插件
+  --webview             桌面版：用内置 WebView2 窗口（有托盘，但不支持 iOS 的 HEVC）
   -h, --help            显示帮助
 ";
 
@@ -176,6 +181,7 @@ Usage: droidbridge [options]
   --lang <zh|en>        UI and message language (default: system)
   --no-discovery        Do not take part in LAN discovery
   --no-plugins          Safe mode: load no plugins
+  --webview             Desktop: use the built-in WebView2 window (tray icon, but no iOS HEVC)
   -h, --help            Show help
 ";
 
@@ -378,6 +384,8 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
         cfg,
     });
     let app = router(state.clone());
+    // iOS 子系统：准备数据目录、写出边车脚本（不往 AppState 里加字段）
+    ios::init(&state);
     if state.cfg.discovery {
         tokio::spawn(discovery::run(state.clone(), port));
     }
@@ -538,6 +546,8 @@ fn router(state: Shared) -> Router {
         .route("/ws/plugins", get(plugins::plugins_ws))
         .route("/plugin-web/sdk.js", get(plugins::plugin_web_sdk))
         .route("/plugin-web/{id}/{*path}", get(plugins::plugin_web_file))
+        // iOS 子系统：合并进来（必须在 auth 之前，才能共用同一套鉴权）
+        .merge(ios::routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }

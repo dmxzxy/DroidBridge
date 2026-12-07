@@ -19,7 +19,11 @@ fn main() {
     if droidbridge::remote::askpass_hook() {
         return;
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // `--webview` 只影响窗口用哪个壳，不进入 Config 的解析
+    let force_webview = raw.iter().any(|a| a == "--webview")
+        || std::env::var("DROIDBRIDGE_WEBVIEW").map(|v| v == "1").unwrap_or(false);
+    let args: Vec<String> = raw.into_iter().filter(|a| a != "--webview").collect();
     let cfg = match Config::from_args(args.clone()) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(droidbridge::help().to_string()),
@@ -46,11 +50,108 @@ fn main() {
         tracing::error!("startup failed: {e}");
     }
 
+    // 有 Chrome / Edge 就用它的 app 窗口（和 Pane 同一套做法）：WebView2 解不了 iPhone 的
+    // HEVC，而 Chrome / Edge 可以。没有可用的浏览器时退回内置的 WebView2 窗口。
+    // `--webview`（或 DROIDBRIDGE_WEBVIEW=1）强制使用 WebView2（有托盘、自绘标题栏）。
+    if let (Ok(url), false) = (&target, force_webview) {
+        if let Some(browser) = find_chromium() {
+            let code = run_chrome_shell(&browser, url, &data_dir);
+            drop(rt);
+            std::process::exit(code);
+        }
+        tracing::warn!("no Chrome / Edge found; falling back to the built-in WebView2 window");
+    }
+
     if let Err(e) = run_window(target, &data_dir) {
         tracing::error!("cannot create window: {e}");
         eprintln!("{e}");
     }
     drop(rt);
+}
+
+/// 找 Chrome（其次 Edge）。
+fn find_chromium() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut cands = Vec::new();
+        for base in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            let Some(dir) = std::env::var_os(base) else { continue };
+            let dir = std::path::PathBuf::from(dir);
+            cands.push(dir.join(r"Google\Chrome\Application\chrome.exe"));
+            cands.push(dir.join(r"Microsoft\Edge\Application\msedge.exe"));
+        }
+        for c in cands {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ] {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        None
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let path = std::env::var_os("PATH")?;
+        for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"] {
+            for dir in std::env::split_paths(&path) {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 用 Chrome / Edge 的 `--app` 模式开一个没有地址栏的窗口，等它关掉再退出。
+///
+/// 好处：iOS 投屏的 HEVC 能解（WebView2 不能），界面和浏览器里完全一样。
+/// 代价：窗口是浏览器的，所以没有托盘图标，也没有自绘标题栏——需要这些就用 `--webview`。
+fn run_chrome_shell(browser: &std::path::Path, url: &str, data_dir: &std::path::Path) -> i32 {
+    let profile = data_dir.join("chrome-app");
+    let _ = std::fs::create_dir_all(&profile);
+    let mut cmd = std::process::Command::new(browser);
+    cmd.arg(format!("--app={url}"))
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--window-size=1280,880")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        // 面板里的网站和单独窗口里的同一网站共用登录状态
+        .arg("--disable-features=ThirdPartyStoragePartitioning,PartitionedCookies");
+    // 调试构建开一个 CDP 端口，方便排查（发布版不带）
+    if cfg!(debug_assertions) {
+        cmd.arg("--remote-debugging-port=9333");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    tracing::info!("opening {} --app={url}", browser.display());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let status = child.wait();
+            tracing::info!("browser window closed: {status:?}");
+            0
+        }
+        Err(e) => {
+            tracing::error!("cannot start {}: {e}", browser.display());
+            eprintln!("{}", tr!("无法启动浏览器：{e}", "Cannot start the browser: {e}", e = e));
+            1
+        }
+    }
 }
 
 /// 启动内置服务；端口被另一个 DroidBridge 占用时：它是桌面版就让它显示窗口（返回 None），
@@ -112,6 +213,8 @@ enum WinCmd {
     Tray(tray_icon::TrayIconEvent),
     /// 插件请求打开网页：应用内窗口，按 name 复用（关闭只是隐藏，再次打开立即显示）
     OpenWin { url: String, name: String, title: String },
+    /// iOS 投屏改用系统浏览器打开（WebView2 没有 HEVC 解码，Chrome / Edge 才有）
+    OpenIos { url: String },
     /// 网页请求选择文件夹（插件的 db.ui.pickDir）
     PickDir { id: u64, start: String, title: String },
     /// 选择结果回到事件循环：path 为 None 表示取消；ok 为假表示平台不支持
@@ -182,6 +285,13 @@ impl WinCmd {
             _ if s.starts_with("inapp:") => {
                 let v: Vec<String> = serde_json::from_str(&s["inapp:".len()..]).ok()?;
                 Self::InApp(v.iter().filter_map(|o| origin_of(o)).collect())
+            }
+            _ if s.starts_with("openios:") => {
+                let url = s["openios:".len()..].to_string();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return None;
+                }
+                Self::OpenIos { url }
             }
             _ if s.starts_with("openwin:") => {
                 let v: serde_json::Value = serde_json::from_str(&s["openwin:".len()..]).ok()?;
@@ -290,7 +400,7 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        builder.with_browser_accelerator_keys(false).with_additional_browser_args(BROWSER_ARGS)
+        builder.with_browser_accelerator_keys(false).with_additional_browser_args(&browser_args())
     };
     let builder = match &target {
         Ok(url) => builder.with_url(url.as_str()),
@@ -376,6 +486,7 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
             Event::UserEvent(WinCmd::InApp(list)) => {
                 *inapp.lock().unwrap() = list.into_iter().collect();
             }
+            Event::UserEvent(WinCmd::OpenIos { url }) => open_ios_browser(&url),
             Event::UserEvent(WinCmd::OpenWin { url, name, title }) => {
                 if let Some((w, wv, cur)) = subs.get_mut(&name) {
                     if *cur != url {
@@ -526,6 +637,20 @@ fn webview_bg(window: &tao::window::Window) -> (u8, u8, u8, u8) {
 #[cfg(windows)]
 const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ThirdPartyStoragePartitioning,PartitionedCookies";
 
+/// 在 `BROWSER_ARGS` 之上补两条：
+/// - `PlatformHEVCDecoderSupport`：iOS 投屏是 HEVC。WebView2 默认不开这个平台解码器开关，
+///   而同一台机器上的 Chrome / Edge 是开的——不开的话 `VideoDecoder.isConfigSupported`
+///   对 HEVC 一律返回 false，画面只有黑屏。
+/// - 调试构建额外开一个 CDP 端口，方便用 Chrome DevTools 连进 WebView2 排查（发布版不带）。
+#[cfg(windows)]
+fn browser_args() -> String {
+    let mut s = format!("{BROWSER_ARGS} --enable-features=PlatformHEVCDecoderSupport");
+    if cfg!(debug_assertions) {
+        s.push_str(" --remote-debugging-port=9333");
+    }
+    s
+}
+
 /// `scheme://host[:port]`（小写）；不是 http(s) 返回 None
 fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
@@ -578,7 +703,7 @@ fn open_sub_window(
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        builder.with_additional_browser_args(BROWSER_ARGS)
+        builder.with_additional_browser_args(&browser_args())
     };
     #[cfg(target_os = "linux")]
     let webview = {
@@ -681,6 +806,28 @@ fn pick_folder(_owner: isize, start: &str, title: &str) -> Result<Option<String>
     let out = cmd.output().map_err(|_| ())?;
     let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
     Ok(if out.status.success() && !p.is_empty() { Some(p) } else { None })
+}
+
+/// iOS 投屏的画面是 HEVC。Windows 上的 WebView2 解不了 HEVC（同一台机器的 Chrome 可以），
+/// 所以把 iOS 投屏交给真正的浏览器：按 Chrome → Edge → 系统默认浏览器的顺序打开。
+/// 服务端是同一个进程，因此浏览器里的会话和窗口里完全共享。
+fn open_ios_browser(url: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    if let Some(browser) = find_chromium() {
+        let mut cmd = std::process::Command::new(&browser);
+        cmd.arg(url);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if cmd.spawn().is_ok() {
+            return;
+        }
+    }
+    open_external(url);
 }
 
 fn open_external(url: &str) {
@@ -815,6 +962,12 @@ mod tests {
         assert!(WinCmd::parse(r#"openwin:{"url":"file:///c:/x"}"#).is_none());
         assert!(WinCmd::parse(r#"openwin:{"url":"javascript:alert(1)"}"#).is_none());
         assert!(WinCmd::parse("openwin:not json").is_none());
+        // iOS 交给浏览器：只接受 http(s)
+        match WinCmd::parse("openios:http://127.0.0.1:8730/#ios=local%7C0000") {
+            Some(WinCmd::OpenIos { url }) => assert!(url.contains("#ios=")),
+            other => panic!("{other:?}"),
+        }
+        assert!(WinCmd::parse("openios:file:///c:/x").is_none());
         match WinCmd::parse(r#"pickdir:{"id":3,"start":"D:/x","title":"T"}"#) {
             Some(WinCmd::PickDir { id, start, title }) => assert_eq!((id, start.as_str(), title.as_str()), (3, "D:/x", "T")),
             other => panic!("{other:?}"),
