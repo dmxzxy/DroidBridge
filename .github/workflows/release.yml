@@ -31,6 +31,9 @@ jobs:
           choco install innosetup --no-progress -y | Out-Null
           $v = '${{ github.ref_name }}'.TrimStart('v')
           ./tools/make-installer.ps1 -Version $v
+      - name: Check tailcat is packaged
+        shell: bash
+        run: sh tools/check-release.sh
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -46,6 +49,14 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      # tailcat 没有 macOS 预编译包，要用 Go 从源码构建；构建机自带的 Go 不在 PATH 里。版本要求来自 tailcat 的 go.mod
+      - name: Find the Go version tailcat needs
+        id: go
+        run: echo "version=$(tr -d '[:space:]' < third_party/tailcat-go-version.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
       - name: Build universal binaries
         run: |
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -58,7 +69,11 @@ jobs:
           done
           file target/universal/*
       - name: Package
+        env:
+          DROIDBRIDGE_REQUIRE_TAILCAT: "1"
         run: sh tools/package-mac.sh "${GITHUB_REF_NAME#v}" target/universal
+      - name: Check tailcat is packaged
+        run: sh tools/check-release.sh
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -85,6 +100,8 @@ jobs:
         run: cargo build --locked --release --features desktop
       - name: Package
         run: sh tools/package-linux.sh "${GITHUB_REF_NAME#v}" x86_64
+      - name: Check tailcat is packaged
+        run: sh tools/check-release.sh
       - uses: actions/upload-artifact@v4
         with:
           name: linux

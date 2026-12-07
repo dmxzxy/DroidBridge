@@ -1,0 +1,76 @@
+#!/bin/sh
+# 校验 dist/ 里的发布包都带有可执行的 tailcat（跨网络连接）：缺了就失败，避免再打出不带 tailcat 的包
+#   tools/check-release.sh [dist 目录，默认 dist]
+# Windows：DroidBridge-*-windows-*.zip 内 tailcat/tailcat.exe（zip 不保存可执行位，只查存在）
+# Linux：  droidbridge-*-linux-*.tar.gz 内 <顶层目录>/tailcat/tailcat
+# macOS：  DroidBridge-*-macos-*.zip 内 DroidBridge.app/Contents/Resources/tailcat/tailcat，
+#          droidbridge-server-*-macos-*.tar.gz 内 <顶层目录>/tailcat/tailcat
+set -eu
+DIST=${1:-dist}
+fail=0
+
+# 压缩包里是否有这个条目（zip 用 unzip，tar.gz 用 tar）
+has_entry() {
+  case $1 in
+    *.zip) unzip -Z1 "$1" | grep -qxF "$2" ;;
+    *) tar -tzf "$1" | grep -qxF "$2" ;;
+  esac
+}
+
+# 条目是否带可执行位（zip 用 external attributes，tar 用权限列）
+is_executable() {
+  case $1 in
+    *.zip) unzip -Z "$1" | awk -v e="$2" '$NF == e { print $1 }' | grep -q x ;;
+    *) tar -tzvf "$1" | awk -v e="$2" '$NF == e { print $1 }' | grep -q x ;;
+  esac
+}
+
+# check <压缩包> <条目> <是否检查可执行位>
+check() {
+  a=$1 e=$2 x=$3
+  if ! has_entry "$a" "$e"; then
+    echo "MISSING: $a -> $e" >&2; fail=1; return
+  fi
+  if [ "$x" = 1 ] && ! is_executable "$a" "$e"; then
+    echo "NOT EXECUTABLE: $a -> $e" >&2; fail=1; return
+  fi
+  echo "ok: $a -> $e"
+}
+
+# 对 dist/$1 匹配到的每个压缩包执行 check，条目为 <tar.gz 顶层目录>/$3；一个都没有算失败
+# tar.gz 的顶层目录名与包名不完全相同，所以从包里读
+check_tarballs() {
+  pattern=$1 what=$2 sub=$3
+  n=0
+  for archive in $DIST/$pattern; do
+    [ -f "$archive" ] || continue
+    n=$((n + 1))
+    top=$(tar -tzf "$archive" | head -n 1)
+    check "$archive" "${top%/}/$sub" 1
+  done
+  [ "$n" -gt 0 ] || { echo "MISSING: no $what in $DIST ($pattern)" >&2; fail=1; }
+}
+
+check_zips() {
+  pattern=$1 what=$2 sub=$3 x=$4
+  n=0
+  for archive in $DIST/$pattern; do
+    [ -f "$archive" ] || continue
+    n=$((n + 1))
+    check "$archive" "$sub" "$x"
+  done
+  [ "$n" -gt 0 ] || { echo "MISSING: no $what in $DIST ($pattern)" >&2; fail=1; }
+}
+
+case $(uname -s) in
+  Linux)
+    check_tarballs 'droidbridge-*-linux-*.tar.gz' 'Linux packages' 'tailcat/tailcat' ;;
+  Darwin)
+    check_zips 'DroidBridge-*-macos-*.zip' 'macOS app archives' 'DroidBridge.app/Contents/Resources/tailcat/tailcat' 1
+    check_tarballs 'droidbridge-server-*-macos-*.tar.gz' 'macOS server packages' 'tailcat/tailcat' ;;
+  *)
+    check_zips 'DroidBridge-*-windows-*.zip' 'Windows packages' 'tailcat/tailcat.exe' 0 ;;
+esac
+
+[ "$fail" = 0 ] || { echo "Release packages are missing tailcat" >&2; exit 1; }
+echo "All release packages contain tailcat"

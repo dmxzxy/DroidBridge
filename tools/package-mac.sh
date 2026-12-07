@@ -19,13 +19,21 @@ unzip -q "$TMP/pt.zip" -d "$TMP"
 cargo run -q --release --example icons -- "$TMP/icons"
 
 # tailcat（跨网络连接，实验性）：没有 macOS 预编译包，用 Go 从固定版本的源码构建（编译参数与官方发布相同，见 third_party/tailcat-gotags.txt）；
-# 没有 Go 时退回到 Homebrew 装的那个（brew install tailcat）；都没有就不附带
+# 没有 Go 时退回到 Homebrew 装的那个（brew install tailcat）；都没有就不附带（DROIDBRIDGE_REQUIRE_TAILCAT=1 时视为失败）
 TCV=$(sed 's/^v//' third_party/tailcat-version.txt)
+TCGOV=$(tr -d '[:space:]' < third_party/tailcat-go-version.txt)
 TC="$TMP/tailcat"
 if command -v go >/dev/null 2>&1; then
-  echo "Building tailcat v$TCV from source (universal)…"
+  # tailcat 的 go.mod 要求的 Go 版本：太旧的 Go 会直接拒绝编译，提前说明原因
+  TCHAVE=$(go env GOVERSION 2>/dev/null | sed 's/^go//; s/rc[0-9]*$//')
+  if [ -z "$TCHAVE" ] || ! printf '%s\n%s\n' "$TCGOV" "$TCHAVE" | awk -F. 'NR == 1 { for (i = 1; i <= 3; i++) r[i] = $i + 0; next } { for (i = 1; i <= 3; i++) { h = $i + 0; if (h > r[i]) { good = 1; exit } if (h < r[i]) exit } good = 1 } END { exit !good }'; then
+    echo "ERROR: building tailcat v$TCV needs Go $TCGOV or newer, found ${TCHAVE:-unknown}; install it (e.g. brew install go) or set DROIDBRIDGE_TAILCAT" >&2
+    exit 1
+  fi
+  echo "Building tailcat v$TCV from source (universal) with Go ${TCHAVE}…"
   mkdir -p "$TC"
-  TC_TAGS=$(sed -n s/^tagged=//p third_party/tailcat-gotags.txt)
+  # 文件头部的注释不是 UTF-8，BSD sed 在 UTF-8 locale 下会报 illegal byte sequence，按字节处理
+  TC_TAGS=$(LC_ALL=C sed -n 's/^tagged=//p' third_party/tailcat-gotags.txt)
   TC_MODCACHE=$(go env GOMODCACHE)
   for arch in arm64 amd64; do
     mkdir -p "$TMP/tc-$arch"
@@ -45,7 +53,20 @@ elif command -v tailcat >/dev/null 2>&1; then
   mkdir -p "$TC" && cp "$(python3 -c 'import os,shutil; print(os.path.realpath(shutil.which("tailcat")))')" "$TC/tailcat"
   curl -fsSL -o "$TC/LICENSE" https://raw.githubusercontent.com/tailscale/tailcat/v$TCV/LICENSE
 else
+  if [ "${DROIDBRIDGE_REQUIRE_TAILCAT:-}" = 1 ]; then
+    echo "ERROR: neither Go nor tailcat is available, so tailcat cannot be packaged; install Go $TCGOV or newer (https://go.dev/dl) or brew install tailcat" >&2
+    exit 1
+  fi
   echo "WARNING: neither Go nor tailcat is available; the cross-network connection will be unavailable" >&2
+fi
+if [ -d "$TC" ] && [ ! -x "$TC/tailcat" ]; then
+  echo "ERROR: $TC/tailcat is missing or not executable" >&2
+  exit 1
+fi
+# 冒烟检查：构建出的通用二进制能在这台机器上运行（不联网的命令）
+if [ -d "$TC" ]; then
+  lipo -info "$TC/tailcat"
+  "$TC/tailcat" --help >/dev/null || { echo "ERROR: $TC/tailcat does not run on this machine" >&2; exit 1; }
 fi
 # ---- DroidBridge.app ----
 APP="$OUT/DroidBridge.app"
