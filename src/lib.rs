@@ -370,6 +370,8 @@ pub async fn start(mut cfg: Config) -> Result<Started, StartError> {
     })?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
 
+    update::report_missing_tailcat(&cfg.data_dir);
+
     match adb::run(&cfg.adb, &["start-server"]).await {
         Ok(_) => tracing::info!("adb: {}", cfg.adb.display()),
         Err(e) => tracing::error!("adb unavailable: {e} (use --adb to set its path)"),

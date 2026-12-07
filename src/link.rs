@@ -330,6 +330,8 @@ pub fn valid_address(s: &str) -> bool {
 
 pub struct Tailcat {
     exe: PathBuf,
+    /// 找不到时给用户看的查找位置（程序目录下的几个候选，不列 PATH 里的每一项）
+    searched: Vec<PathBuf>,
 }
 
 impl Tailcat {
@@ -337,15 +339,20 @@ impl Tailcat {
     pub fn find() -> Self {
         let exe_name = if cfg!(windows) { "tailcat.exe" } else { "tailcat" };
         let mut candidates = Vec::new();
+        let mut searched = Vec::new();
         if let Some(p) = std::env::var_os("DROIDBRIDGE_TAILCAT").filter(|p| !p.is_empty()) {
-            candidates.push(PathBuf::from(p));
+            let p = PathBuf::from(p);
+            searched.push(p.clone());
+            candidates.push(p);
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("tailcat").join(exe_name));
                 // macOS 应用包：Contents/MacOS/程序 → Contents/Resources/tailcat
-                candidates.push(dir.join("../Resources/tailcat").join(exe_name));
-                candidates.push(dir.join(exe_name));
+                for rel in [["tailcat", exe_name].as_slice().join("/"), ["../Resources/tailcat", exe_name].join("/"), exe_name.to_string()] {
+                    let p = dir.join(&rel);
+                    searched.push(p.clone());
+                    candidates.push(p);
+                }
             }
         }
         if let Some(path) = std::env::var_os("PATH") {
@@ -355,7 +362,28 @@ impl Tailcat {
                 }
             }
         }
-        Self { exe: candidates.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(exe_name)) }
+        let exe = candidates.into_iter().find(|p| p.is_file());
+        if exe.is_none() {
+            let shown: Vec<String> = searched.iter().map(|p| p.display().to_string()).collect();
+            tracing::warn!(target: "tailcat", "tailcat not found; looked at {} and PATH", shown.join(", "));
+        }
+        Self { exe: exe.unwrap_or_else(|| PathBuf::from(exe_name)), searched }
+    }
+
+    /// 测试用：指定可执行文件路径，不查找
+    #[cfg(test)]
+    pub(crate) fn at(exe: impl Into<PathBuf>) -> Self {
+        Self { exe: exe.into(), searched: Vec::new() }
+    }
+
+    /// 找不到 tailcat 时的说明：列出查找过的位置，提示环境变量
+    fn missing_error(&self) -> String {
+        let shown: Vec<String> = self.searched.iter().map(|p| p.display().to_string()).collect();
+        tr!(
+            "找不到 tailcat（应随 DroidBridge 一起发布），查找过：{}；也可以用环境变量 DROIDBRIDGE_TAILCAT 指定它的路径",
+            "tailcat was not found (it ships with DroidBridge); looked in {} ; set the DROIDBRIDGE_TAILCAT environment variable to its path",
+            shown.join("; ")
+        )
     }
 
     fn command(&self) -> Command {
@@ -458,10 +486,7 @@ impl Link for Tailcat {
         if self.exe.is_file() {
             Ok(())
         } else {
-            Err(tr!(
-                "找不到 tailcat（应随 DroidBridge 一起发布），也可以用环境变量 DROIDBRIDGE_TAILCAT 指定它的路径",
-                "tailcat was not found (it ships with DroidBridge); set the DROIDBRIDGE_TAILCAT environment variable to its path"
-            ))
+            Err(self.missing_error())
         }
     }
 
@@ -911,7 +936,7 @@ mod tests {
 
     fn fake_state(dir: &Path, conf: &str) -> Arc<AppState> {
         let exe = fake::write(dir, conf);
-        state(dir.to_path_buf(), Arc::new(Tailcat { exe }))
+        state(dir.to_path_buf(), Arc::new(Tailcat::at(exe)))
     }
 
     /// 最多等 15 秒，直到 f() 为真；返回最后一位是否为真
@@ -939,7 +964,7 @@ mod tests {
 
     /// 起一个作为“对方”的 DroidBridge，返回它的地址端口
     async fn remote_node(dir: PathBuf) -> u16 {
-        let remote = state(dir, Arc::new(Tailcat { exe: PathBuf::from("unused") }));
+        let remote = state(dir, Arc::new(Tailcat::at("unused")));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // 对方通过跨网络入口接收连接：来源不是本机，需要令牌
@@ -969,7 +994,7 @@ mod tests {
         assert_eq!((m["bit_rate"].as_str(), m["max_fps"].as_str()), ("1000000", "15"), "低于上限的保持不变");
         assert!(limit_stream_query(None, 1, 2).unwrap().contains("bit_rate=1"));
         // 公钥格式
-        let t = Tailcat { exe: PathBuf::from("x") };
+        let t = Tailcat::at("x");
         assert!(t.valid_client_key("nodekey:6478eeba76db90c2a08e90e4d544507085b6b36f41f3ed2dc56a396221373742"));
         assert!(!t.valid_client_key("nodekey:short"));
         assert!(!t.valid_client_key("m:abc"));
@@ -989,12 +1014,19 @@ mod tests {
 
     #[tokio::test]
     async fn missing_tailcat() {
-        let t = Tailcat { exe: PathBuf::from("no-such-dir/tailcat") };
+        let t = Tailcat::at("no-such-dir/tailcat");
         let err = t.check().unwrap_err();
         assert!(err.contains("DROIDBRIDGE_TAILCAT"), "{err}");
+        // 提示里列出查找过的位置
+        let t = Tailcat { exe: PathBuf::from("tailcat.exe"), searched: vec![PathBuf::from("C:/Apps/DroidBridge/tailcat/tailcat.exe")] };
+        let err = t.check().unwrap_err();
+        assert!(err.contains("C:/Apps/DroidBridge/tailcat/tailcat.exe"), "{err}");
+        // find() 找到时记下程序目录下的候选位置，供找不到时提示
+        let found = Tailcat::find();
+        assert!(found.searched.iter().any(|p| p.ends_with("tailcat/tailcat.exe") || p.ends_with("tailcat/tailcat")), "{:?}", found.searched);
         // 没有可执行文件时打开发布：提示找不到，状态为失败
         let dir = tmp("missing");
-        let st = state(dir.clone(), Arc::new(Tailcat { exe: PathBuf::from("no-such-dir/tailcat") }));
+        let st = state(dir.clone(), Arc::new(Tailcat::at("no-such-dir/tailcat")));
         st.links.set_ingress_port(8730);
         let err = st.links.set_enabled(&st, true).await.unwrap_err();
         assert!(err.contains("DROIDBRIDGE_TAILCAT"), "{err}");

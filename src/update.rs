@@ -91,6 +91,15 @@ async fn latest() -> Result<String, String> {
     Ok(tag)
 }
 
+/// 上次更新的脚本没能把 tailcat 复制进程序目录时会留下标记文件：记一条日志后删掉，便于排查“找不到 tailcat”
+pub fn report_missing_tailcat(data_dir: &std::path::Path) {
+    let marker = data_dir.join("update").join("tailcat-missing.txt");
+    if let Ok(text) = std::fs::read_to_string(&marker) {
+        tracing::warn!("update: {}", text.trim());
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
 /// 检查更新（不改动任何文件）
 pub async fn check(_st: &AppState) -> Result<serde_json::Value, String> {
     let cur = current();
@@ -252,7 +261,7 @@ pub async fn apply(st: &AppState) -> Result<serde_json::Value, String> {
     }
 
     let (script, envs) = if cfg!(windows) {
-        write_windows_script(&target, &file, &work)?
+        write_windows_script(&target, &file, &work, &ver)?
     } else {
         (write_unix_script(&target, &file, &work)?, Vec::new())
     };
@@ -287,7 +296,7 @@ pub async fn apply(st: &AppState) -> Result<serde_json::Value, String> {
 /// Windows：等本进程退出 → 解压 → 覆盖 → 启动 → 删除脚本所在的工作目录（必须是最后一行）。
 /// 脚本只能是 ASCII，路径全部放在环境变量里由调用方设置：cmd 按系统代码页（中文系统是 GBK）读 .bat，
 /// 直接写进去的 UTF-8 中文路径会变成乱码，解压和覆盖都会落到不存在的目录上。
-fn write_windows_script(target: &std::path::Path, archive: &std::path::Path, work: &std::path::Path) -> Result<(PathBuf, Vec<(&'static str, String)>), String> {
+fn write_windows_script(target: &std::path::Path, archive: &std::path::Path, work: &std::path::Path, version: &str) -> Result<(PathBuf, Vec<(&'static str, String)>), String> {
     let exe = exe_path();
     let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("DroidBridge.exe").to_string();
     let tmp = work.join("extracted");
@@ -304,6 +313,7 @@ fn write_windows_script(target: &std::path::Path, archive: &std::path::Path, wor
          if exist \"%DB_TMP%\" rmdir /s /q \"%DB_TMP%\"\r\n\
          powershell -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath $env:DB_ZIP -DestinationPath $env:DB_TMP -Force\"\r\n\
          xcopy \"%DB_TMP%\\*\" \"%DB_DEST%\\\" /E /Y /I /Q >nul\r\n\
+         if exist \"%DB_TMP%\\tailcat\\\" if not exist \"%DB_DEST%\\tailcat\\\" echo The update to %DB_VER% could not copy the tailcat folder into %DB_DEST% (blocked by security software, or in use?) > \"%DB_DEST%\\data\\update\\tailcat-missing.txt\"\r\n\
          if exist \"%DB_DEST%\\%DB_EXE%\" (del \"%DB_DEST%\\%DB_EXE%.old\" >nul 2>&1) else ren \"%DB_DEST%\\%DB_EXE%.old\" \"%DB_EXE%\" >nul 2>&1\r\n\
          if exist \"%DB_DEST%\\%DB_EXE%\" start \"\" \"%DB_DEST%\\%DB_EXE%\" %DB_ARGS%\r\n\
          (goto) 2>nul & rmdir /s /q \"%DB_WORK%\" >nul 2>&1\r\n"
@@ -317,6 +327,7 @@ fn write_windows_script(target: &std::path::Path, archive: &std::path::Path, wor
         ("DB_EXE", name),
         ("DB_WORK", work.to_string_lossy().into_owned()),
         ("DB_ARGS", args),
+        ("DB_VER", version.to_string()),
     ];
     Ok((file, envs))
 }
@@ -405,14 +416,16 @@ mod tests {
         let work = std::env::temp_dir().join(format!("db-upd-script-{:08x}", crate::util::random_scid()));
         std::fs::create_dir_all(&work).unwrap();
         let dir = PathBuf::from(r"D:\软件\DroidBridge");
-        let (file, envs) = write_windows_script(&dir, &dir.join("data/update/a.zip"), &work).unwrap();
+        let (file, envs) = write_windows_script(&dir, &dir.join("data/update/a.zip"), &work, "9.9.9").unwrap();
         let script = std::fs::read_to_string(&file).unwrap();
         let _ = std::fs::remove_dir_all(&work);
         assert!(script.is_ascii(), "cmd reads .bat in the system code page; non-ASCII bytes become mojibake");
-        assert_eq!(envs.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["DB_DEST", "DB_ZIP", "DB_TMP", "DB_EXE", "DB_WORK", "DB_ARGS"]);
+        assert_eq!(envs.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["DB_DEST", "DB_ZIP", "DB_TMP", "DB_EXE", "DB_WORK", "DB_ARGS", "DB_VER"]);
         assert_eq!(envs[0].1, dir.to_string_lossy());
         assert!(envs[..5].iter().all(|(_, v)| !v.is_empty()));
-        for var in ["DB_DEST", "DB_ZIP", "DB_TMP", "DB_EXE", "DB_WORK"] {
+        // 解压出来的 tailcat 没能复制进程序目录时留下标记，启动时记日志
+        assert!(script.contains("tailcat-missing.txt"), "{script}");
+        for var in ["DB_DEST", "DB_ZIP", "DB_TMP", "DB_EXE", "DB_WORK", "DB_VER"] {
             assert!(script.contains(&format!("%{var}%")) || script.contains(&format!("$env:{var}")), "{var} unused");
         }
     }
