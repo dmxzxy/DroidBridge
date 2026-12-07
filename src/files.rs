@@ -671,6 +671,10 @@ mod tests {
         std::fs::create_dir_all(&picked).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let dl = download_dir().expect("系统下载文件夹");
+        // Linux / macOS 上是 ~/Downloads，不一定已经存在（CI 的机器上就没有）：先建出来再验
+        if !dl.is_dir() {
+            std::fs::create_dir_all(&dl).unwrap();
+        }
         // 系统下载文件夹总是可以；选过的目录可以；没选过的不行
         assert!(check_save_dir(dl.to_str().unwrap(), &[]).is_ok());
         let ok = check_save_dir(picked.to_str().unwrap(), &[picked.to_string_lossy().into_owned()]).unwrap();
