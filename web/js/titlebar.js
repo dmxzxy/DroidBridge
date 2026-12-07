@@ -1,10 +1,30 @@
 // 桌面版自定义标题栏：拖动窗口、最小化 / 最大化 / 关闭，以及版本号、检查更新、新版本提示
-// 只在桌面客户端中启用（窗口启动时注入 window.__DB_CHROME，并提供 window.ipc）；浏览器中不显示。
+// 两种壳：
+//   WebView2（`--webview`）：窗口启动时注入 window.__DB_CHROME，走 window.ipc
+//   Chrome app 窗口：没有 ipc，靠启动 URL 上的 &shell=chrome 标记，窗口控制走 /api/app/window
 'use strict';
 
-const CHROME = window.ipc && window.__DB_CHROME ? window.__DB_CHROME : null;   // 'win' | 'mac' | 'linux' | null
+const TB_SHELL = new URLSearchParams(location.search).get('shell');   // 'chrome' | null
+const TB_PLATFORM = /Windows/i.test(navigator.userAgent) ? 'win'
+  : /Mac/i.test(navigator.userAgent) ? 'mac'
+    : 'linux';
+
+const CHROME = window.__DB_CHROME || (TB_SHELL === 'chrome' ? TB_PLATFORM : null);   // 'win' | 'mac' | 'linux' | null
 const hasTitlebar = () => !!CHROME;
-const winCmd = (c) => { try { window.ipc.postMessage(c); } catch {} };
+const winCmd = (c) => {
+  if (window.ipc && window.__DB_CHROME) {
+    try { window.ipc.postMessage(c); } catch (e) {}
+    return;
+  }
+  if (TB_SHELL !== 'chrome') return;
+  try {
+    fetch(withToken('/api/app/window'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-lang': typeof LANG !== 'undefined' ? LANG : 'en' },
+      body: JSON.stringify({ cmd: c }),
+    }).catch(() => {});
+  } catch (e) {}
+};
 
 let tbVer = null, tbUpd = null, tbMax = null;
 
@@ -27,8 +47,7 @@ function setupTitlebar() {
       h('button', { class: 'tb-w', type: 'button', title: t('最小化'), 'aria-label': t('最小化'), html: svg('wmin'), onclick: () => winCmd('min') }),
       tbMax,
       h('button', { class: 'tb-w close', type: 'button', title: t('关闭'), 'aria-label': t('关闭'), html: svg('wclose'), onclick: () => winCmd('close') })));
-  }
-  bar.replaceChildren(
+  }  bar.replaceChildren(
     ib('sidebar', t('收起侧栏 (Ctrl+B)'), () => toggleSidebar(), 'side-tog'),
     h('div', { class: 'tb-brand' }, h('span', { class: 'logo app', html: LOGO_SVG }), 'DroidBridge'),
     tbVer, tbUpd,

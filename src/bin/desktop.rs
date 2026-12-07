@@ -55,9 +55,21 @@ fn main() {
     // `--webview`（或 DROIDBRIDGE_WEBVIEW=1）强制使用 WebView2（有托盘、自绘标题栏）。
     if let (Ok(url), false) = (&target, force_webview) {
         if let Some(browser) = find_chromium() {
-            let code = run_chrome_shell(&browser, url, &data_dir);
-            drop(rt);
-            std::process::exit(code);
+            // Chrome 窗口里没有 window.ipc：窗口控制改走本机 HTTP（网页据此画自己的标题栏）
+            #[cfg(windows)]
+            {
+                droidbridge::set_window_hook(win_command);
+                let url = format!("{url}&shell=chrome");
+                let code = run_chrome_shell(&browser, &url, &data_dir);
+                drop(rt);
+                std::process::exit(code);
+            }
+            #[cfg(not(windows))]
+            {
+                let code = run_chrome_shell(&browser, url, &data_dir);
+                drop(rt);
+                std::process::exit(code);
+            }
         }
         tracing::warn!("no Chrome / Edge found; falling back to the built-in WebView2 window");
     }
@@ -67,6 +79,116 @@ fn main() {
         eprintln!("{e}");
     }
     drop(rt);
+}
+
+// ---------------------------------------------------------------- Chrome app 窗口
+
+/// 接管到的 Chrome 窗口句柄（0 = 还没找到）
+static APP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 等 Chrome 把窗口建出来，去掉系统标题栏（保留可缩放边框），记下句柄。
+#[cfg(windows)]
+fn adopt_window(pid: u32) {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
+        unsafe {
+            let ctx = &mut *(l as *mut (u32, Option<HWND>));
+            let mut wpid = 0u32;
+            GetWindowThreadProcessId(h, &mut wpid);
+            if wpid == ctx.0 && IsWindowVisible(h) != 0 && GetWindowTextLengthW(h) > 0 {
+                ctx.1 = Some(h);
+                return 0;
+            }
+            1
+        }
+    }
+
+    for _ in 0..120 {
+        let mut ctx: (u32, Option<HWND>) = (pid, None);
+        unsafe { EnumWindows(Some(cb), &mut ctx as *mut _ as LPARAM) };
+        if let Some(h) = ctx.1 {
+            unsafe {
+                // 只去掉标题栏，保留 WS_THICKFRAME —— 这样系统仍然处理边缘缩放，
+                // 网页只需要补上边那条（见 titlebar.js 的 tb-edge）
+                let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                if style & WS_CAPTION != 0 {
+                    SetWindowLongW(h, GWL_STYLE, (style & !WS_CAPTION) as i32);
+                    SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                }
+            }
+            APP_HWND.store(h as isize, Ordering::Relaxed);
+            tracing::info!("chrome window adopted: {h:?}");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    tracing::warn!("chrome window not found; keeping the system title bar");
+}
+
+/// 窗口控制（网页的标题栏通过 /api/app/window 调进来）
+#[cfg(windows)]
+fn win_command(cmd: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    let raw = APP_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return Some(json!({"ok": false}));
+    }
+    let h = raw as HWND;
+    unsafe {
+        match cmd {
+            "min" => {
+                ShowWindow(h, SW_MINIMIZE);
+                Some(json!({"ok": true}))
+            }
+            "max" => {
+                if IsZoomed(h) != 0 {
+                    ShowWindow(h, SW_RESTORE);
+                } else {
+                    ShowWindow(h, SW_MAXIMIZE);
+                }
+                Some(json!({"ok": true, "max": IsZoomed(h) != 0}))
+            }
+            "close" => {
+                PostMessageW(h, WM_CLOSE, 0, 0);
+                Some(json!({"ok": true}))
+            }
+            "drag" => {
+                ReleaseCapture();
+                SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                Some(json!({"ok": true}))
+            }
+            "state" => Some(json!({
+                "ok": true,
+                "max": IsZoomed(h) != 0,
+                "focus": GetForegroundWindow() == h,
+            })),
+            c if c.starts_with("resize:") => {
+                let hit = match &c["resize:".len()..] {
+                    "n" => HTTOP,
+                    "s" => HTBOTTOM,
+                    "e" => HTRIGHT,
+                    "w" => HTLEFT,
+                    "nw" => HTTOPLEFT,
+                    "ne" => HTTOPRIGHT,
+                    "sw" => HTBOTTOMLEFT,
+                    "se" => HTBOTTOMRIGHT,
+                    _ => return None,
+                };
+                ReleaseCapture();
+                SendMessageW(h, WM_NCLBUTTONDOWN, hit as usize, 0);
+                Some(json!({"ok": true}))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 找 Chrome（其次 Edge）。
@@ -142,6 +264,14 @@ fn run_chrome_shell(browser: &std::path::Path, url: &str, data_dir: &std::path::
     tracing::info!("opening {} --app={url}", browser.display());
     match cmd.spawn() {
         Ok(mut child) => {
+            // 去掉系统标题栏（网页会用自绘标题栏）
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                if pid != 0 {
+                    std::thread::spawn(move || adopt_window(pid));
+                }
+            }
             let status = child.wait();
             tracing::info!("browser window closed: {status:?}");
             0

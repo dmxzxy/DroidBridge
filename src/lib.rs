@@ -489,6 +489,29 @@ pub async fn request_show(addr: &str, token: Option<&str>) -> bool {
     }
 }
 
+/// 桌面版注册的窗口控制回调（Chrome app 窗口没有 window.ipc，网页改走本机 HTTP）
+static WINDOW_HOOK: std::sync::OnceLock<Box<dyn Fn(&str) -> Option<serde_json::Value> + Send + Sync>> = std::sync::OnceLock::new();
+
+/// 桌面版调用：注册窗口控制回调（min / max / close / drag / resize:xx / state）
+pub fn set_window_hook(f: impl Fn(&str) -> Option<serde_json::Value> + Send + Sync + 'static) {
+    let _ = WINDOW_HOOK.set(Box::new(f));
+}
+
+/// 窗口控制（只接受本机请求）：给 Chrome app 窗口的自绘标题栏用
+async fn app_window(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, body: Bytes) -> Response {
+    if !st.access.is_local_ip(addr.ip()) {
+        return err(StatusCode::FORBIDDEN, tr!("仅本机可执行此操作", "Only local requests can do this"));
+    }
+    let cmd = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    match WINDOW_HOOK.get() {
+        Some(f) => Json(f(&cmd).unwrap_or_else(|| json!({"ok": false}))).into_response(),
+        None => Json(json!({"ok": false})).into_response(),
+    }
+}
+
 /// 显示桌面版窗口（只接受本机请求）
 async fn app_show(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
     if !st.access.is_local_ip(addr.ip()) {
@@ -513,6 +536,7 @@ fn router(state: Shared) -> Router {
         .route("/api/mirrors", get(mirrors_list))
         .route("/api/presence", get(presence))
         .route("/api/app/show", post(app_show))
+        .route("/api/app/window", post(app_window))
         .route("/api/peers", get(list_peers).post(add_peer))
         .route("/api/peers/{id}", put(edit_peer).delete(remove_peer))
         .route("/api/peers/pair", post(peer_pair_start))
