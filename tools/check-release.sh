@@ -69,7 +69,25 @@ case $(uname -s) in
     check_zips 'DroidBridge-*-macos-*.zip' 'macOS app archives' 'DroidBridge.app/Contents/Resources/tailcat/tailcat' 1
     check_tarballs 'droidbridge-server-*-macos-*.tar.gz' 'macOS server packages' 'tailcat/tailcat' ;;
   *)
-    check_zips 'DroidBridge-*-windows-*.zip' 'Windows packages' 'tailcat/tailcat.exe' 0 ;;
+    check_zips 'DroidBridge-*-windows-*.zip' 'Windows packages' 'tailcat/tailcat.exe' 0
+    # 安装包：静默安装到临时目录检查。会写当前用户的卸载信息，只在干净的 CI 机器上做（DROIDBRIDGE_TEST_INSTALL=1）
+    if [ "${DROIDBRIDGE_TEST_INSTALL:-}" = 1 ]; then
+      n=0
+      for archive in $DIST/DroidBridge-*-windows-*.exe; do
+        [ -f "$archive" ] || continue
+        n=$((n + 1))
+        work=$(mktemp -d)
+        if "$archive" //VERYSILENT //SUPPRESSMSGBOXES //NORESTART //NOICONS "//DIR=$(cygpath -w "$work")" >/dev/null 2>&1; then
+          check_exe="$work/tailcat/tailcat.exe"
+          if [ -f "$check_exe" ]; then echo "ok: $archive -> tailcat\tailcat.exe (installed)"; else echo "MISSING: $archive -> tailcat\tailcat.exe (installed)" >&2; fail=1; fi
+        else
+          echo "INSTALL FAILED: $archive" >&2; fail=1
+        fi
+        "$work/unins000.exe" //VERYSILENT //SUPPRESSMSGBOXES //NORESTART >/dev/null 2>&1 || true
+        rm -rf "$work"
+      done
+      [ "$n" -gt 0 ] || { echo "MISSING: no Windows installer in $DIST (DroidBridge-*-windows-*.exe)" >&2; fail=1; }
+    fi ;;
 esac
 
 [ "$fail" = 0 ] || { echo "Release packages are missing tailcat" >&2; exit 1; }
