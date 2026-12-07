@@ -13,7 +13,7 @@ See and control Android devices from your computer — not only the ones plugged
 - **Auto-reconnect** — after a cable is re-plugged, the device reboots or Wi-Fi drops, mirroring resumes by itself (and falls back to USB / Wi-Fi if the same phone is reachable another way)
 - **Audio forwarding** — hear the device on your computer (Android 11+)
 - **One-click SSH deployment** — when adding a macOS / Linux computer, DroidBridge can install itself over SSH and register a login service
-- **Device logs** — live logcat next to the screen, filterable by level, text and app
+- **Device logs** — logcat next to the screen, recorded in the background while a device is connected; filter by level, tag, text and app, scroll up for earlier lines
 - **Performance overlay** — FPS, CPU, memory, temperature and battery of the foreground app, on top of the screen
 - **App manager** — list installed apps; launch, force stop, clear data, uninstall
 - **Files** — fast storage browser next to the screen or in its own window: thumbnails, preview, multi-select, upload, download, rename, delete, install APKs
@@ -49,6 +49,7 @@ See and control Android devices from your computer — not only the ones plugged
 
 - A node pushes scrcpy-server to the device through `adb`. The device encodes its screen to H.264 with MediaCodec; the stream comes back over `adb forward`, is relayed over WebSocket, and is decoded in hardware with WebCodecs.
 - Touch and key events are sent back using the scrcpy control protocol.
+- HarmonyOS NEXT devices do not go through adb: the node uses `hdc` to have the phone's system test tool load a screen-capturing library, and the video comes back over an hdc port forward. From there the same UI and decoder are used as for Android.
 - The UI only talks to its own node; devices on remote computers are proxied by that node, so remote computers only need their HTTP port reachable.
 
 ## Download
@@ -102,6 +103,17 @@ Click the Wi-Fi icon next to **This computer** (or **Connect device wirelessly�
 
 Wireless addresses are remembered and reconnected in the background; paired devices advertised over mDNS are reconnected too.
 
+### HarmonyOS devices
+
+HarmonyOS NEXT (5.0 and later) has no adb support, so DroidBridge connects to these devices through `hdc`; they carry a **HarmonyOS** tag in the device list. The computer must be able to find hdc: it comes with DevEco Studio, or can be set with `--hdc <path>` or the `HDC` environment variable.
+
+- Supported: mirroring, clicking and dragging, Back / Home / volume / power keys, letters and digits, screenshots and recording, the device log, installing APKs, and browsing, uploading, downloading and deleting files in the **Documents** folder
+- Not yet supported: audio, multi-touch, scroll wheel, clipboard sync, the app list, the performance overlay, plugins, wireless connections
+- Installing APKs requires an Android compatibility app on the phone (卓易通 / ZhuoyiTong): DroidBridge copies the APK to **Downloads**, opens it in the phone's Files app and confirms the installation. The app name on the installation prompt has to match the APK; otherwise nothing is tapped. The automatic installation also stops and tells you what to tap when it cannot find its way on the phone's screen or when someone operates the phone through the mirror; while AI control is paused, only installs started by an AI or a plugin are stopped
+- The **Resolution** option under Settings → General → Video has no effect yet: the picture always comes at the phone's own resolution
+- The phone's screen must be on and unlocked to produce video, and to install APKs. While mirroring, DroidBridge lengthens the phone's screen-off timeout and restores it afterwards
+- The phone only sends a new frame when the picture changes, so a still screen produces no frames
+
 ### iOS devices
 
 iPhone and iPad support is a **separate subsystem** (`src/ios/` in Rust plus a Python sidecar), so it can be used alongside Android devices on the same computer.
@@ -115,6 +127,10 @@ iPhone and iPad support is a **separate subsystem** (`src/ios/` in Rust plus a P
 The desktop app opens its window **with Chrome / Edge in app mode** (no address bar), because the built-in WebView2 cannot decode HEVC — the iPhone's video is HEVC. If no Chrome or Edge is installed it falls back to the WebView2 window; run with `--webview` to force that window (it has the tray icon, but iOS devices will show no picture).
 
 `pymobiledevice3`'s userspace tunnel is per process, so one iPhone at a time can be mirrored per computer; this does not affect Android devices or remote computers.
+
+### Picture settings per device
+
+The resolution, bitrate and frame rate in Settings are the defaults. **⋯ → Picture settings for this device** in a mirror window sets them for that one device; the same menu shows the values in effect and where they come from (global default or this device), and saving reconnects with the new values. Remote computers reached through a relay are capped at the relay limit (2 Mbit/s, 15 fps); higher per-device values are clamped to it. Resolution cannot be chosen on HarmonyOS devices yet.
 
 ### Audio
 
@@ -130,9 +146,13 @@ Click the **gallery** icon next to the sidebar gear to browse everything: filter
 
 Click **Logs** in the side toolbar. The panel docks to the right when there is room, otherwise below.
 
-- Filter by level and text (space-separated words must all match; `-word` excludes)
-- Enter a package name, or click ⊙ to pick the foreground app, to show only that app (tracked across restarts)
-- Pause, clear, save to a text file
+DroidBridge records the log in the background whenever a device is connected (in `devlogs/` under the data directory, one folder per device, capped at 100 MB, removed after 7 days without a connection). So the panel shows what happened **before** you opened it: come back after an error and the history is still there.
+
+- Scroll up to load earlier lines, down to return to the latest; new lines never pull the view away while you are reading history — click **Jump to latest** to follow again
+- Filter by level; by text (space-separated words must all match; `-word` excludes); `tag:Unity` for one tag. Filtering runs on the server, so switching between filters over tens of thousands of lines is instant
+- Click the tag at the start of a line to show only it, click again to clear; the filter box suggests tags seen on this device
+- Enter a package name, or click ⊙ to pick the foreground app, to show only that app (tracked across restarts, even when the PID is reused by another app)
+- Pause, show only new lines, and save every line matching the current filter to a text file (not just the few hundred on screen)
 
 ### Performance overlay
 
@@ -161,6 +181,7 @@ Click the **folder** icon in a device window's side toolbar to open the file bro
 - Click a folder to open it; double-click (or click a selected file) to preview images, video, audio and text; ← / → step through images
 - Ctrl / Shift-click to select several items, then download or delete them together; right-click for Open, Download, Install (APK), Rename, Copy path, Delete
 - Drop files onto the panel to upload; new folder, rename and delete from the toolbar or menus
+- Files being uploaded sit at the top of the list with a progress bar, and the list scrolls there when you drop files; a failed one can be retried. When those rows are out of view (scrolled away, another panel or folder open, window closed), a toast follows the progress; click it to return to the upload
 - Keyboard: ↑ ↓ to move, Enter to open, Backspace to go up, Delete, F2 to rename, Ctrl+A
 
 In the file manager, only shared storage (`/sdcard`, `/storage/emulated/0`) is reachable; paths are validated on the server. Uploads are written to a temporary name and renamed when complete.
@@ -190,6 +211,17 @@ When a remote computer runs an older version than this one, an **Update** badge 
 To update everything: update DroidBridge on your own computer, then click **Update** on each remote computer.
 
 For networks without GitHub access, host the release files (the `droidbridge-server-*.tar.gz` packages and `SHA256SUMS.txt`) on an internal web server and start DroidBridge with the environment variable `DROIDBRIDGE_RELEASE_BASE=http://server/path`.
+
+### Cross-network connection (experimental)
+
+Computers on different networks can connect without an account, routing or DNS changes: traffic is end-to-end encrypted, the two sides find each other through Tailscale's public relays (overseas, so it may be slow) and switch to a direct connection when possible. This is experimental and off by default; it relies on the bundled [tailcat](https://github.com/tailscale/tailcat) (or the path in the `DROIDBRIDGE_TAILCAT` environment variable).
+
+1. On the computer to be reached: turn on **Settings → Connection → Security → Cross-network connection (experimental)**; an address and a QR code appear.
+2. On the connecting computer: **Add remote computer → Cross-network address** and paste the address. DroidBridge maps the other computer's port 8730 to a free local port, and from then on it works like a LAN remote computer: the other side still has to **Allow** the first connection (6-digit code), and permissions, tokens and revocation work the same way.
+
+Once connected, DroidBridge tells whether the path is direct or relayed: direct streams use the normal settings; on a relay (the public relays offer only a few Mbit/s) the remote computer shows a **Relay** badge and streams are capped at 2 Mbit/s and 15 fps (an upper limit; **Picture settings for this device** in the mirror window shows the values in effect).
+
+**The address works like a key: give it only to people you trust and never publish it.** It stops working as soon as the switch is turned off or DroidBridge quits; turning the switch on again produces a new address. **Who can connect** applies to cross-network connections too (**Only this computer** refuses them; **After my approval** still asks). If the helper process exits unexpectedly, the remote computer shows **Disconnected**; click **Retry** to reconnect. To use your own relays, set the relay map URL in the `DROIDBRIDGE_TAILCAT_DERPMAP` environment variable.
 
 ### AI assistant
 
@@ -258,6 +290,7 @@ DroidBridge gives full control over the attached devices, so access is limited:
 - `--token <token>` sets a fixed token that is accepted everywhere (also needed on this computer when set). Scripts, AI clients and older DroidBridge versions can also use a token created under **Create access token**.
 - `--open` forces **Anyone on the LAN**: nobody is asked for approval. Not recommended.
 - Do not expose the ports to the internet.
+- The address shown by the cross-network connection (experimental) works like a key: anyone who has it can reach this computer's DroidBridge (still subject to **Who can connect**). Give it only to people you trust; never post it in public.
 - Authorized tokens are stored as SHA-256 hashes in `clients.json`; the tokens this computer uses for remote computers are stored in plain text in `peers.json` in the data directory.
 
 ## Command line
@@ -271,6 +304,7 @@ DroidBridge gives full control over the attached devices, so access is limited:
 --allow-host <host>   Allow access through this host name (reverse proxy; repeatable)
 --name <name>         Display name (default: computer name)
 --adb <path>          Path to adb (default: bundled platform-tools, ANDROID_HOME, common locations, PATH)
+--hdc <path>          Path to hdc for HarmonyOS devices (default: settings file, HDC environment variable, SDK folders, PATH)
 --data <dir>          Data directory (see below)
 --media-dir <dir>     Where to save screenshots and recordings (default: <data>/media)
 --lang <zh|en>        UI and message language (default: system; or DROIDBRIDGE_LANG)
@@ -307,17 +341,18 @@ src/access.rs       access control: cross-site blocking, authorization requests,
 src/main.rs         server entry point
 src/bin/desktop.rs  desktop app (tao + wry)
 src/adb.rs          adb invocation and device list
-src/scrcpy.rs       mirroring session: start scrcpy-server, relay video and control
+src/hdc.rs          hdc invocation and HarmonyOS device list
+src/mirror.rs       shared mirroring session: viewers, control arbitration, frame delivery
+src/scrcpy.rs       Android video source: start scrcpy-server, relay video and control
+src/harmony/        HarmonyOS video source: screen-cast service, gRPC client, touch and key input, files
 src/control.rs      JSON control messages → scrcpy v5 control protocol
-src/logcat.rs       logcat stream and app filter
+src/logcat.rs       device log recording (disk), filtering and paging; live stream for plugins and old clients
 src/peers.rs        remote computer storage, HTTP / WebSocket proxy
 src/discovery.rs    LAN discovery (UDP broadcast)
 src/wireless.rs     wireless adb: connect, pairing, QR pairing, background reconnect
 src/remote.rs       install over SSH to macOS / Linux
 src/i18n.rs         Chinese / English messages
 src/icon.rs         generated app icon
-src/ios/            iOS subsystem: sidecar supervision, sessions, routes, AI tools (independent of the Android path; see docs/ios/DESIGN.md)
-tools/ios/bridge.py iOS sidecar: pymobiledevice3 screen stream + HID input (embedded into the binary at build time)
 src/agent.rs         AI tools: screenshot, UI reading, input, apps (used by the MCP server)
 src/mcp.rs           MCP server (/mcp): tool list, device routing, remote forwarding
 web/index.html      page markup; loads app.css and js/*.js in order
@@ -352,7 +387,9 @@ examples/fakeadb.rs fake adb used by tests (simulated device storage)
 |---|---|
 | `GET /api/info` | Node info |
 | `GET /api/devices?peer=` | Devices (`peer` = remote computer id; omit for this computer) |
-| `GET/POST /api/peers`, `PUT/DELETE /api/peers/{id}` | Remote computers |
+| `GET/POST /api/peers`, `PUT/DELETE /api/peers/{id}` | Remote computers (`link` = a cross-network address) |
+| `POST /api/peers/{id}/link/retry` | Reconnect a remote computer added with a cross-network address |
+| `GET/PUT /api/link`, `POST /api/link/restart` | Cross-network connection (experimental): publishing switch, address, restart |
 | `POST /api/install`, `GET /api/install/{job}` | Install over SSH |
 | `POST /api/push?serial=&name=&peer=` | Upload a file (APKs are installed, others copied to Download) |
 | `GET /api/media` | List screenshots and recordings (`items` with `name`, `kind`, `device`, `size`, `time`, `url`) |
@@ -371,7 +408,8 @@ examples/fakeadb.rs fake adb used by tests (simulated device storage)
 | `POST /api/adb/connect`, `/api/adb/pair`, `/api/adb/disconnect`, `/api/adb/tcpip` (`?peer=`) | Wireless adb |
 | `POST /api/adb/qr`, `GET/DELETE /api/adb/qr/{job}` (`?peer=`) | QR code pairing |
 | `WS /ws/stream?serial=&peer=&max_size=&bit_rate=&max_fps=&audio=` | Video, audio and control |
-| `WS /ws/logcat?serial=&peer=` | Device logs |
+| `WS /ws/logcat?serial=&peer=` (`&v=2`) | Device logs: recorded history, paging, server-side filters (without `v=2`: live stream for plugins and older clients) |
+| `GET /api/logs/export?serial=&spec=&peer=` | Every recorded line matching a filter as text |
 | `POST /mcp` | MCP server (JSON-RPC over Streamable HTTP) |
 | `POST /api/agent/exec` `{"tool","args"}`, `POST /api/agent/pause?peer=` `{"serial","paused"}` | Run an AI tool on this node; pause / resume AI control of a device |
 | `GET /app.css`, `GET /js/{file}` | UI styles and scripts (embedded at build time) |
@@ -392,13 +430,14 @@ Binary messages on `/ws/stream` are `[flags u8][pts u64 BE][H.264 Annex-B]` (fla
 - Crash / ANR capture
 - AI: record actions as replayable scripts, wait for elements, run on many devices in parallel
 - Performance recording and export
-- iOS: audio forwarding, files and apps, and AI screen reading (an element tree needs WebDriverAgent)
+- iOS devices (via WebDriverAgent)
 
 ## Acknowledgements
 
 - [scrcpy](https://github.com/Genymobile/scrcpy) (Apache-2.0) provides the on-device mirroring and control server
+- [HOScrcpy](https://gitcode.com/OpenHarmonyToolkitsPlaza/HOScrcpy) (MIT) provides the screen-capturing library used on HarmonyOS devices
 - [tao](https://github.com/tauri-apps/tao) / [wry](https://github.com/tauri-apps/wry), [axum](https://github.com/tokio-rs/axum), [tokio](https://tokio.rs)
 
 ## License
 
-DroidBridge is released under the [MIT](LICENSE) license. The bundled scrcpy-server is Apache-2.0; see [third_party/README.md](third_party/README.md).
+DroidBridge is released under the [MIT](LICENSE) license. The bundled scrcpy-server is Apache-2.0 and the HarmonyOS capturing libraries are MIT; see [third_party/README.md](third_party/README.md).

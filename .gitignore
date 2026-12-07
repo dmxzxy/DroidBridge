@@ -7,3 +7,8 @@ tmp_*
 /docs/check-*.png
 *.pem
 peers.json
+/third_party/tailcat/
+
+/__pycache__/
+tools/ios/__pycache__/
+*.pyc

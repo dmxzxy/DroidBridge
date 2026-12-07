@@ -10,13 +10,17 @@ pub mod apps;
 pub mod control;
 pub mod discovery;
 pub mod files;
+pub mod harmony;
+pub mod hdc;
 pub mod icon;
 /// iOS 远程控制（独立子系统：与 Android 链路零耦合，见 docs/ios/DESIGN.md）
 pub mod ios;
+pub mod link;
 pub mod logcat;
 pub mod mcp;
 pub mod mdns;
 pub mod media;
+pub mod mirror;
 pub mod peers;
 pub mod perf;
 pub mod plugin_host;
@@ -155,6 +159,7 @@ const HELP_ZH: &str = "DroidBridge — 安卓设备投屏与远程操作
   --allow-host <主机名> 允许通过该域名访问（反向代理时使用，可重复）
   --name <名称>         本机显示名称（默认计算机名）
   --adb <路径>          adb 可执行文件路径（默认自动查找）
+  --hdc <路径>          hdc 可执行文件路径，用于鸿蒙设备（默认自动查找）
   --data <目录>         数据目录
   --media-dir <目录>    截图与录屏保存目录（默认 <data>/media）
   --lang <zh|en>        界面与提示语言（默认跟随系统）
@@ -176,6 +181,7 @@ Usage: droidbridge [options]
   --allow-host <host>   Allow access through this host name (reverse proxies; repeatable)
   --name <name>         Display name of this computer (default: host name)
   --adb <path>          Path to adb (found automatically by default)
+  --hdc <path>          Path to hdc for HarmonyOS devices (found automatically by default)
   --data <dir>          Data directory
   --media-dir <dir>     Where to save screenshots and recordings (default: <data>/media)
   --lang <zh|en>        UI and message language (default: system)
@@ -199,6 +205,7 @@ impl Config {
         let mut token = std::env::var("DROIDBRIDGE_TOKEN").ok().filter(|t| !t.is_empty());
         let mut name = None;
         let mut adb = None;
+        let mut hdc = None;
         let mut data = None;
         let mut media_dir = None;
         let mut discovery = true;
@@ -218,6 +225,7 @@ impl Config {
                 "--token" => token = Some(val("--token")?).filter(|t| !t.is_empty()),
                 "--name" => name = Some(val("--name")?),
                 "--adb" => adb = Some(PathBuf::from(val("--adb")?)),
+                "--hdc" => hdc = Some(PathBuf::from(val("--hdc")?)),
                 "--data" => data = Some(PathBuf::from(val("--data")?)),
                 "--media-dir" => media_dir = Some(PathBuf::from(val("--media-dir")?)),
                 "--no-discovery" => discovery = false,
@@ -236,6 +244,7 @@ impl Config {
         }
 
         let data_dir = data.unwrap_or_else(default_data_dir);
+        hdc::init(hdc, &data_dir);
         let name = name
             .or_else(|| std::env::var("COMPUTERNAME").ok())
             .or_else(|| std::env::var("HOSTNAME").ok())
@@ -318,6 +327,10 @@ pub struct AppState {
     pub plugins: plugins::Plugins,
     /// 共享投屏会话（同一台设备只有一个 scrcpy-server）
     pub mirrors: scrcpy::Mirrors,
+    /// 各设备保存在磁盘上的日志记录
+    pub logs: logcat::Hub,
+    /// 跨网络连接（实验性）：本机发布与到各远程电脑的连接
+    pub links: Arc<link::Manager>,
 }
 
 type Shared = Arc<AppState>;
@@ -345,7 +358,7 @@ impl std::fmt::Display for StartError {
 }
 
 /// 准备数据目录与 scrcpy-server，绑定端口并在后台启动 HTTP/HTTPS 服务。
-pub async fn start(cfg: Config) -> Result<Started, StartError> {
+pub async fn start(mut cfg: Config) -> Result<Started, StartError> {
     std::fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| { let d = cfg.data_dir.display(); StartError::Other(tr!("无法创建数据目录 {d}：{e}", "Cannot create data directory {d}: {e}")) })?;
     std::fs::write(&cfg.server_jar, SCRCPY_SERVER)
@@ -370,6 +383,8 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
 
     let media_dir_override = cfg.media_dir.clone();
     let plugins = plugins::Plugins::new(&cfg.data_dir);
+    // 实际监听的端口（--port 0 时由系统分配）
+    cfg.port = port;
     let state = Arc::new(AppState {
         peers: peers::PeerStore::load(cfg.data_dir.join("peers.json")),
         jobs: std::sync::Mutex::new(HashMap::new()),
@@ -381,15 +396,39 @@ pub async fn start(cfg: Config) -> Result<Started, StartError> {
         access: access::Access::load(&cfg.data_dir, cfg.allow_hosts.clone(), std::slice::from_ref(&cfg.name)),
         plugins,
         mirrors: scrcpy::Mirrors::default(),
+        logs: logcat::Hub::default(),
+        links: Arc::new(link::Manager::new(Arc::new(link::Tailcat::default()))),
         cfg,
     });
     let app = router(state.clone());
     // iOS 子系统：准备数据目录、写出边车脚本（不往 AppState 里加字段）
     ios::init(&state);
+    // 跨网络入口：tailcat 把其他网络的连接转到这里；从这里进来的请求来源不是回环地址，仍要经过授权检查
+    let ingress = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|e| StartError::Other(tr!("无法监听跨网络入口端口：{e}", "Cannot listen on the cross-network ingress port: {e}")))?;
+    state.links.set_ingress_port(ingress.local_addr().map_err(|e| StartError::Other(e.to_string()))?.port());
+    let ingress_app = ingress_router(app.clone());
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(ingress, ingress_app.into_make_service_with_connect_info::<SocketAddr>()).await {
+            tracing::error!("cross-network ingress stopped: {e}");
+        }
+    });
+    if state.access.cross_network() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = st.links.start_publish(&st).await {
+                tracing::warn!("cross-network publishing not started: {e}");
+            }
+        });
+    }
+    let st = state.clone();
+    tokio::spawn(async move { st.links.restore(&st).await });
     if state.cfg.discovery {
         tokio::spawn(discovery::run(state.clone(), port));
     }
     tokio::spawn(wireless::keeper(state.clone()));
+    tokio::spawn(logcat::keeper(state.clone()));
     // 插件管理器：扫描、启动、热重载与事件轮询
     tokio::spawn(plugins::run(state.clone()));
     tokio::spawn(plugins::sources_run(state.clone()));
@@ -491,6 +530,10 @@ fn router(state: Shared) -> Router {
         .route("/api/access", get(access_get).put(access_put))
         .route("/api/install", post(install_start))
         .route("/api/peers/{id}/update", post(peer_update))
+        .route("/api/peers/link", post(peer_link_add))
+        .route("/api/peers/{id}/link/retry", post(peer_link_retry))
+        .route("/api/link", get(link_get).put(link_put))
+        .route("/api/link/restart", post(link_restart))
         .route("/api/node", get(node_info))
         .route("/api/install/{id}", get(install_status))
         .route("/api/ssh/keys", get(ssh_keys))
@@ -511,9 +554,12 @@ fn router(state: Shared) -> Router {
         .route("/api/media/{name}", axum::routing::delete(media::media_delete_handler))
         .route("/api/media/reveal", post(media::media_reveal_handler))
         .route("/api/media/copy", post(media::media_copy_handler))
+        .route("/api/media/delete", post(media::media_delete_many_handler))
         .route("/api/update/check", get(update_check))
         .route("/api/update/apply", post(update_apply))
         .route("/api/settings", axum::routing::get(media::settings_get_handler).put(media::settings_put_handler))
+        .route("/api/device-settings", get(media::device_quality_get_handler))
+        .route("/api/device-settings/{id}", put(media::device_quality_put_handler))
         .route("/ws/stream", get(ws_stream))
         .route("/ws/logcat", get(ws_logcat))
         .route("/ws/perf", get(ws_perf))
@@ -523,12 +569,21 @@ fn router(state: Shared) -> Router {
         .route("/api/files/mkdir", post(files_mkdir))
         .route("/api/files/rename", post(files_rename))
         .route("/api/files/delete", post(files_delete))
+        .route("/api/files/appdir", post(files_appdir))
+        .route("/api/files/save", post(files_save))
+        .route("/api/files/text", post(files_text))
+        .route("/api/files/pickdir", post(files_pickdir))
+        .route("/api/files/reveal", post(files_reveal))
         .route("/api/files/upload", post(files_upload).layer(DefaultBodyLimit::max(peers::UPLOAD_MAX as usize)))
         .route("/api/files/download", get(files_download))
+        .route("/api/logs/export", get(logs_export))
         .route("/api/files/preview", get(files_preview))
         .route("/api/files/install", post(files_install))
+        .route("/api/harmony/install", post(harmony_install_start))
+        .route("/api/harmony/install/{job}", get(harmony_install_stage))
         .route("/api/agent/pause", post(agent_pause))
         .route("/api/apps", post(apps_list))
+        .route("/api/apps/foreground", post(apps_foreground))
         .route("/api/apps/action", post(apps_action))
         .route("/api/plugins", get(plugins::plugins_get))
         .route("/api/plugins/manage", post(plugins::plugins_manage))
@@ -550,6 +605,14 @@ fn router(state: Shared) -> Router {
         .merge(ios::routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
+}
+
+/// 跨网络入口上的服务：与主服务相同的路由，但请求的来源一律记为 INGRESS_IP（不是本机）
+pub fn ingress_router(app: Router) -> Router {
+    app.layer(middleware::map_request(|mut req: Request| async move {
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(link::INGRESS_IP, 0)));
+        req
+    }))
 }
 
 /// 检查某地址上是否已经运行着 DroidBridge
@@ -659,7 +722,7 @@ async fn auth_inner(st: Shared, req: Request, next: Next) -> Response {
     }
     let q = util::parse_query(req.uri().query());
     let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let ip_s = peer_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+    let ip_s = peer_ip.map(client_ip).unwrap_or_default();
     let local = is_local_request(&st, headers, peer_ip, &q);
     // 2. 仅本机模式：其他电脑 / 浏览器一律拒绝，即使带着有效令牌；配对与邀请码兑换也不例外
     //    （--open 明确要求局域网开放，优先于保存的模式）
@@ -844,8 +907,23 @@ async fn devices(State(st): State<Shared>, Query(q): Query<HashMap<String, Strin
     }
 }
 
-async fn list_peers(State(st): State<Shared>) -> Json<Vec<peers::PeerPublic>> {
-    Json(st.peers.list().await)
+async fn list_peers(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>) -> Json<Vec<peers::PeerPublic>> {
+    let manage = ident.as_ref().is_some_and(|e| e.0.manage);
+    let mut list = st.peers.list().await;
+    for p in list.iter_mut() {
+        if st.peers.get(&p.id).await.is_some_and(|p| p.link.is_some()) {
+            p.link = st.links.forward_json(&p.id, manage).await.map(|j| peers::LinkInfo {
+                kind: "tailcat",
+                state: j["state"].as_str().unwrap_or("").to_string(),
+                error: j["error"].as_str().map(String::from),
+                address: j["address"].as_str().map(String::from),
+                // direct / relay / unknown
+                path: j["path"].as_str().unwrap_or("unknown").to_string(),
+                relay_limits: j["relay_limits"].as_array().and_then(|a| a.iter().map(|v| v.as_u64()).collect::<Option<Vec<u64>>>()).map(|v| v.iter().map(|x| *x as u32).collect()),
+            });
+        }
+    }
+    Json(list)
 }
 
 /// 本机（或 ?peer= 指定的远程电脑）当前所有共享投屏会话的概况，供侧栏显示
@@ -858,9 +936,100 @@ async fn mirrors_list(State(st): State<Shared>, Query(q): Query<HashMap<String, 
 struct NewPeer {
     #[serde(default)]
     name: String,
+    #[serde(default)]
     addr: String,
     #[serde(default)]
     token: Option<String>,
+    /// 对方的跨网络地址（tailcat）：有值时本机启动 tailcat forward，把 addr 设为本机的转发端口
+    #[serde(default)]
+    link: Option<String>,
+}
+
+/// 用跨网络地址添加（或修改）远程电脑：先建立到对方的连接，再按现有方式校验并保存。
+/// 返回 {id, name, addr, need_pair}；need_pair 表示对方需要批准本机
+pub async fn save_link_peer(st: &AppState, id: Option<String>, address: &str, name: &str, token: Option<String>) -> Result<serde_json::Value, String> {
+    let address = address.trim();
+    if !link::valid_address(address) {
+        return Err(tr!("跨网络地址格式不正确", "Invalid cross-network address"));
+    }
+    let id = match &id {
+        Some(id) => id.clone(),
+        None => format!("p{:08x}", util::random_scid()),
+    };
+    // 先把记录写进去（还没有令牌）：连接进程按记录管理，重启后自动重建
+    let old = st.peers.get(&id).await;
+    if old.is_none() {
+        let peer = peers::Peer { id: id.clone(), name: name.trim().to_string(), addr: String::new(), token: None, ssh: None, link: Some(address.to_string()) };
+        st.peers.upsert(peer).await?;
+    } else if old.as_ref().and_then(|p| p.link.as_deref()) != Some(address) {
+        let mut peer = old.clone().unwrap();
+        peer.link = Some(address.to_string());
+        st.peers.update(peer).await?;
+    }
+    async fn rollback(st: &AppState, id: &str, old: Option<peers::Peer>) {
+        st.links.remove_forward(id).await;
+        match old {
+            None => {
+                let _ = st.peers.remove(id).await;
+            }
+            Some(prev) => {
+                let _ = st.peers.update(prev.clone()).await;
+                if let Some(prev_link) = prev.link.as_deref() {
+                    let _ = st.links.start_forward(st, id, prev_link).await;
+                }
+            }
+        }
+    }
+    let port = match st.links.start_forward(st, &id, address).await {
+        Ok(p) => p,
+        Err(e) => {
+            rollback(st, &id, old).await;
+            return Err(e);
+        }
+    };
+    let addr = format!("127.0.0.1:{port}");
+    let mut peer = match st.peers.get(&id).await {
+        Some(p) => p,
+        None => {
+            rollback(st, &id, old).await;
+            return Err(tr!("远程电脑不存在", "Remote computer not found"));
+        }
+    };
+    peer.name = if name.trim().is_empty() { peer.name.clone() } else { name.trim().to_string() };
+    peer.addr = addr.clone();
+    peer.token = token.clone().filter(|t| !t.is_empty()).or_else(|| peer.token.clone());
+    // 刚建立的连接可能还在握手（经中继要一两秒）：最多试 4 次
+    let mut info = serde_json::Value::Null;
+    for attempt in 0..4 {
+        match peers::get_json(&peer, "/api/info").await {
+            Ok(v) => {
+                info = v;
+                break;
+            }
+            Err(e) if attempt == 3 => {
+                rollback(st, &id, old).await;
+                return Err(tr!("无法通过跨网络地址访问对方：{e}", "Cannot reach the other side through the cross-network address: {e}"));
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(1500)).await,
+        }
+    }
+    if info.get("app").and_then(|v| v.as_str()) != Some("droidbridge") {
+        rollback(st, &id, old).await;
+        return Err(tr!("对方不是 DroidBridge", "The other side is not DroidBridge"));
+    }
+    let (code, _) = match peers::forward(&peer, "GET", "/api/devices", b"", std::time::Duration::from_secs(10)).await {
+        Ok(r) => r,
+        Err(e) => {
+            rollback(st, &id, old).await;
+            return Err(e);
+        }
+    };
+    if peer.name.is_empty() {
+        peer.name = info.get("name").and_then(|v| v.as_str()).unwrap_or(&peer.addr).to_string();
+    }
+    st.peers.update(peer.clone()).await?;
+    let need_pair = code == 401;
+    Ok(json!({"id": peer.id, "name": peer.name, "addr": peer.addr, "need_pair": need_pair}))
 }
 
 /// 校验对端（确认是 DroidBridge、令牌正确）并保存。id 为 None 时新增（同地址则覆盖），否则编辑；
@@ -877,7 +1046,7 @@ pub async fn save_peer(
     let mut peer = match &id {
         Some(id) => {
             let old = st.peers.get(id).await.ok_or_else(|| tr!("远程电脑不存在", "Remote computer not found"))?;
-            peers::Peer { id: id.clone(), name: name.trim().to_string(), addr, token: token.or(old.token), ssh: old.ssh }
+            peers::Peer { id: id.clone(), name: name.trim().to_string(), addr, token: token.or(old.token), ssh: old.ssh, link: old.link }
         }
         None => {
             // 同一地址已在列表中（如重新安装、更新）：沿用原来的 id、名称和令牌，已打开的投屏不受影响
@@ -889,6 +1058,7 @@ pub async fn save_peer(
                 addr,
                 token: token.or_else(|| old.as_ref().and_then(|p| p.token.clone())),
                 ssh: None,
+                link: None,
             }
         }
     };
@@ -935,20 +1105,134 @@ async fn add_peer(State(st): State<Shared>, ident: Option<axum::Extension<access
     if let Err(r) = require_manage(&ident) {
         return r;
     }
+    if let Some(link) = np.link.as_deref().filter(|l| !l.trim().is_empty()) {
+        return save_peer_reply(save_link_peer(&st, None, link, &np.name, np.token).await);
+    }
     save_peer_reply(save_peer(&st, None, &np.addr, &np.name, np.token).await)
+}
+
+/// 用跨网络地址添加远程电脑
+async fn peer_link_add(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Json(np): Json<NewPeer>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let Some(link) = np.link.as_deref().filter(|l| !l.trim().is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, tr!("请填写跨网络地址", "Enter the cross-network address"));
+    };
+    save_peer_reply(save_link_peer(&st, None, link, &np.name, np.token).await)
+}
+
+/// 重新建立到某台远程电脑的跨网络连接
+async fn peer_link_retry(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(id): Path<String>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let peer = match peer_or_404(&st, &id).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(address) = peer.link.as_deref() else {
+        return err(StatusCode::BAD_REQUEST, tr!("这台远程电脑不是通过跨网络地址添加的", "This remote computer was not added with a cross-network address"));
+    };
+    match st.links.start_forward(&st, &id, address).await {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 async fn edit_peer(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(id): Path<String>, Json(np): Json<NewPeer>) -> Response {
     if let Err(r) = require_manage(&ident) {
         return r;
     }
+    if let Some(link) = np.link.as_deref().filter(|l| !l.trim().is_empty()) {
+        return save_peer_reply(save_link_peer(&st, Some(id), link, &np.name, np.token).await);
+    }
+    // 从跨网络地址改成普通地址：结束连接进程
+    if let Some(mut peer) = st.peers.get(&id).await.filter(|p| p.link.is_some()) {
+        peer.link = None;
+        let _ = st.peers.update(peer).await;
+        st.links.remove_forward(&id).await;
+    }
     save_peer_reply(save_peer(&st, Some(id), &np.addr, &np.name, np.token).await)
+}
+
+// ---------------------------------------------------------------- 跨网络连接（实验性）
+
+/// 本机发布状态：开关、是否可用、地址与二维码
+async fn link_get(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>) -> Response {
+    if let Err(r) = require_manage(&ident) {
+        return r;
+    }
+    let publish = st.links.publish_json().await;
+    let svg = publish["address"].as_str().filter(|a| !a.is_empty()).and_then(|a| wireless::qr_svg(a).ok());
+    Json(json!({
+        "enabled": st.access.cross_network(),
+        "available": st.links.link_available(),
+        "kind": "tailcat",
+        "publish": publish,
+        "svg": svg,
+        // 只允许这些电脑连入（公钥）；本机作为连接方的公钥
+        "allow": st.access.link_allow(),
+        "client_key": st.links.client_key(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LinkPut {
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// 只允许这些电脑（公钥）连入；给出时替换整个列表（空列表 = 不限制）
+    #[serde(default)]
+    allow: Option<Vec<String>>,
+}
+
+/// 打开或关闭本机发布；可以同时修改允许连入的电脑
+async fn link_put(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Json(r): Json<LinkPut>) -> Response {
+    if let Err(resp) = require_manage(&ident) {
+        return resp;
+    }
+    if let Some(keys) = &r.allow {
+        if let Some(bad) = keys.iter().map(|k| k.trim()).find(|k| !k.is_empty() && !st.links.valid_client_key(k)) {
+            return err(StatusCode::BAD_REQUEST, tr!("电脑公钥格式不正确：{k}", "Invalid computer key: {k}", k = crate::util::url_encode(bad)));
+        }
+        if let Err(e) = st.access.set_link_allow(keys.clone()) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        // 正在发布时按新的名单重新启动（新地址）
+        if st.access.cross_network() && r.enabled.is_none() {
+            return match st.links.start_publish(&st).await {
+                Ok(()) => Json(json!({"ok": true})).into_response(),
+                Err(e) => err(StatusCode::BAD_GATEWAY, e),
+            };
+        }
+    }
+    match st.links.set_enabled(&st, r.enabled.unwrap_or(false)).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+
+/// 重新启动本机发布（进程意外退出后重试）；开关关闭时不动
+async fn link_restart(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>) -> Response {
+    if let Err(resp) = require_manage(&ident) {
+        return resp;
+    }
+    if !st.access.cross_network() {
+        return err(StatusCode::BAD_REQUEST, tr!("跨网络连接没有打开", "Cross-network connection is off"));
+    }
+    match st.links.start_publish(&st).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 // ---------------------------------------------------------------- 授权（配对）
 
-fn client_ip(addr: SocketAddr) -> String {
-    addr.ip().to_canonical().to_string()
+fn client_ip(ip: std::net::IpAddr) -> String {
+    let ip = ip.to_canonical();
+    if ip == link::INGRESS_IP { tr!("跨网络", "cross-network") } else { ip.to_string() }
 }
 
 #[derive(Deserialize)]
@@ -959,7 +1243,7 @@ struct PairReq {
 
 /// 对方（其他电脑或浏览器）请求授权：不需要令牌
 async fn pair_request(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(r): Json<PairReq>) -> Response {
-    let ip = client_ip(addr);
+    let ip = client_ip(addr.ip());
     match st.access.pair_request(&r.name, &ip) {
         Ok((id, code)) => {
             tracing::info!("authorization request from {} ({ip})", r.name);
@@ -1142,7 +1426,7 @@ struct RedeemReq {
 
 /// 用邀请码兑换访问令牌（公共接口，只给“使用”权限）
 async fn pair_redeem(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(r): Json<RedeemReq>) -> Response {
-    let ip = client_ip(addr);
+    let ip = client_ip(addr.ip());
     if st.access.redeem_blocked(&ip) {
         return err_code(StatusCode::TOO_MANY_REQUESTS, tr!("尝试次数过多，请稍后再试", "Too many attempts; try again later"), "too_many");
     }
@@ -1387,14 +1671,42 @@ async fn remove_peer(State(st): State<Shared>, ident: Option<axum::Extension<acc
         return r;
     }
     match st.peers.remove(&id).await {
-        Ok(true) => Json(json!({"ok": true})).into_response(),
+        Ok(true) => {
+            st.links.remove_forward(&id).await;
+            Json(json!({"ok": true})).into_response()
+        }
         Ok(false) => err(StatusCode::NOT_FOUND, tr!("远程电脑不存在", "Remote computer not found")),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-/// 上传文件到设备：.apk 安装，其它文件推送到 /sdcard/Download/（流式接收与级联转发，大文件不占内存）
-async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {
+/// 离开作用域时删除的临时文件：请求被取消时也不留在电脑上
+struct TmpFile(PathBuf);
+
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 登记过的安装编号不能用了：把原因换成给调用方看的回应
+fn job_error(e: harmony::install::JobError) -> Response {
+    const BAD: StatusCode = StatusCode::BAD_REQUEST;
+    match e {
+        harmony::install::JobError::NotFound => err(StatusCode::NOT_FOUND, tr!("安装任务不存在", "Install job not found")),
+        harmony::install::JobError::OtherDevice => err(BAD, tr!("这个安装任务登记的不是这台设备", "This install job was registered for another device")),
+        harmony::install::JobError::OtherCaller => err(StatusCode::FORBIDDEN, tr!("这个安装任务不是你登记的", "This install job was registered by someone else")),
+        harmony::install::JobError::Used => err(StatusCode::CONFLICT, tr!("这个安装任务已经用过了", "This install job has already been used")),
+    }
+}
+
+/// 界面登记的安装进度记录所属的一方
+fn caller(ident: &Option<axum::Extension<access::Ident>>) -> Option<String> {
+    ident.as_ref().map(|ident| ident.key.clone())
+}
+
+/// 上传文件到设备：.apk 安装，其它文件推送到 dir（默认 /sdcard/Download/）（流式接收与级联转发，大文件不占内存）
+async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {
     let Some(serial) = q.get("serial").filter(|s| !s.is_empty()).cloned() else {
         return err(StatusCode::BAD_REQUEST, tr!("缺少 serial 参数", "Missing serial parameter"));
     };
@@ -1407,31 +1719,54 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
         .map(|c| if c.is_control() || "\"'`$;&|<>*?".contains(c) { '_' } else { c })
         .collect();
     let name = if name.trim().is_empty() { "file".to_string() } else { name };
+    // 鸿蒙设备安装 APK 用的时间长：界面先登记一次安装（/api/harmony/install），带着登记得到的编号来上传，凭编号查询进度
+    let job = q.get("job").map(String::as_str);
+    // 传到指定目录（文件面板打开时拖到画面上的文件）；鸿蒙设备只能传到“文档”目录，忽略
+    let push_dir = match q.get("dir").filter(|d| !d.is_empty()).map(String::as_str) {
+        Some(d) if remote_id(&q).is_none() && !is_harmony(&st, &serial).await => match files::check_path(d, true) {
+            Ok(d) => Some(d),
+            Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        },
+        _ => None,
+    };
 
     if let Some(id) = remote_id(&q) {
         let peer = match peer_or_404(&st, id).await {
             Ok(p) => p,
             Err(r) => return r,
         };
-        let path = format!("/api/push?serial={}&name={}", util::url_encode(&serial), util::url_encode(&name));
+        let path = format!("/api/push?serial={}&name={}{}{}", util::url_encode(&serial), util::url_encode(&name), job.map(|j| format!("&job={}", util::url_encode(j))).unwrap_or_default(), q.get("dir").filter(|d| !d.is_empty()).map(|d| format!("&dir={}", util::url_encode(d))).unwrap_or_default());
         let clen = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
-        return match peers::post_body_stream(&peer, &path, &[], clen, body, std::time::Duration::from_secs(600)).await {
+        let timeout = if job.is_some() { std::time::Duration::from_secs(1800) } else { std::time::Duration::from_secs(600) };
+        return match peers::post_body_stream(&peer, &path, &[], clen, body, timeout).await {
             Ok(v) => Json(v).into_response(),
             Err(e) => err(StatusCode::BAD_GATEWAY, e),
         };
     }
 
+    let harmony = is_harmony(&st, &serial).await;
     let is_apk = name.to_ascii_lowercase().ends_with(".apk");
+    let job = match job {
+        Some(id) if harmony && is_apk => match harmony::install::claim(id, &serial, caller(&ident).as_deref()) {
+            Ok(job) => Some(job),
+            Err(e) => return job_error(e),
+        },
+        Some(_) => return err(StatusCode::BAD_REQUEST, tr!("这台设备上安装不需要安装任务编号", "Installing on this device does not use an install job")),
+        None => None,
+    };
     let dir = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&dir).await;
-    let tmp = dir.join(format!("{:08x}{}", util::random_scid(), if is_apk { ".apk" } else { ".bin" }));
-    match peers::save_body_to_file(body, &tmp, peers::PUSH_MAX).await {
+    let tmp = TmpFile(dir.join(format!("{:08x}{}", util::random_scid(), if is_apk { ".apk" } else { ".bin" })));
+    match peers::save_body_to_file(body, &tmp.0, peers::PUSH_MAX).await {
         Ok(0) => return err(StatusCode::BAD_REQUEST, tr!("文件为空", "File is empty")),
         Ok(_) => {}
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    let tmp_s = tmp.to_string_lossy().into_owned();
-    let result = if is_apk {
+    let tmp_s = tmp.0.to_string_lossy().into_owned();
+    let result = if harmony && is_apk {
+        // 鸿蒙设备：经手机上的安卓应用兼容容器安装
+        harmony::install::install(&st, job, &serial, harmony::install::Apk::Local(&tmp.0), &name, harmony::install::By::User).await
+    } else if is_apk {
         // 安装前后对比包名，拿到包名时通知插件 app.installed
         plugins::install_new_package(&st, &serial, || async {
             adb::run_timeout(&st.cfg.adb, &["-s", &serial, "install", "-r", "-t", &tmp_s], std::time::Duration::from_secs(600)).await.map(|_| ())
@@ -1443,13 +1778,16 @@ async fn push_file(State(st): State<Shared>, headers: HeaderMap, Query(q): Query
             }
             tr!("已安装 {name}", "Installed {name}")
         })
+    } else if harmony {
+        // 鸿蒙设备：传到“文档”目录
+        harmony::files::push(&st, &serial, std::path::Path::new(&tmp_s), &name).await
     } else {
-        let dest = format!("/sdcard/Download/{name}");
+        let dest = format!("{}/{name}", push_dir.unwrap_or_else(|| "/sdcard/Download".to_string()));
         adb::run_timeout(&st.cfg.adb, &["-s", &serial, "push", &tmp_s, &dest], std::time::Duration::from_secs(600))
             .await
-            .map(|_| tr!("已传到手机 Download/{name}", "Copied to Download/{name} on the device"))
+            .map(|_| tr!("已传到手机 {dest}", "Copied to {dest} on the device"))
     };
-    let _ = tokio::fs::remove_file(&tmp).await;
+    drop(tmp);
     match result {
         Ok(msg) => Json(json!({"ok": true, "msg": msg})).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1479,7 +1817,39 @@ where
 }
 
 async fn ws_logcat(State(st): State<Shared>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
-    ws_device_stream(st, ws, req_uri, "/ws/logcat", logcat::run).await
+    let raw_query = req_uri.query().map(String::from);
+    let q = util::parse_query(raw_query.as_deref());
+    let v2 = q.get("v").is_some_and(|v| v == "2");
+    ws_device_stream(st, ws, req_uri, "/ws/logcat", move |st, serial, socket| logcat::run(st, serial, socket, v2)).await
+}
+
+/// 导出日志：?serial=&spec=<过滤条件的 JSON>（与日志面板相同），返回纯文本
+async fn logs_export(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(serial) = q.get("serial").filter(|s| !s.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, tr!("缺少 serial 参数", "Missing serial parameter"));
+    };
+    let spec = q.get("spec").cloned().unwrap_or_else(|| "{}".into());
+    let spec2 = spec.clone();
+    let target = format!("/api/logs/export?serial={}&spec={}", util::url_encode(serial), util::url_encode(&spec));
+    let text = if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        match peers::forward_raw(&peer, &target, std::time::Duration::from_secs(120)).await {
+            Ok((200, _, body)) => String::from_utf8_lossy(&body).into_owned(),
+            Ok((code, _, body)) => return err(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), String::from_utf8_lossy(&body)),
+            Err(e) => return err(StatusCode::BAD_GATEWAY, e),
+        }
+    } else {
+        String::from_utf8_lossy(&logcat::export(&st, serial, &spec2).await).into_owned()
+    };
+    let name = serial.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_");
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CONTENT_DISPOSITION, &format!("attachment; filename=\"{name}-logcat.txt\""))],
+        text,
+    )
+        .into_response()
 }
 
 async fn ws_perf(State(st): State<Shared>, ws: WebSocketUpgrade, req_uri: axum::http::Uri) -> Response {
@@ -1501,7 +1871,15 @@ async fn ws_stream(State(st): State<Shared>, ident: Option<axum::Extension<acces
         };
         let dev_id = format!("{id}/{serial}");
         let tap = Some((st.clone(), dev_id));
-        return ws.on_upgrade(move |socket| peers::proxy_ws_with_ctl(socket, peer, "/ws/stream", raw_query, tap));
+        // 经中继的跨网络连接：带宽只有几 Mbit/s，把码率和帧率降下来
+        let query = match st.links.stream_limits(&id).await {
+            Some((bit_rate, max_fps)) => {
+                tracing::info!("remote computer {id} is reached via a relay; limiting the stream to {bit_rate} bit/s, {max_fps} fps");
+                link::limit_stream_query(raw_query.as_deref(), bit_rate, max_fps)
+            }
+            None => raw_query,
+        };
+        return ws.on_upgrade(move |socket| peers::proxy_ws_with_ctl(socket, peer, "/ws/stream", query, tap));
     }
 
     let num = |k: &str, d: u32| q.get(k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(d);
@@ -1549,9 +1927,10 @@ async fn fill_uids(st: &AppState, list: &mut [adb::Device]) {
     }
 }
 
-/// 缓存的设备列表：`adb devices -l` 的结果，短时间内供所有调用方共用
+/// 缓存的设备列表：`adb devices -l` 与 `hdc list targets -v` 的结果，短时间内供所有调用方共用
 struct DeviceCache {
     adb: PathBuf,
+    hdc: Option<PathBuf>,
     epoch: u64,
     at: std::time::Instant,
     val: Result<Vec<adb::Device>, String>,
@@ -1565,7 +1944,7 @@ pub(crate) fn invalidate_devices() {
     DEVICES_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 本机设备列表：补上无线设备的 uid，并把同一台设备的 USB 和无线连接合并成一条。
+/// 本机设备列表：补上无线设备的 uid，把同一台设备的 USB 和无线连接合并成一条，再加上 hdc 发现的鸿蒙设备。
 /// 结果缓存 1.5 秒（出错时 0.5 秒），并发的调用共用同一次刷新。
 pub(crate) async fn local_devices(st: &AppState) -> Result<Vec<adb::Device>, String> {
     const TTL: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -1575,21 +1954,53 @@ pub(crate) async fn local_devices(st: &AppState) -> Result<Vec<adb::Device>, Str
     // 锁一直持有到刷新结束：刷新期间的调用方等同一个结果，而不是各自再执行一次 adb
     let mut guard = cache.lock().await;
     let epoch = DEVICES_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    let hdc = hdc::path();
     if let Some(c) = guard.as_ref() {
         let ttl = if c.val.is_ok() { TTL } else { TTL_ERR };
-        if c.epoch == epoch && c.adb == st.cfg.adb && c.at.elapsed() < ttl {
+        if c.epoch == epoch && c.adb == st.cfg.adb && c.hdc == hdc && c.at.elapsed() < ttl {
             return c.val.clone();
         }
     }
-    let val = match adb::list_devices(&st.cfg.adb).await {
-        Ok(mut list) => {
-            fill_uids(st, &mut list).await;
-            Ok(adb::merge_same(list))
+    // 没有 hdc 的电脑不会执行任何 hdc 命令
+    let (adb_list, harmony) = tokio::join!(adb::list_devices(&st.cfg.adb), async {
+        match hdc.as_deref() {
+            Some(h) => hdc::devices(h).await,
+            None => Vec::new(),
         }
+    });
+    let val = match adb_list {
+        Ok(list) => {
+            let mut list = list;
+            fill_uids(st, &mut list).await;
+            let mut list = adb::merge_same(list);
+            list.extend(harmony);
+            Ok(list)
+        }
+        // adb 不可用但 hdc 看到了鸿蒙设备：只列出它们
+        Err(_) if !harmony.is_empty() => Ok(harmony),
         Err(e) => Err(e),
     };
-    *guard = Some(DeviceCache { adb: st.cfg.adb.clone(), epoch, at: std::time::Instant::now(), val: val.clone() });
+    *guard = Some(DeviceCache { adb: st.cfg.adb.clone(), hdc, epoch, at: std::time::Instant::now(), val: val.clone() });
     val
+}
+
+/// 这台设备是不是 hdc 发现的鸿蒙设备；设备暂时查不到时按安卓处理
+pub(crate) async fn is_harmony(st: &AppState, serial: &str) -> bool {
+    local_devices(st)
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|d| d.serial == serial || d.also.iter().any(|a| a == serial)))
+        .is_some_and(|d| d.is_harmony())
+}
+
+impl AppState {
+    /// 这台设备的投屏用哪种画面来源：按设备类型选择
+    pub(crate) async fn source_for(self: &Arc<Self>, serial: &str) -> Arc<dyn mirror::Source> {
+        if is_harmony(self, serial).await {
+            return Arc::new(harmony::HarmonySource);
+        }
+        Arc::new(scrcpy::AndroidSource)
+    }
 }
 
 /// 局域网中发现的其他节点（已添加的电脑和本机除外）。
@@ -1654,7 +2065,234 @@ adb_post!(files_list, files::ListReq, "/api/files/list", files::list);
 adb_post!(files_mkdir, files::TwoReq, "/api/files/mkdir", files::mkdir);
 adb_post!(files_rename, files::TwoReq, "/api/files/rename", files::rename);
 adb_post!(files_delete, files::DeleteReq, "/api/files/delete", files::delete);
-adb_post!(files_install, files::TwoReq, "/api/files/install", files::install);
+adb_post!(files_appdir, files::PkgReq, "/api/files/appdir", files::app_dirs);
+
+/// 当前前台应用的包名：{"pkg": "…"}，识别不到时 pkg 为 null
+async fn apps_foreground_impl(st: &AppState, r: wireless::SerialReq) -> Result<serde_json::Value, String> {
+    Ok(json!({ "pkg": logcat::foreground_pkg(st, &r.serial).await }))
+}
+adb_post!(apps_foreground, wireless::SerialReq, "/api/apps/foreground", apps_foreground_impl);
+
+#[derive(serde::Deserialize)]
+struct SaveReq {
+    serial: String,
+    paths: Vec<String>,
+    /// 保存到这台电脑上的哪个文件夹
+    dir: String,
+}
+
+/// 把设备上的文件保存到这台电脑上指定的文件夹（仅本机请求）：远程电脑上的设备经转发流式取回。
+/// 返回保存到的本地路径和失败列表
+async fn files_save(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    if !is_local_request(&st, &headers, Some(addr.ip()), &q) {
+        return err(StatusCode::FORBIDDEN, tr!("仅本机可执行此操作", "Only local requests can do this"));
+    }
+    let r: SaveReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if r.paths.is_empty() {
+        return err(StatusCode::BAD_REQUEST, tr!("没有选中文件", "Nothing selected"));
+    }
+    // 只能写到系统下载文件夹或用户通过选择对话框明确选过的目录
+    let approved: Vec<String> = media::load_settings_raw(&st).await.get("save_dirs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let dir = match files::check_save_dir(&r.dir, &approved) {
+        Ok(d) => d,
+        Err(e) => return err(StatusCode::FORBIDDEN, e),
+    };
+    let harmony = is_harmony(&st, &r.serial).await;
+    // 源路径在本层按设备类型校验（远程电脑上的设备由对端再校验一次）
+    let mut paths = Vec::new();
+    for p in &r.paths {
+        match files::check_device_path(&st, &r.serial, p, harmony) {
+            Ok(p) => paths.push(p),
+            Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        }
+    }
+    let (adb, serial) = (st.cfg.adb.clone(), r.serial.clone());
+    let peer = match remote_id(&q) {
+        Some(id) => match peer_or_404(&st, id).await {
+            Ok(p) => Some(p),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    // 远程电脑上的设备只能取回文件：文件夹整个取回暂不支持（取回来会变成一个普通文件），先问对端哪些是文件夹
+    if let Some(peer) = &peer {
+        for p in &paths {
+            let Some((parent, name)) = p.rsplit_once('/') else { continue };
+            let body = json!({"serial": serial, "path": parent}).to_string();
+            let Ok((code, b)) = peers::forward(peer, "POST", "/api/files/list", body.as_bytes(), std::time::Duration::from_secs(60)).await else { continue };
+            if code != 200 {
+                continue;
+            }
+            let list: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+            if list["items"].as_array().is_some_and(|a| a.iter().any(|e| e["dir"] == true && e["name"] == name)) {
+                return err(StatusCode::BAD_REQUEST, tr!("远程设备暂不支持整个文件夹保存，请进入文件夹后多选文件", "Saving a whole folder from a device on another computer is not supported yet; open the folder and select the files instead"));
+            }
+        }
+    }
+    let result = files::save_local(&paths, &dir, |p, dest| {
+        let (adb, serial, harmony, st, peer) = (adb.clone(), serial.clone(), harmony, st.clone(), peer.clone());
+        async move {
+            if let Some(peer) = peer {
+                let target = format!("/api/files/download?serial={}&path={}", util::url_encode(&serial), util::url_encode(&p));
+                let resp = peers::forward_download_stream(&peer, &target, std::time::Duration::from_secs(900)).await?;
+                peers::save_body_to_file(resp.into_body(), &dest, peers::UPLOAD_MAX).await.map(|_| ())
+            } else if harmony {
+                harmony::files::download(&st, &serial, &p, &dest).await
+            } else {
+                let dest_s = dest.to_string_lossy().into_owned();
+                adb::run_timeout(&adb, &["-s", &serial, "pull", &p, &dest_s], std::time::Duration::from_secs(900))
+                    .await
+                    .map_err(|e| tr!("下载失败：{e}", "Download failed: {e}"))
+                    .map(|_| ())
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// 弹出“选择文件夹”对话框，返回 {"dir"}；取消时 dir 为 null（仅本机请求）
+async fn files_pickdir(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>, headers: HeaderMap) -> Response {
+    if !is_local_request(&st, &headers, Some(addr.ip()), &HashMap::new()) {
+        return err(StatusCode::FORBIDDEN, tr!("仅本机可执行此操作", "Only local requests can do this"));
+    }
+    match media::pick_folder().await {
+        Ok(dir) => {
+            if let Some(d) = &dir {
+                // 用户明确选过的目录以后才允许“保存到电脑”写入
+                let mut v = media::load_settings_raw(&st).await;
+                let mut dirs: Vec<serde_json::Value> = v.get("save_dirs").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let text = serde_json::json!(d.to_string_lossy());
+                if !dirs.contains(&text) {
+                    dirs.push(text);
+                }
+                v.insert("save_dirs".into(), serde_json::Value::Array(dirs));
+                if let Err(e) = media::save_settings_raw(&st, v).await {
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+                }
+            }
+            Json(json!({ "dir": dir })).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// 保存编辑过的文本文件：带打开时的修改时间和大小，设备上的文件已经变了（或已不存在）就返回 409、不覆盖；带 ?peer= 时转发给远程电脑
+async fn files_text(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        return match peers::forward(&peer, "POST", "/api/files/text", &body, std::time::Duration::from_secs(120)).await {
+            Ok((code, b)) => peer_reply(code, "application/json".into(), b),
+            Err(e) => err(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+    let r: files::TextReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    match files::save_text(&st, r).await {
+        Ok(v) => Json(v).into_response(),
+        Err(files::TextSaveError::Conflict(m)) => err(StatusCode::CONFLICT, m),
+        Err(files::TextSaveError::Other(m)) => err(StatusCode::BAD_REQUEST, m),
+    }
+}
+
+/// 在文件管理器里显示这台电脑上的一个文件（仅本机请求）：body {"path":"…"}
+async fn files_reveal(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+    if !is_local_request(&st, &headers, Some(addr.ip()), &HashMap::new()) {
+        return err(StatusCode::FORBIDDEN, tr!("仅本机可执行此操作", "Only local requests can do this"));
+    }
+    let v: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let path = v.get("path").and_then(|p| p.as_str()).unwrap_or("");
+    if path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, tr!("缺少 path 参数", "Missing path parameter"));
+    }
+    match media::reveal_path(path) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// 登记一次鸿蒙设备上的安装，返回它的编号 {"job"}；带 ?peer= 时登记在远程电脑上
+async fn harmony_install_start(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        return match peers::forward(&peer, "POST", "/api/harmony/install", &body, std::time::Duration::from_secs(30)).await {
+            Ok((code, b)) => peer_reply(code, "application/json".into(), b),
+            Err(e) => err(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+    let serial = match serde_json::from_slice::<wireless::SerialReq>(&body) {
+        Ok(r) => r.serial,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if !is_harmony(&st, &serial).await {
+        return err(StatusCode::BAD_REQUEST, tr!("这台设备不是鸿蒙设备", "This device is not a HarmonyOS device"));
+    }
+    Json(json!({"job": harmony::install::new_job(&serial, caller(&ident))})).into_response()
+}
+
+/// 查询一次安装进行到哪一步：{"state": …, "msg": 结束时的说明}；带 ?peer= 时向远程电脑查询
+async fn harmony_install_stage(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Path(job): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        return match peers::get_json(&peer, &format!("/api/harmony/install/{}", util::url_encode(&job))).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err(StatusCode::NOT_FOUND, e),
+        };
+    }
+    match harmony::install::lookup(&job, caller(&ident).as_deref()) {
+        Ok((state, msg)) => Json(json!({"state": state.name(), "msg": msg})).into_response(),
+        Err(e) => job_error(e),
+    }
+}
+
+/// 安装设备上的 APK。鸿蒙设备装得久，转发给远程电脑时等得比别的操作长
+async fn files_install(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    if let Some(id) = remote_id(&q) {
+        let peer = match peer_or_404(&st, id).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        return match peers::forward(&peer, "POST", "/api/files/install", &body, std::time::Duration::from_secs(1800)).await {
+            Ok((code, b)) => peer_reply(code, "application/json".into(), b),
+            Err(e) => err(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+    let r: files::TwoReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let job = match r.job.as_deref() {
+        Some(id) => match harmony::install::claim(id, &r.serial, caller(&ident).as_deref()) {
+            Ok(job) => Some(job),
+            Err(e) => return job_error(e),
+        },
+        None => None,
+    };
+    match files::install(&st, r, job).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
 
 /// 上传文件到设备：?path=目录&name=文件名，body 为文件内容（流式接收与转发）
 async fn files_upload(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {
@@ -1864,6 +2502,8 @@ mod tests {
             access: access::Access::load(&cfg.data_dir, vec![], &[]),
             plugins: plugins::Plugins::new(&cfg.data_dir),
             mirrors: scrcpy::Mirrors::default(),
+            logs: logcat::Hub::default(),
+            links: Arc::new(link::Manager::new(Arc::new(link::Tailcat::default()))),
             cfg,
         })
     }
@@ -2378,6 +3018,66 @@ mod tests {
         assert!(rx.try_recv().is_err());
         st.plugins.remote_detach("pc/S2", &tx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 按设备保存的投屏参数：本机保存后读取一致，清除后消失；需要管理权限；写到远程电脑时落在它的 settings.json 里
+    #[tokio::test]
+    async fn device_quality_settings_roundtrip() {
+        use tower::Service;
+        let base = std::env::temp_dir().join(format!("droidbridge-devq-{:08x}", util::random_scid()));
+        let _ = std::fs::create_dir_all(&base);
+        let a = test_state_in(base.join("a"), "NodeA");
+        let b = test_state_in(base.join("b"), "NodeB");
+        let b_token = b.access.issue("NodeA", "127.0.0.1", "manage");
+        let b_use = b.access.issue("Viewer", "127.0.0.2", "use");
+        let b_app = router(b.clone()).layer(axum::middleware::map_request(|mut req: Request| async move {
+            req.extensions_mut().insert(ConnectInfo("192.0.2.88:41000".parse::<SocketAddr>().unwrap()));
+            req
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, b_app.into_make_service()).await.unwrap() });
+        let pid = save_peer(&a, None, &b_addr, "NodeB", Some(b_token)).await.unwrap()["id"].as_str().unwrap().to_string();
+        let app = router(a.clone());
+        let call = |method: &str, uri: &str, body: &str, auth: Option<String>| {
+            let mut b = axum::http::Request::builder().method(method).uri(uri).header("host", "127.0.0.1:8730").header("content-type", "application/json");
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            let mut req = b.body(axum::body::Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+            app.clone().call(req)
+        };
+        let body = axum::body::to_bytes;
+        // 本机：保存、读取、合并更新、清除
+        let r = call("PUT", "/api/device-settings/uid1", r#"{"size":"1920","rate":"4000000","fps":"30"}"#, None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}
+{}", r.status(), std::fs::read_to_string(base.join("a/settings.json")).unwrap_or_default());
+        let r = call("PUT", "/api/device-settings/uid1", r#"{"fps":"60"}"#, None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body(call("GET", "/api/device-settings", "", None).await.unwrap().into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v, json!({"uid1": {"size": "1920", "rate": "4000000", "fps": "60"}}));
+        // 设置里的其他项不受影响
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(base.join("a/settings.json")).unwrap()).unwrap();
+        assert!(raw.get("device_quality").is_some());
+        let r = call("PUT", "/api/device-settings/uid1", "{}", None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body(call("GET", "/api/device-settings", "", None).await.unwrap().into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v, json!({}), "清除后为空");
+        // 非法的值与标识
+        assert_eq!(call("PUT", "/api/device-settings/uid1", r#"{"rate":"1"}"#, None).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(call("PUT", "/api/device-settings/a%2Fb", "{}", None).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        // 远程电脑：写在 NodeB 上；NodeB 要求管理权限（“使用”权限的令牌被拒绝）
+        let pid_enc = format!("?peer={pid}");
+        let r = call("PUT", &format!("/api/device-settings/uid2{pid_enc}"), r#"{"rate":"2000000"}"#, None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "经本机（管理权限）写到远程电脑");
+        let raw_b: serde_json::Value = serde_json::from_slice(&std::fs::read(base.join("b/settings.json")).unwrap()).unwrap();
+        assert_eq!(raw_b["device_quality"]["uid2"]["rate"], "2000000", "落在远程电脑的 settings.json");
+        let v: serde_json::Value = serde_json::from_slice(&body(call("GET", &format!("/api/device-settings{pid_enc}"), "", None).await.unwrap().into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["uid2"]["rate"], "2000000", "从远程电脑读取");
+        let (code, _) = peers::http_request_token(&b_addr, "PUT", "/api/device-settings/uid9", Some(&b_use), br#"{"rate":"2000000"}"#, std::time::Duration::from_secs(5)).await.unwrap();
+        assert_eq!(code, 403, "只有“使用”权限不能修改");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 流式保存请求体超过上限时中止并删除文件

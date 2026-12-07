@@ -615,7 +615,7 @@ async fn device_op(app: &Arc<AppState>, ph: &Arc<Plugin>, m: &str, p: &Value, id
 }
 
 /// 在设备上安装 APK、推送或拉取文件（本机路径都在这台电脑上，远程设备经 devop 传输），供 MCP 使用。
-/// install 返回新装的包名（替换安装时为 null）。
+/// install 返回新装的包名（替换安装时为 null）；鸿蒙设备经容器安装，返回 {"via":"container"}。
 pub(crate) async fn file_op(app: &AppState, id: &str, m: &str, q: &Value) -> Result<Value, String> {
     for k in ["remote", "local", "path"] {
         if let Some(v) = arg_str(q, k) {
@@ -639,6 +639,10 @@ pub(crate) async fn file_op(app: &AppState, id: &str, m: &str, q: &Value) -> Res
             Ok(json!(true))
         }
         ("install", DevOut::Json(v)) => {
+            // 鸿蒙设备经容器安装：没有包名
+            if v.get("via").is_some() {
+                return Ok(json!({"via": "container"}));
+            }
             let pkg = v.get("package").and_then(|v| v.as_str()).filter(|p| !p.is_empty()).map(String::from);
             if let Some(p) = &pkg {
                 on_installed(app, id, p);
@@ -789,8 +793,16 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
         }
         "install" => {
             let path = arg_str(p, "path").ok_or_else(|| tr!("缺少 path", "Missing path"))?;
-            let pkg = install_apk(app, path, s, p).await?;
-            DevOut::Json(json!({"ok": true, "package": pkg}))
+            if crate::is_harmony(app, s).await {
+                // 鸿蒙设备：经手机上的安卓应用兼容容器安装，认不出新装的包名
+                let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // MCP 和插件发起的安装要遵守 AI 暂停
+                crate::harmony::install::install(app, None, s, crate::harmony::install::Apk::Local(std::path::Path::new(path)), &name, crate::harmony::install::By::Agent).await?;
+                DevOut::Json(json!({"ok": true, "package": null, "via": "container"}))
+            } else {
+                let pkg = install_apk(app, path, s, p).await?;
+                DevOut::Json(json!({"ok": true, "package": pkg}))
+            }
         }
         "uninstall" => {
             let pkg = pkg_arg(p)?;
@@ -872,13 +884,13 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
         "mkdir" => {
             let path = arg_str(p, "path").ok_or_else(|| tr!("缺少 path", "Missing path"))?.trim_end_matches('/');
             let (dir, name) = path.rsplit_once('/').ok_or_else(|| tr!("路径必须是以 / 开头的绝对路径", "Path must be absolute (start with /)"))?;
-            let r = files::mkdir(app, files::TwoReq { serial: s.to_string(), path: dir.to_string(), to: name.to_string() }).await?;
+            let r = files::mkdir(app, files::TwoReq { serial: s.to_string(), path: dir.to_string(), to: name.to_string(), job: None }).await?;
             DevOut::Json(r["path"].clone())
         }
         "rename" => {
             let path = arg_str(p, "path").ok_or_else(|| tr!("缺少 path", "Missing path"))?.to_string();
             let to = arg_str(p, "name").ok_or_else(|| tr!("缺少 name", "Missing name"))?.to_string();
-            let r = files::rename(app, files::TwoReq { serial: s.to_string(), path, to }).await?;
+            let r = files::rename(app, files::TwoReq { serial: s.to_string(), path, to, job: None }).await?;
             DevOut::Json(r["path"].clone())
         }
         "rm" => {

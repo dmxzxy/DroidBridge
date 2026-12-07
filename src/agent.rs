@@ -536,9 +536,15 @@ async fn type_text(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, Stri
     Ok(vec![text(tr!("已输入（粘贴到当前输入框）", "Typed (pasted into the focused field)"))])
 }
 
-/// 通过一个只有控制通道的 scrcpy-server 会话，设置剪贴板并粘贴（支持中文等任意文字）
+/// 通过一个只有控制通道的 scrcpy-server 会话输入文字（支持中文等任意文字）：
+/// 和界面输入一样先保存手机剪贴板，粘贴后恢复；读不到剪贴板时照常粘贴（手机剪贴板会被替换）
 pub(crate) async fn paste_text(st: &AppState, s: &str, t: &str) -> Result<(), String> {
-    set_clipboard(st, s, t, true).await
+    let saved = get_clipboard(st, s).await.ok();
+    set_clipboard(st, s, t, true).await?;
+    if let Some(orig) = saved {
+        let _ = set_clipboard(st, s, &orig, false).await;
+    }
+    Ok(())
 }
 
 /// 设置设备剪贴板（paste 时同时粘贴到当前输入框）

@@ -32,6 +32,7 @@ function DbDevice:pull(remotePath, localPath) end
 
 ---@param apkPath string 本机 APK 路径
 ---@param opts? { replace?: boolean, grant?: boolean, downgrade?: boolean }
+---@return string|nil|{via: string} pkg 新装的包名（替换安装时为 nil）；鸿蒙设备返回 { via = "container" }
 function DbDevice:install(apkPath, opts) end
 
 ---@param pkg string 包名

@@ -60,6 +60,7 @@ const P = {
   eraser: '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>',
   scissors: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>',
   arrowLeft: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
+  arrowRight: '<path d="M5 12h14M12 5l7 7-7 7"/>',
   arrowUp: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
   folderPlus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/>',
@@ -132,6 +133,71 @@ const QUALITY = {
 };
 const q = (k) => pref.get(k, QUALITY[k] ? QUALITY[k].def : '');
 
+// ---------------- 每台设备的投屏参数 ----------------
+/** 设备的稳定标识：uid（USB 与无线连接相同），没有时用 serial */
+const devQId = (dev) => String(dev.uid || dev.serial);
+/** 存放处：设备所在电脑的 DroidBridge（服务端，换浏览器、换电脑都一致）；旧版本或没有权限时只在当前浏览器里 */
+const qualityStore = (host) => (host && host.devq && typeof host.devq === 'object' ? 'server' : 'local');
+const devQLocalKey = (dev) => 'db_devq_' + devQId(dev);
+/** 设备单独的投屏参数（没有时为 null）：{ size, rate, fps }，缺少的项用全局默认 */
+function devQuality(dev, host) {
+  // 没有权限或对方版本较旧时保存在浏览器里的设置优先（它比服务端的新）
+  const local = devQualityLocal(dev);
+  if (local) return local;
+  if (qualityStore(host) === 'server') { const v = host.devq[devQId(dev)]; return v && typeof v === 'object' ? v : null; }
+  return null;
+}
+function devQualityLocal(dev) { try { const v = JSON.parse(localStorage.getItem(devQLocalKey(dev)) || 'null'); return v && typeof v === 'object' ? v : null; } catch { return null; } }
+/** 保存（v 为 null 表示清除）。服务端可用时写到服务端；失败时退回为只存在当前浏览器，返回 { store, error } */
+async function setDevQuality(dev, host, v) {
+  if (qualityStore(host) === 'server') {
+    try {
+      const body = v ? Object.fromEntries(['size', 'rate', 'fps'].filter(k => v[k] !== undefined).map(k => [k, String(v[k])])) : {};
+      await api(`/api/device-settings/${encodeURIComponent(devQId(dev))}?peer=${encodeURIComponent(host.id)}`, { method: 'PUT', body: JSON.stringify(body) });
+      host.devq = await api(`/api/device-settings?peer=${encodeURIComponent(host.id)}`).catch(() => host.devq);
+      return { store: 'server' };
+    } catch (e) {
+      if (v) localStorage.setItem(devQLocalKey(dev), JSON.stringify(v)); else localStorage.removeItem(devQLocalKey(dev));
+      return { store: 'local', error: e };
+    }
+  }
+  if (v) localStorage.setItem(devQLocalKey(dev), JSON.stringify(v)); else localStorage.removeItem(devQLocalKey(dev));
+  return { store: 'local' };
+}
+/** 原来只存在浏览器里的设置：能写到服务端就迁移过去，不能就继续在本地用 */
+async function migrateLocalQuality(hst) {
+  if (qualityStore(hst) !== 'server') return;
+  for (const dev of hst.devices || []) {
+    const k = devQLocalKey(dev), raw = localStorage.getItem(k);
+    if (!raw) continue;
+    try {
+      const v = JSON.parse(raw);
+      await api(`/api/device-settings/${encodeURIComponent(devQId(dev))}?peer=${encodeURIComponent(hst.id)}`, { method: 'PUT', body: JSON.stringify(Object.fromEntries(['size', 'rate', 'fps'].filter(c => v && v[c] !== undefined).map(c => [c, String(v[c])]))) });
+      localStorage.removeItem(k);
+      if (hst.devq) hst.devq[devQId(dev)] = v;
+    } catch {}
+  }
+}
+/** 当前生效的投屏参数：设备单独设置 > 全局默认；经中继连接的远程电脑受中继上限约束 */
+function effectiveQuality(dev, host) {
+  const d = devQuality(dev, host);
+  const size = d && d.size !== undefined ? String(d.size) : q('size');
+  const rate = d && d.rate !== undefined ? String(d.rate) : q('rate');
+  const fps = d && d.fps !== undefined ? String(d.fps) : q('fps');
+  const cap = host && host.link && host.link.path === 'relay' && Array.isArray(host.link.relay_limits) ? host.link.relay_limits : null;
+  let limited = false, r = +rate, f = +fps;
+  if (cap) {
+    if (r > +cap[0]) { r = +cap[0]; limited = true; }
+    if (f > +cap[1]) { f = +cap[1]; limited = true; }
+  }
+  return { size, rate: String(r), fps: String(f), source: d ? 'device' : 'global', limited, local: !!devQualityLocal(dev) };
+}
+/** 1920p · 8 Mbps · 60 fps */
+function fmtQuality(e) {
+  return `${e.size === '0' ? t('原始') : e.size + 'p'} · ${fmtRate(e.rate)} · ${e.fps} fps`;
+}
+const fmtRate = (v) => (+v >= 1000000 ? (+v / 1000000).toFixed(+v % 1000000 ? 1 : 0) + ' Mbps' : Math.round(+v / 1000) + ' Kbps');
+
 // ---------------- 提示 ----------------
 function toast(text, opt = {}) {
   const dot = h('span', { class: 'dot' + (opt.kind ? ' ' + opt.kind : '') });
@@ -149,4 +215,55 @@ function toast(text, opt = {}) {
     el.addEventListener('click', () => { api.close(); opt.onclick(); });
   }
   return api;
+}
+
+// ---------------- 安装失败的原因 ----------------
+/** 把安装失败的原始输出换成一句话；认不出的错误去掉 adb 前缀后原样返回 */
+function installError(msg) {
+  const raw = String(msg || '').trim();
+  const code = /INSTALL_[A-Z_]+/.exec(raw);
+  const older = /version code (\d+) is older than current (\d+)/.exec(raw);
+  const reason = code && {
+    INSTALL_FAILED_VERSION_DOWNGRADE: older ? t('设备上已装更高版本（{1}），这个安装包是 {0}', older[1], older[2]) : t('设备上已装更高版本'),
+    INSTALL_FAILED_UPDATE_INCOMPATIBLE: t('设备上的同名应用签名不同，需先卸载'),
+    INSTALL_FAILED_SHARED_USER_INCOMPATIBLE: t('设备上的同名应用签名不同，需先卸载'),
+    INSTALL_FAILED_INSUFFICIENT_STORAGE: t('设备存储空间不足'),
+    INSTALL_FAILED_NO_MATCHING_ABIS: t('安装包不支持这台设备的 CPU 架构'),
+    INSTALL_FAILED_OLDER_SDK: t('这台设备的系统版本太低'),
+    INSTALL_FAILED_USER_RESTRICTED: t('设备拒绝了安装：请在设备上确认，或在开发者选项中允许 USB 安装'),
+    INSTALL_FAILED_ABORTED: t('安装被取消'),
+    INSTALL_FAILED_INVALID_APK: t('安装包已损坏或不完整'),
+  }[code[0]];
+  if (reason) return reason;
+  if (code && code[0].startsWith('INSTALL_PARSE_FAILED_')) return t('安装包已损坏或不完整');
+  return raw.replace(/^Performing (?:Streamed )?Install\s*/i, '')
+    .replace(/adb(?: -s \S+)?: failed to install \S+: /, '')
+    .replace(/^adb .*? (?:失败|failed)[:：]\s*/, '')
+    .replace(/^安装失败[:：]\s*/, '')
+    .replace(/^Failure \[([^\]]*)\]$/, '$1')
+    .replace(/\s+/g, ' ').slice(0, 200) || t('安装失败');
+}
+
+// ---------------- 鸿蒙设备安装 APK 的进度 ----------------
+/** 鸿蒙设备安装 APK 要在手机上操作几步。先向后台登记这次安装，之后后台会报告进行到哪一步，每一步都调用 `set` 显示。
+ *  返回 { job, stop }：job 交给安装接口，安装结束后调用 stop。
+ *  这台电脑（或者设备所在的远程电脑）版本太旧、登记不了时返回 null：照常安装，只是不显示进行到哪一步 */
+async function installStage(peer, serial, name, set) {
+  let job = null;
+  try { job = (await api(`/api/harmony/install?peer=${encodeURIComponent(peer || '')}`, { method: 'POST', body: JSON.stringify({ serial }) })).job || null; } catch {}
+  if (!job) return null;
+  const words = { queued: t('排队中 ') + name + '…', pushing: t('正在传输 ') + name + '…', opening: t('正在打开 ') + name + '…', installing: t('正在安装 ') + name + '…' };
+  let stopped = false;
+  (async () => {
+    while (!stopped) {
+      await new Promise(r => setTimeout(r, 700));
+      if (stopped) return;
+      try {
+        const r = await fetch(withToken(`/api/harmony/install/${job}?peer=${encodeURIComponent(peer || '')}`), { headers: tokenHeader() });
+        const state = r.ok ? (await r.json()).state : null;
+        if (!stopped && words[state]) set(words[state]);
+      } catch {}
+    }
+  })();
+  return { job, stop: () => { stopped = true; } };
 }

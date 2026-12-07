@@ -75,21 +75,22 @@ let html = fs.readFileSync('web/index.html', 'utf8');
 html = html.replace('<meta charset="utf-8">', () => `<meta charset="utf-8">\n<script>\n${fs.readFileSync('tools/demo/mock.js', 'utf8')}\n</script>\n<script>\n${PLUGIN_MOCK}\n</script>`);
 html = html.replace('<link rel="stylesheet" href="app.css">', () => `<style>\n${fs.readFileSync('web/app.css', 'utf8')}\n</style>`);
 html = html.replace(/<script src="js\/([A-Za-z0-9_-]+)\.js"><\/script>/g, (m, n) => `<script>\n${fs.readFileSync('web/js/' + n + '.js', 'utf8')}\n</script>`);
-const page = path.join(os.tmpdir(), 'db-plugins.html');
-fs.writeFileSync(page, html);
+// 临时页面和浏览器配置目录由 ui-test-tmp 管理：退出时（包括失败、被中断）一定删除，启动时清掉上次遗留的
+const tmp = require('./ui-test-tmp');
 
 const PORT = 8893;      // 静态服务器（不要用 8730，那是真实后端）
 const CDP = 9343;       // 调试端口
 const srv = require('http').createServer((q, r) => { r.setHeader('content-type', 'text/html; charset=utf-8'); r.end(fs.readFileSync(page)); }).listen(PORT);
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'db-plug-'));
+const profile = path.join(tmp.dir('db-plug'), 'profile');
+const page = tmp.file('db-plugins.html', html);
 const browser = process.env.BROWSER || [
   '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
 ].find(f => fs.existsSync(f));
-if (!browser) { console.error('未找到 Chrome / Edge / Chromium，可用 BROWSER 环境变量指定'); srv.close(); process.exit(2); }
-const p = spawn(browser, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=' + CDP, '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank']);
+if (!browser) { console.error('未找到 Chrome / Edge / Chromium，可用 BROWSER 环境变量指定'); srv.close(); tmp.finish(2); }
+const p = spawn(browser, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=' + CDP, '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank'], { windowsHide: true });
 let fails = 0;
 const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  ' + d : '')); if (!ok) fails++; };
 const REMOTE_DEV = '2A281FDH3000XY';            // 在远程电脑 pB 上
@@ -210,6 +211,5 @@ const REMOTE_ID = 'pB/' + REMOTE_DEV;           // 插件接口里的标识
 
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
-  ws.close(); p.kill(); srv.close();
-  process.exit(fails ? 1 : 0);
-})().catch(e => { console.error(e); p.kill(); srv.close(); process.exit(1); });
+  await tmp.finish(fails ? 1 : 0, () => { ws.close(); srv.close(); });
+})().catch(e => { console.error(e); return tmp.finish(1, () => srv.close()); });

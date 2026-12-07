@@ -5,7 +5,7 @@
 //!   `[flags u8][pts u64 BE][payload]`，前端与 Android 用同一套解析形状；
 //! - 每个观看者一条有界队列，慢的只丢非关键帧（由对端 `ScreenStreamServer` 负责按订阅者
 //!   补发 IDR，这里再补一层保护，避免 Rust 进程被慢客户端拖住）；
-//! - 同一时间只有一个人能操作：复用 `scrcpy::Arbiter`（纯逻辑，无 Android 状态）；
+//! - 同一时间只有一个人能操作：复用 `mirror::Arbiter`（纯逻辑，无 Android 状态）；
 //! - 最后一个观看者离开时停掉后端会话。
 //!
 //! 输入走同一条 WebSocket 的文本帧（而不是每条事件一次 HTTP）：HTTP 并发会乱序，
@@ -13,7 +13,7 @@
 
 use crate::ios::backend::{IosError, LogEvent, Transport};
 use crate::ios::client::{self, Stream};
-use crate::scrcpy::Arbiter;
+use crate::mirror::Arbiter;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};

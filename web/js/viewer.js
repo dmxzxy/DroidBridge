@@ -119,13 +119,16 @@ function viewerWho() {
 class Viewer {
   constructor(host, dev) {
     this.host = host; this.dev = dev; this.key = host.id + '|' + dev.serial;
-    this.audioOn = pref.get('audio', '0') === '1'; this.fails = 0;
+    // 鸿蒙设备：没有声音，不能旋转、粘贴剪贴板，插件和性能数据也只支持安卓；安装 APK 走手机上的应用兼容容器
+    this.harmony = dev.kind === 'harmony';
+    this.audioOn = !this.harmony && pref.get('audio', '0') === '1'; this.fails = 0;
     this.vid = viewerVid(); this.forceNext = false; this.busyAt = 0;
     this.vw = 0; this.vh = 0; this.bytes = 0; this.frames = 0; this.lastKeyReq = 0;
     this.pointers = new Map();
     this.recording = false; this.recorder = null; this.recStream = null;
     this.recId = null; this.recExt = 'webm'; this.recQueue = Promise.resolve(); this.recSeq = 0;
     this.recTimer = null; this.recStart = 0; this.recFinishing = false;
+    this.recPaused = false; this.recPausedMs = 0; this.recPauseAt = 0;
     this.build();
     this.connect();
     this.statTimer = setInterval(() => this.updateStat(), 1000);
@@ -146,6 +149,8 @@ class Viewer {
     this.eyeEl = h('span', { class: 'vwatch', hidden: true }, h('span', { class: 'ico', html: svg('eye') }), this.eyeNum);
     // 别人正在操作时，画面顶部的一条细提示
     this.ctlBar = h('div', { class: 'ctlbar', hidden: true });
+    // 画面被系统隐藏（密码、支付等安全窗口）时的提示，画面恢复后自动消失
+    this.secureEl = h('div', { class: 'securebar', hidden: true });
     // 真正的键盘输入落在这个隐藏的 textarea 上（canvas 不能触发输入法）
     this.ime = h('textarea', { class: 'ime', autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-label': t('键盘输入') });
     this.textInput = h('input', { class: 'input', placeholder: t('输入文字，回车发送'), enterkeyhint: 'send' });
@@ -166,9 +171,13 @@ class Viewer {
     this.filesBtn = ib('folder', t('文件'), () => this.toggleFiles());
     this.audioBtn = ib('headphones', t('转发声音'), () => this.toggleAudio());
     this.audioBtn.classList.toggle('on', this.audioOn);
+    this.audioBtn.hidden = this.harmony;
     this.recBtn = ib('record', t('录制屏幕'), () => this.toggleRecord());
+    this.recPauseBtn = ib('pause', t('暂停录屏'), () => this.toggleRecPause());
+    this.recPauseBtn.hidden = true;
     this.recEl = h('span', { class: 'rec', hidden: true });
     this.perfBtn = ib('activity', t('性能数据'), () => this.togglePerf());
+    this.perfBtn.hidden = this.harmony;
     this.perfEl = h('div', { class: 'perf', hidden: true });
     this.aiLabel = h('span', { class: 'ai-l' });
     this.aiBtn = h('button', { type: 'button', onclick: () => this.setAgentPaused(!this.aiPaused) }, t('暂停'));
@@ -190,20 +199,27 @@ class Viewer {
       ib('back', pill ? t('返回') : t('返回 (右键 / Esc)'), key(AKEY.BACK)),
       ib('home', pill ? t('主页') : t('主页 (中键)'), key(AKEY.HOME)),
       ib('recent', t('最近任务'), key(AKEY.APP_SWITCH)));
+    // 拖文件进来时提示“松开以安装”，松开后在同一块地方显示进度和结果
+    this.dropTxt = h('span', { class: 'drop-txt' }, t('松开以安装 APK 或传到手机'));
+    const rotate = ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' }));
+    rotate.hidden = this.harmony;
+    this.dropIco = h('span', { class: 'drop-ico', html: svg('check') });
+    this.dropEl = h('div', { class: 'drop' }, h('span', { class: 'spin' }), this.dropIco, this.dropTxt);
+    this.dropEl.addEventListener('click', () => { if (this.dropEl.classList.contains('bad')) this.dropShow(''); });
     this.root = h('div', { class: 'viewer' + (pill ? ' nav-pill' : '') },
       ctxMenu(h('div', { class: 'vhead' }, this.dot, this.nameEl, this.recEl, h('span', { class: 'sub' }, this.host.remote ? this.host.name : ''), this.statEl, this.eyeEl,
         this.plugPins, ib('max', t('全屏'), () => this.fullscreen()), ib('x', t('关闭'), () => this.close())), () => this.moreItems()),
       h('div', { class: 'vmain' },
       h('div', { class: 'vbody' },
         h('div', { class: 'vcol' },
-          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, h('div', { class: 'drop' }, t('松开以安装 APK 或传到手机'))),
+          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, this.secureEl, this.dropEl),
           this.nav,
           this.typing),
         h('div', { class: 'vtools' },
           ib('power', t('电源键'), key(AKEY.POWER)), ib('volUp', t('音量 +'), key(AKEY.VOLUME_UP)), ib('volDown', t('音量 −'), key(AKEY.VOLUME_DOWN)),
-          ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' })),
+          rotate,
           h('div', { class: 'sep' }),
-          ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.kbBtn, this.audioBtn, this.logBtn, this.filesBtn, this.plugBtn, this.perfBtn, this.moreBtn)),
+          ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.recPauseBtn, this.kbBtn, this.audioBtn, this.logBtn, this.filesBtn, this.plugBtn, this.perfBtn, this.moreBtn)),
       this.vlog),
       this.fileInput);
     this.bindInput(pill);
@@ -211,31 +227,91 @@ class Viewer {
   }
 
   moreMenu() { menu(this.moreBtn, this.moreItems()); }
+
+  /** 菜单项：此设备的画面设置 · 当前生效的参数 */
+  qualityLabel() {
+    const e = effectiveQuality(this.dev, this.host);
+    return `${t('此设备的画面设置')} · ${fmtQuality(e)}${e.limited ? `（${t('中继上限')}）` : ''}`;
+  }
+
+  /** 当前生效参数的说明（含来源）；会话由别人的设置启动时注明 */
+  qualitySummary() {
+    const e = effectiveQuality(this.dev, this.host);
+    const src = e.source === 'device' ? t('此设备') : t('全局默认');
+    let s = t('当前生效：{0}（{1}）', fmtQuality(e), src);
+    if (e.limited) s += ' ' + t('因中继连接限制为 {0}、{1} fps', fmtRate(e.rate), e.fps);
+    if (e.local) s += ' ' + t('仅在此浏览器生效');
+    const so = this.sessionOpts;
+    if (so && so.bit_rate && (+so.bit_rate !== +e.rate || +so.max_fps !== +e.fps)) {
+      s += ' ' + t('当前会话由其他观看者的设置启动：{0}', fmtQuality({ size: String(so.max_size ?? 0), rate: String(so.bit_rate), fps: String(so.max_fps ?? 0) }));
+    }
+    return s;
+  }
+
+  /** 此设备的画面设置：分辨率、码率、帧率，或跟随全局默认；保存后按新参数重新连接 */
+  qualityDialog() {
+    const cur = effectiveQuality(this.dev, this.host);
+    const saved = devQuality(this.dev) || {};
+    const useDefault = h('input', { type: 'checkbox' }); useDefault.checked = !devQuality(this.dev);
+    const sel = (k, val) => { const s = h('select', { class: 'select', 'aria-label': QUALITY[k].label }, QUALITY[k].opts.map(([v, l]) => h('option', { value: v }, l))); s.value = val; return s; };
+    const size = sel('size', cur.size), rate = sel('rate', cur.rate), fps = sel('fps', cur.fps);
+    const fields = [];
+    if (!this.harmony) fields.push(field(t('分辨率'), size));
+    fields.push(field(t('码率'), rate), field(t('帧率'), fps));
+    const sync = () => { for (const s of [size, rate, fps]) s.disabled = useDefault.checked; };
+    useDefault.onchange = sync; sync();
+    const err = h('div', { class: 'dlg-err' });
+    const ok = h('button', { class: 'btn primary', type: 'submit' }, t('保存并重新连接'));
+    const dlg = dialog({
+      title: t('此设备的画面设置'),
+      desc: h('div', {}, this.qualitySummary(), this.harmony ? h('div', { class: 'hint' }, t('鸿蒙设备暂不支持选择分辨率')) : null),
+      body: [h('label', { class: 'check' }, useDefault, h('span', {}, t('使用全局默认'))), h('div', { class: 'grid-b' }, fields), err],
+      actions: [h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, t('取消')),
+        ok],
+      onsubmit: async () => {
+        err.textContent = '';
+        ok.disabled = true;
+        const v = useDefault.checked ? null : Object.assign({}, saved, !this.harmony && { size: size.value }, { rate: rate.value, fps: fps.value });
+        const r = await setDevQuality(this.dev, this.host, v);
+        ok.disabled = false;
+        if (r.error && r.error.status !== 403 && r.error.status !== 404) { err.textContent = r.error.message; return; }
+        dlg.close();
+        toast(r.store === 'local' && v ? t('已保存到当前浏览器（没有权限或对方版本较旧），正在按新参数重新连接…') : t('已保存，正在按新参数重新连接…'), { kind: 'ok' });
+        this.reconnect(true);
+      },
+    });
+    dlg.classList.add('wide');
+  }
   moreItems() {
-    return [
-      { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) },
+    const android = item => this.harmony ? null : item;
+    const items = [
+      android({ icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) }),
       { icon: 'folder', label: t('文件管理…'), fn: () => this.toggleFiles(true) },
       { icon: 'max', label: t('在新窗口中管理文件'), fn: () => filesDialog(this.host, this.dev) },
       '-',
-      { icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) },
-      { icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) },
+      android({ icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) }),
+      android({ icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) }),
       '-',
-      { icon: 'moon', label: t('关闭手机屏幕（投屏继续）'), fn: () => this.send({ t: 'power', on: false }) },
-      { icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) },
+      android({ icon: 'moon', label: t('关闭手机屏幕（投屏继续）'), fn: () => this.send({ t: 'power', on: false }) }),
+      android({ icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) }),
       '-',
-      { icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() },
-      { icon: 'upload', label: t('安装 APK / 传文件…'), fn: () => this.fileInput.click() },
+      android({ icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() }),
+      { icon: 'upload', label: t(this.harmony ? '安装 APK / 传文件…（手机需亮屏并解锁）' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
       '-',
-      this.dev.wireless
+      android(this.dev.wireless
         ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
-        : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) },
+        : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) }),
+      { icon: 'sliders', label: this.qualityLabel(), fn: () => this.qualityDialog() },
       { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
       { icon: 'x', label: t('关闭投屏'), fn: () => this.close() },
-    ];
+    ].filter(Boolean);
+    // 去掉因隐藏菜单项而多出来的分隔线
+    return items.filter((it, i) => it !== '-' || (i > 0 && items[i - 1] !== '-' && i < items.length - 1));
   }
 
   wsUrl() {
-    let maxSize = +q('size'), bitRate = +q('rate'), maxFps = +q('fps');
+    const eq = effectiveQuality(this.dev, this.host);
+    let maxSize = +eq.size, bitRate = +eq.rate, maxFps = +eq.fps;
     // 矩阵缩略墙或高密度小尺寸同屏时自动降档流参数，减轻多路解码负载
     if (!this.forceNext && (stageMode() === 'wall' || (viewers.size >= 4 && stageScale() <= 60))) {
       maxSize = maxSize > 0 ? Math.min(maxSize, 640) : 640;
@@ -305,6 +381,7 @@ class Viewer {
     // 连接断开后会话信息就过期了，等新会话的 viewers 消息再显示
     this.ctlBar.hidden = true;
     this.eyeEl.hidden = true;
+    this.hideSecure();
   }
 
   toggleAudio() {
@@ -387,6 +464,8 @@ class Viewer {
       btn.classList.toggle('on', open && this.activeDock === k);
       btn.classList.toggle('bg', !!alive && !(open && this.activeDock === k));
     }
+    // 文件面板刚被切到后台时，正在上传的提示要跟上（不依赖列表自己发出的滚动事件）
+    if (this.files) uploadSync(this.files.uq);
   }
 
   activateDock(kind) {
@@ -521,9 +600,15 @@ class Viewer {
       case 'status': if (!this.gotFrame) this.showOverlay(m.msg, { spin: true }); break;
       case 'viewers': this.onViewers(m); break;
       case 'busy': this.onBusy(m); break;
+      // 画面全黑时查到的设备显示状态
+      case 'secure': this.onSecure(m); break;
+      // 服务端发来的简短提示，例如控制通道还在启动时点了画面
+      case 'notice': toast(m.msg); break;
       case 'meta': this.setDevNav(m.nav_buttons === true); if (m.device_name && !(typeof devAliasOf === 'function' && devAliasOf(this.dev))) this.nameEl.textContent = m.device_name; this.showOverlay(t('等待画面…'), { spin: true }); break;
       case 'session':
         this.vw = m.width; this.vh = m.height;
+        // 会话实际使用的参数（由第一个观看者的设置决定）
+        this.sessionOpts = m.opts || null;
         if (this.canvas.width !== m.width || this.canvas.height !== m.height) { this.canvas.width = m.width; this.canvas.height = m.height; }
         this.fit();
         break;
@@ -535,7 +620,8 @@ class Viewer {
       case 'log': console.log('[' + this.dev.serial + ']', m.msg); break;
       case 'agent': this.onAgent(m); break;
       case 'clipboard':
-        if (navigator.clipboard && isSecureContext) navigator.clipboard.writeText(m.text).then(() => toast(t('已同步手机剪贴板')), () => {});
+        // 手机剪贴板同步到电脑：默认静默，设置里开了“剪贴板同步时提示”才提示
+        if (navigator.clipboard && isSecureContext) navigator.clipboard.writeText(m.text).then(() => { if (pref.get('clipnote', '0') === '1') toast(t('已同步手机剪贴板')); }, () => {});
         break;
     }
   }
@@ -621,7 +707,38 @@ class Viewer {
     f.close();
     this.frames++;
     if (!this.gotFrame) { this.gotFrame = true; this.fails = 0; this.overlay.classList.add('hide'); this.setDot('ok'); }
+    this.trackBlack();
   }
+
+  // ---- 画面被系统隐藏时的提示 ----
+  /** 画面连续全黑：问后端设备是不是停在密码、支付等安全窗口上（这类窗口系统不给投屏，画面就成了黑的） */
+  trackBlack() {
+    // 只看画面本身：缩小到 32×32 再逐像素看，每帧只读约 1 KB
+    if (!this.blackCv) { this.blackCv = document.createElement('canvas'); this.blackCv.width = this.blackCv.height = 32; this.blackG = this.blackCv.getContext('2d', { alpha: false, willReadFrequently: true }); }
+    this.blackG.drawImage(this.canvas, 0, 0, 32, 32);
+    const d = this.blackG.getImageData(0, 0, 32, 32).data;
+    let black = true;
+    for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 24) { black = false; break; }
+    this.blackFrames = black ? (this.blackFrames || 0) + 1 : 0;
+    if (!black) { this.secureAt = 0; this.hideSecure(); return; }
+    // 连续全黑 12 帧（约 0.2–1 秒）才去问；之后每 2 秒问一次，画面恢复就停
+    const now = Date.now();
+    if (this.blackFrames < 12 || now - (this.secureAt || 0) < 2000) return;
+    this.secureAt = now;
+    this.send({ t: 'secure' });
+  }
+  onSecure(m) {
+    // 画面已经不黑了（回复来得晚）：不显示
+    if (!this.blackFrames) return;
+    const state = m.state;
+    const secure = state === 'secure' || state === 'locked';
+    this.secureEl.hidden = !secure;
+    if (!secure) return;
+    this.secureEl.replaceChildren(h('span', { html: svg('lock') }).firstChild, h('span', {},
+      state === 'locked' ? t('手机正在显示锁屏密码界面，画面已由系统隐藏，不是故障。在电脑上输入密码或直接操作手机解锁后，画面会自动恢复。')
+                        : t('手机正在显示密码、支付等安全界面，画面已由系统隐藏，不是故障。键盘输入和点击一般仍然有效；如果输完还要点“确定”，可以按回车或照常点击试试，画面会在安全界面关闭后恢复。')));
+  }
+  hideSecure() { if (!this.secureEl.hidden) this.secureEl.hidden = true; }
   updateStat() {
     if (!this.gotFrame) { this.statEl.textContent = ''; return; }
     this.statEl.textContent = this.frames + ' fps';
@@ -629,10 +746,10 @@ class Viewer {
     this.frames = 0; this.bytes = 0;
   }
 
-  /** 把文字输入到设备：ASCII 直接注入按键，其他文字（中文、emoji…）通过剪贴板粘贴 */
+  /** 把文字输入到设备：ASCII 直接注入按键，其他文字（中文、emoji…）通过剪贴板粘贴；鸿蒙没有剪贴板通道，一律直接输入 */
   typeText(text) {
     if (!text) return;
-    if (/^[ -~]*$/.test(text)) { this.send({ t: 'text', text }); return; }
+    if (this.harmony || /^[ -~]*$/.test(text)) { this.send({ t: 'text', text }); return; }
     this.send({ t: 'clipboard', text, paste: true });
   }
   sendRaw(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
@@ -690,6 +807,7 @@ class Viewer {
   }
 
   togglePerf() {
+    if (this.harmony) return;
     this.perfOn = !this.perfOn;
     this.perfBtn.classList.toggle('on', this.perfOn);
     this.perfEl.hidden = !this.perfOn;
@@ -775,6 +893,33 @@ class Viewer {
     else this.startRecord();
   }
 
+  /** 录屏帧率：设置里选的 15 / 30 / 60 */
+  recFps() {
+    const f = parseInt(pref.get('rec_fps', '30'), 10);
+    return [15, 30, 60].includes(f) ? f : 30;
+  }
+
+  /** 暂停 / 继续录屏；暂停的时间不计入时长 */
+  toggleRecPause() {
+    if (!this.recording || !this.recorder) return;
+    if (this.recPaused) {
+      this.recorder.resume();
+      this.recPausedMs += Date.now() - this.recPauseAt;
+      this.recPaused = false;
+      toast(t('继续录屏'));
+    } else {
+      this.recorder.pause();
+      this.recPauseAt = Date.now();
+      this.recPaused = true;
+      toast(t('已暂停录屏'));
+    }
+    this.recPauseBtn.innerHTML = svg(this.recPaused ? 'play' : 'pause');
+    this.recPauseBtn.title = this.recPaused ? t('继续录屏') : t('暂停录屏');
+    this.recPauseBtn.classList.toggle('on', this.recPaused);
+    this.recEl.classList.toggle('paused', this.recPaused);
+    this.updateRecTimer();
+  }
+
   async startRecord() {
     if (!this.gotFrame || this.recording || this.recFinishing) return;
     if (!window.MediaRecorder) { toast(t('当前浏览器不支持录屏')); return; }
@@ -793,7 +938,7 @@ class Viewer {
       recId = r.id;
     } catch (e) { toast(e.message, { kind: 'bad' }); return; }
 
-    const stream = this.canvas.captureStream(30);
+    const stream = this.canvas.captureStream(this.recFps());
     if (this.audioOut && this.audioOut.capture) {
       this.audioOut.capture.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
     }
@@ -820,9 +965,14 @@ class Viewer {
     this.recorder.start(1000);
 
     this.recording = true;
+    this.recPaused = false; this.recPausedMs = 0;
     this.recBtn.classList.add('rec');
     this.recBtn.innerHTML = svg('stop');
     this.recBtn.title = t('停止录屏');
+    this.recPauseBtn.hidden = false;
+    this.recPauseBtn.innerHTML = svg('pause');
+    this.recPauseBtn.title = t('暂停录屏');
+    this.recPauseBtn.classList.remove('on');
     this.recStart = Date.now();
     this.updateRecTimer();
     this.recTimer = setInterval(() => this.updateRecTimer(), 1000);
@@ -837,7 +987,8 @@ class Viewer {
 
   updateRecTimer() {
     if (!this.recording) return;
-    const s = Math.floor((Date.now() - this.recStart) / 1000);
+    const paused = this.recPausedMs + (this.recPaused ? Date.now() - this.recPauseAt : 0);
+    const s = Math.floor((Date.now() - this.recStart - paused) / 1000);
     const mm = String(Math.floor(s / 60)).padStart(2, '0');
     const ss = String(s % 60).padStart(2, '0');
     this.recEl.textContent = mm + ':' + ss;
@@ -846,12 +997,13 @@ class Viewer {
 
   async stopRecord() {
     if (!this.recording && !this.recFinishing) return;
-    this.recording = false;
+    this.recording = false; this.recPaused = false;
     clearInterval(this.recTimer); this.recTimer = null;
     this.recBtn.classList.remove('rec');
     this.recBtn.innerHTML = svg('record');
     this.recBtn.title = t('录制屏幕');
-    this.recEl.hidden = true;
+    this.recEl.hidden = true; this.recEl.classList.remove('paused');
+    this.recPauseBtn.hidden = true;
     const rec = this.recorder;
     if (!rec) { this.recFinishing = false; return; }
     this.recFinishing = true;
@@ -874,30 +1026,66 @@ class Viewer {
   abortRecord() {
     if (!this.recId) return;
     const id = this.recId; this.recId = null;
-    this.recording = false; this.recFinishing = false;
+    this.recording = false; this.recFinishing = false; this.recPaused = false;
     clearInterval(this.recTimer); this.recTimer = null;
     this.recBtn.classList.remove('rec');
     this.recBtn.innerHTML = svg('record');
     this.recBtn.title = t('录制屏幕');
-    this.recEl.hidden = true;
+    this.recEl.hidden = true; this.recEl.classList.remove('paused');
+    this.recPauseBtn.hidden = true;
     if (this.recorder) { try { this.recorder.stop(); } catch {} this.recorder = null; }
     if (this.recStream) { this.recStream.getTracks().forEach(t => t.stop()); this.recStream = null; }
     api('/api/media/rec/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
   }
 
-  async upload(files) {
+  /** 拖到画面上的文件传到哪里：这台设备的文件面板打开过就用它当前的目录，否则是下载目录（鸿蒙设备只有“文档”目录） */
+  dropDir() {
+    if (this.harmony) return '';
+    return this.files ? this.files.path : '/sdcard/Download';
+  }
+  /** 拖文件进来时的提示 */
+  dropHint() {
+    return this.harmony ? t('松开以安装 APK 或传到手机') : t('松开以安装 APK 或传到 {0}', this.dropDir());
+  }
+  /** 松开后的安装 / 传输一个接一个进行，进度和结果都显示在画面上 */
+  upload(files) {
+    const run = () => this.sendFiles(files);
+    this.uploadChain = (this.uploadChain || Promise.resolve()).then(run, run);
+  }
+  async sendFiles(files) {
+    const dir = this.dropDir();
     for (const f of files) {
       const apk = /\.apk$/i.test(f.name);
-      const tt = toast((apk ? t('正在安装 ') : t('正在传输 ')) + f.name + '…', { sticky: true });
+      // 鸿蒙设备安装得久，后台会报告进行到哪一步；安装时出错，原因里已经写了接下来该怎么做
+      const stage = apk && this.harmony ? await installStage(this.host.id, this.dev.serial, f.name, text => { if (this.dropEl.classList.contains('busy')) this.dropTxt.textContent = text; }) : null;
+      this.dropShow('busy', ((apk && !this.harmony ? t('正在安装 ') : t('正在传输 ')) + f.name + '…'));
+      // 有的手机要在设备上点“安装”，稍久时提醒一句
+      const hint = setTimeout(() => { if (apk && !stage && this.dropEl.classList.contains('busy')) this.dropTxt.textContent = t('设备上如出现安装提示，请点“允许”'); }, 10000);
       try {
         const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.host.id, name: f.name, lang: LANG });
+        if (stage) qs.set('job', stage.job);
+        if (!apk && dir) qs.set('dir', dir);
         const r = await fetch(withToken('/api/push?' + qs), { method: 'POST', body: f });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-        tt.set(j.msg || t('完成'), 'ok');
-      } catch (e) { tt.set((apk ? t('安装失败：') : t('传输失败：')) + e.message, 'bad'); }
-      tt.close(4500);
+        this.dropShow('ok', j.msg || t('完成'));
+      } catch (e) {
+        // 鸿蒙设备安装出错时，原因里已经写了接下来该怎么做
+        this.dropShow('bad', apk && !this.harmony ? installError(e.message) : (this.harmony && apk ? '' : t('传输失败：')) + e.message, e.message);
+      }
+      clearTimeout(hint);
+      if (stage) stage.stop();
     }
+  }
+  /** 画面上的提示：state 为 busy（进行中）/ ok / bad，空字符串为隐藏；失败时多留一会儿，点一下关掉 */
+  dropShow(state, text, title) {
+    clearTimeout(this.dropTimer);
+    this.dropEl.className = 'drop' + (state ? ' on ' + state : '');
+    this.dropEl.title = title || '';
+    if (text) this.dropTxt.textContent = text;
+    this.dropIco.innerHTML = svg(state === 'bad' ? 'alert' : 'check');
+    const ms = state === 'ok' ? 2500 : state === 'bad' ? 12000 : 0;
+    if (ms) this.dropTimer = setTimeout(() => this.dropShow(''), ms);
   }
   bindDrop() {
     // 只有拖到画面区域才是“安装 APK / 传到手机”；拖到文件面板等其他区域由它们自己处理
@@ -905,7 +1093,7 @@ class Viewer {
     const r = this.root;
     let depth = 0;
     const isFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
-    zone.addEventListener('dragenter', e => { if (isFiles(e)) { depth++; r.classList.add('dropping'); } });
+    zone.addEventListener('dragenter', e => { if (isFiles(e)) { depth++; this.dropTxt.textContent = this.dropHint(); r.classList.add('dropping'); } });
     zone.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; r.classList.remove('dropping'); } });
     zone.addEventListener('dragover', e => { if (isFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
     // 拖放被取消（Esc、拖出窗口）时浏览器不一定发 dragleave：任何地方 drop / dragend 后都清掉提示
@@ -990,7 +1178,7 @@ class Viewer {
     c.addEventListener('contextmenu', e => { e.preventDefault(); this.send({ t: 'back', action: 0 }); this.send({ t: 'back', action: 1 }); });
     c.addEventListener('auxclick', e => { if (e.button === 1) { e.preventDefault(); this.pressKey(AKEY.HOME); } });
     c.addEventListener('wheel', e => {
-      if (!this.vw) return;
+      if (!this.vw || this.harmony) return;   // 鸿蒙不支持滚轮
       e.preventDefault();
       const k = e.deltaMode === 1 ? 1 / 3 : 1 / 100, cl = v => Math.max(-16, Math.min(16, v));
       this.send({ t: 'scroll', ...this.pos(e), hs: cl(-e.deltaX * k), vs: cl(-e.deltaY * k) });
@@ -998,7 +1186,7 @@ class Viewer {
     const down = (e) => {
       if (e.isComposing || e.keyCode === 229) return;   // 输入法正在组词
       if (runHotkey(e, this)) return true;   // 设置里的快捷键
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); this.paste(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); if (!this.harmony) this.paste(); return; }
       if (e.key === 'Escape' && !document.fullscreenElement) { e.preventDefault(); this.pressKey(AKEY.BACK); return; }
       if (e.ctrlKey && /^[a-z]$/i.test(e.key)) { e.preventDefault(); this.pressKey(29 + e.key.toLowerCase().charCodeAt(0) - 97, 0x3000); return; }
       const code = KEYMAP[e.key];

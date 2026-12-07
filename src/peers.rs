@@ -30,6 +30,9 @@ pub struct Peer {
     /// 通过 SSH 安装时使用的登录方式（不含密码），用于一键更新
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshInfo>,
+    /// 用跨网络地址（如 tailcat 地址）连接：对方的地址；本机为它保持一个转发进程，`addr` 是本机的转发端口
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -55,6 +58,27 @@ pub struct PeerPublic {
     pub addr: String,
     pub has_token: bool,
     pub ssh: Option<SshInfo>,
+    /// 跨网络连接的状态（由 list_peers 填入）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkInfo>,
+}
+
+/// 跨网络连接的状态
+#[derive(Serialize, Clone)]
+pub struct LinkInfo {
+    /// 实现名字：tailcat
+    pub kind: &'static str,
+    /// starting / running / failed
+    pub state: String,
+    pub error: Option<String>,
+    /// 对方的跨网络地址（只给有管理权限的调用者）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// 连接走的路径：direct / relay / unknown
+    pub path: String,
+    /// 走中继时的投屏上限 [码率, 帧率]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_limits: Option<Vec<u32>>,
 }
 
 pub struct PeerStore {
@@ -90,8 +114,14 @@ impl PeerStore {
                 addr: p.addr.clone(),
                 has_token: p.token.as_deref().is_some_and(|t| !t.is_empty()),
                 ssh: p.ssh.clone(),
+                link: None,
             })
             .collect()
+    }
+
+    /// 全部记录（含令牌与跨网络地址），只在本机内部使用
+    pub async fn list_all(&self) -> Vec<Peer> {
+        self.peers.read().await.clone()
     }
 
     pub async fn get(&self, id: &str) -> Option<Peer> {

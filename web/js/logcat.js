@@ -1,128 +1,322 @@
 // 设备日志面板
 // 由 web/index.html 拆分而来；经典脚本，按 index.html 中的顺序加载，共享全局作用域。
+// 日志由服务端一直记录在磁盘上：打开面板看到的是这台设备之前的全部日志（不只是打开之后的新行），
+// 过滤（级别、Tag、关键字、应用）也在服务端完成，面板只拿要显示的那一段。
 'use strict';
 
 const LOG_RE = /^\d\d-\d\d\s+(\d\d:\d\d:\d\d\.\d+)\s+(\d+)\s+\d+\s+([VDIWEFA])\s+(.*)$/;
 const LOG_LV = { V: 0, D: 1, I: 2, W: 3, E: 4, F: 5, A: 5 };
-const LOG_MAX = 20000, LOG_DOM = 1500;
-// 一次最多逐行补这么多；再多就整块重画
-const LOG_BATCH = 500;
-// 两次刷新 DOM 的最小间隔（毫秒）
+/** 一次从服务端取多少行 */
+const LOG_PAGE = 600;
+/** DOM 里最多留多少行，更早的滚上去时再取 */
+const LOG_DOM = 3000;
+/** 新日志到达后，两次刷新 DOM 的最小间隔（毫秒） */
 const LOG_TICK = 120;
 
 class LogPanel {
   constructor(v) {
-    this.v = v; this.buf = []; this.pkg = ''; this.pids = new Set();
-    this.paused = false; this.pending = 0; this.follow = true; this.queue = []; this.words = [];
-    this.rows = 0; this.timer = 0; this.stale = false;
+    this.v = v;
+    /** 显示的日志 {raw, t, pid, lc, tag, lv, msg}，从旧到新 */
+    this.rows = [];
+    this.oldest = 0; this.newest = 0; this.top = true; this.end = true;
+    /** 服务端广播来的新日志，还没来得及画 */
+    this.live = [];
+    this.paused = false; this.pending = 0;
+    this.follow = true; this.stale = false;
+    this.gen = 0; this.loading = null; this.timer = 0; this.layout = 0;
+    this.online = true; this.appRunning = null; this.stateTxt = '';
+    this.ended = false;
+    // 过滤条件
+    this.pkg = ''; this.clearFrom = 0; this.inc = []; this.exc = []; this.tags = []; this.xtags = [];
     this.minLv = +pref.get('loglv', '0');
-    const lv = h('select', { class: 'select', title: t('级别'), onchange: () => { this.minLv = +lv.value; pref.set('loglv', lv.value); this.sendLv(); this.rerender(); } },
+    this.tagSeen = this.tagSeen || new Set();
+
+    const lv = h('select', { class: 'select', title: t('级别'), onchange: () => { this.minLv = +lv.value; pref.set('loglv', lv.value); this.view(); } },
       [['0', t('全部')], ['1', t('调试+')], ['2', t('信息+')], ['3', t('警告+')], ['4', t('错误')]].map(([val, l]) => h('option', { value: val }, l)));
     lv.value = String(this.minLv);
-    this.qInput = h('input', { class: 'input q', placeholder: t('过滤：关键字或 Tag，-排除'), spellcheck: 'false' });
-    let qt = 0;
-    this.qInput.addEventListener('input', () => { clearTimeout(qt); qt = setTimeout(() => { this.setQuery(this.qInput.value); this.rerender(); }, 150); });
+    // 见过的 Tag 作为候选；两台设备的日志面板可以同时开着，id 要各不相同
+    this.qId = 'ltags-' + (v.key || '').replace(/[^\w-]/g, '_') + '-' + Math.random().toString(36).slice(2, 7);
+    this.qList = h('datalist', { id: this.qId });
+    this.qInput = h('input', { class: 'input q', placeholder: t('过滤：关键字或 Tag，-排除'), spellcheck: 'false', list: this.qId });
+    this.qTimer = 0;
+    this.qInput.addEventListener('input', () => { clearTimeout(this.qTimer); this.qTimer = setTimeout(() => this.setQuery(this.qInput.value), 200); });
     this.appInput = h('input', { class: 'input', placeholder: t('全部应用'), title: t('只看某个应用：填写包名后回车'), spellcheck: 'false' });
     this.appInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); this.sendPkg(this.appInput.value.trim()); } });
     this.appInput.addEventListener('change', () => this.sendPkg(this.appInput.value.trim()));
     this.stateEl = h('span', { class: 'lstate' });
     this.pauseBtn = ib('pause', t('暂停'), () => this.togglePause());
     this.list = h('div', { class: 'lbody' });
+    // 上下两端的“加载中”占位：滚到附近时取更早 / 更新的日志
+    this.topEl = h('div', { class: 'lmore', hidden: true }, t('加载中…'));
+    this.endEl = h('div', { class: 'lmore', hidden: true }, t('加载中…'));
+    this.list.append(this.topEl, this.endEl);
     // 右键菜单只在列表上注册一次，取行上的 _e
     ctxMenu(this.list, (target) => {
       const row = target && target.closest ? target.closest('.ll') : null;
       const e = row && row._e;
-      return e && typeof pluginMenuItems === 'function' ? pluginMenuItems(this.v.host, 'logcat', { serial: this.v.dev.serial, line: e.raw }) : [];
+      if (!e) return [];
+      const items = [{ icon: 'copy', label: t('复制'), fn: () => copyText(e.raw) }];
+      if (typeof pluginMenuItems === 'function') items.push(...pluginMenuItems(this.v.host, 'logcat', { serial: this.v.dev.serial, line: e.raw }));
+      return items;
     });
+    this.observer = new IntersectionObserver((entries) => {
+      for (const en of entries) {
+        if (!en.isIntersecting) continue;
+        if (en.target === this.topEl) this.more('up');
+        else if (en.target === this.endEl) this.more('down');
+      }
+    }, { root: this.list, rootMargin: '400px 0px' });
+    this.observer.observe(this.topEl);
+    this.observer.observe(this.endEl);
     this.onVis = () => { if (!document.hidden) this.wake(); };
     document.addEventListener('visibilitychange', this.onVis);
-    this.jump = h('button', { class: 'ljump', type: 'button', hidden: true, onclick: () => { this.follow = true; if (this.stale) this.rerender(); else { this.list.scrollTop = this.list.scrollHeight; this.jump.hidden = true; } } }, t('跳到最新'));
+    this.jump = h('button', { class: 'ljump', type: 'button', hidden: true, onclick: () => { this.follow = true; this.view(); } }, t('跳到最新'));
     this.list.addEventListener('scroll', () => {
-      this.follow = this.list.scrollTop + this.list.clientHeight >= this.list.scrollHeight - 24;
+      const st = this.list.scrollTop, bottom = st + this.list.clientHeight;
+      this.follow = bottom >= this.list.scrollHeight - 24;
+      if (!this.follow) this.pinBottom = false;
       this.jump.hidden = this.follow;
-      // 滚回底部时把积压的整块补上
-      if (this.follow && this.stale) this.rerender();
+      if (this.follow && this.stale) return this.view();
+      // 滚到两端附近就接着取一段（滚动事件比 IntersectionObserver 可靠，后者只用来提前取）
+      if (st < 300) this.more('up');
+      else if (bottom > this.list.scrollHeight - 300) this.more('down');
     });
+    // 内容是逐个元素画出来的，滚到“最新”时要在绘制后校正，否则会差几行
+    this.pinBottom = false;
     this.el = h('div', { class: 'lpanel' },
       h('div', { class: 'lhead' }, h('span', { class: 'ltitle' }, t('日志')), this.stateEl,
-        this.pauseBtn, ib('trash', t('清空'), () => this.clear()), ib('download', t('保存为文件'), () => this.save()), ib('x', t('关闭日志'), () => v.toggleLog(false))),
-      h('div', { class: 'lbar' }, lv, this.qInput,
-        h('div', { class: 'lapp' }, this.appInput, ib('target', t('只看当前前台应用'), () => this.sendPkg('@top')))),
+        this.pauseBtn, ib('eraser', t('只看之后的新日志'), () => this.view({ clear: true })),
+        ib('download', t('保存为文件'), () => this.save()), ib('x', t('关闭日志'), () => v.toggleLog(false))),
+      h('div', { class: 'lbar' }, lv, this.qInput, this.qList,
+        h('div', { class: 'lapp' }, this.appInput, ib('target', t('只看当前前台应用'), () => this.sendForeground()))),
       this.list, this.jump);
+    this.syncState();
     this.connect();
   }
 
+  // ---------------- 连接 ----------------
   connect() {
     if (this.ws) { const w = this.ws; this.ws = null; try { w.close(); } catch {} }
-    const p = new URLSearchParams({ serial: this.v.dev.serial, peer: this.v.host.id, lang: LANG });
+    const p = new URLSearchParams({ serial: this.v.dev.serial, peer: this.v.host.id, lang: LANG, v: '2' });
     const tk = pref.get('token', ''); if (tk) p.set('token', tk);
     const ws = this.ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/logcat?' + p);
     this.ended = false;
-    this.setState(t('正在连接…'));
-    ws.onopen = () => { this.setState(''); this.sendLv(); if (this.pkg) this.sendPkg(this.pkg); };
-    ws.onmessage = e => {
-      const m = JSON.parse(e.data);
-      if (m.type === 'lines') this.add(m.l);
-      else if (m.type === 'filter') this.onFilter(m);
-      else if (m.type === 'notice') toast(m.msg);
-      else if (m.type === 'end') { this.ended = true; this.setState(m.msg, true); }
+    ws.onopen = () => {
+      this.setState('');
+      this.view();
+      if (this.pkg) this.send({ t: 'pkg', name: this.pkg });
     };
-    ws.onclose = () => { if (this.ws === ws && !this.ended) this.setState(t('日志连接已断开'), true); };
+    ws.onmessage = e => {
+      if (this.ws !== ws) return;
+      let m;
+      try { m = JSON.parse(e.data); } catch { return; }
+      switch (m.type) {
+        case 'lines': this.add(m); break;
+        case 'page': this.onPage(m); break;
+        case 'hello':
+        case 'state': this.online = m.online; this.syncState(); break;
+        case 'app': this.appRunning = m.running; this.syncState(); break;
+        case 'top': this.sendPkg(m.pkg); toast(t('只看 {0}', m.pkg)); break;
+        case 'notice': toast(m.msg); break;
+      }
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws || this.ended) return;
+      this.ended = true;
+      this.setState(t('日志连接已断开，正在重试…'));
+      setTimeout(() => { if (this.ws === ws) this.connect(); }, 2000);
+    };
   }
   destroy() {
     clearTimeout(this.timer); this.timer = 0;
+    clearTimeout(this.qTimer);
     document.removeEventListener('visibilitychange', this.onVis);
+    this.observer.disconnect();
     const w = this.ws; this.ws = null; if (w) try { w.close(); } catch {}
   }
 
-  setState(text, retry) {
-    this.stateEl.replaceChildren(text, retry ? h('button', { class: 'linkbtn', type: 'button', onclick: () => this.connect() }, t(' 重连')) : '');
+  // ---------------- 状态行 ----------------
+  setState(text) {
+    this.stateTxt = text || '';
+    this.syncState();
+  }
+  syncState() {
+    const parts = [];
+    if (this.stateTxt) parts.push(this.stateTxt);
+    else if (!this.online) parts.push(t('设备未连接'));
+    if (this.pkg) parts.push(this.appRunning === false ? this.pkg + t('（未运行）') : this.pkg);
+    if (this.paused) parts.push(t('已暂停{0}', this.pending ? t(' · 新增 {0} 行', this.pending) : ''));
+    const text = parts.join(' · ');
+    this.stateEl.textContent = text;
     this.stateEl.title = text;
   }
-  updateState() {
-    const parts = [];
-    if (this.pkg) parts.push(this.pids.size ? this.pkg : this.pkg + t('（未运行）'));
-    if (this.paused) parts.push(t('已暂停{0}', this.pending ? t(' · 新增 {0} 行', this.pending) : ''));
-    this.setState(parts.join(' · '));
-  }
 
+  // ---------------- 与服务端通信 ----------------
+  ready() { return this.ws && this.ws.readyState === 1; }
+  send(o) { if (this.ready()) this.ws.send(JSON.stringify(o)); }
+  /** 当前过滤条件（不含分页参数） */
+  spec() {
+    return { lv: this.minLv, inc: this.inc, exc: this.exc, tags: this.tags, xtags: this.xtags, pkg: this.pkg, floor: this.clearFrom };
+  }
+  /** 按当前过滤条件取最新的一段 */
+  view(extra = {}) {
+    if (!this.ready()) return;
+    this.live = [];
+    this.loading = null;
+    this.topEl.hidden = true;
+    this.endEl.hidden = true;
+    this.send({ t: 'view', g: ++this.gen, ...this.spec(), limit: LOG_PAGE, ...extra });
+  }
+  /** 往前（up）或往后（down）再取一段 */
+  more(dir) {
+    if (!this.ready() || this.loading) return;
+    // 内容不满一屏时上面会一直露着：不往前翻，否则会一页页把整个记录都拉下来
+    if (dir === 'up' && (this.top || this.list.scrollHeight <= this.list.clientHeight)) return;
+    if (dir === 'down' && this.end) return;
+    this.loading = dir;
+    const el = dir === 'up' ? this.topEl : this.endEl;
+    el.hidden = false;
+    el.textContent = t('加载中…');
+    clearTimeout(this.layout);
+    this.layout = setTimeout(() => { this.loading = null; el.hidden = true; }, 10000);
+    this.send({ t: 'more', g: this.gen, dir, from: dir === 'up' ? this.oldest : this.newest, limit: LOG_PAGE });
+  }
   sendPkg(name) {
-    if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify({ t: 'pkg', name }));
+    if (name === this.pkg) return;
+    this.pkg = name;
+    this.appRunning = null;
+    if (document.activeElement !== this.appInput) this.appInput.value = name;
+    this.send({ t: 'pkg', name });
+    this.view();
   }
-  /** 把最低级别告诉后端（老版本忽略这条消息） */
-  sendLv() {
-    if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify({ t: 'lv', min: this.minLv }));
-  }
-  onFilter(m) {
-    if (m.pkg !== this.pkg) { this.pkg = m.pkg; this.pids = new Set(); }
-    // 记住应用历次的进程号，重启后之前的日志仍然可见
-    for (const p of m.pids) this.pids.add(p);
-    if (document.activeElement !== this.appInput) this.appInput.value = m.pkg;
-    this.updateState();
-    this.rerender();
+  sendForeground() { this.send({ t: 'top' }); }
+
+  onPage(m) {
+    if (m.g !== this.gen) return;
+    clearTimeout(this.layout);
+    if (m.pkg !== undefined) this.appRunning = m.pkg ? !!m.running : null;
+    if (m.floor !== undefined) this.clearFrom = m.floor;
+    const rows = m.l.map((raw, i) => this.decode(raw, m.q[i]));
+    if (m.dir === 'init') {
+      this.rows = rows;
+      this.oldest = m.q.length ? m.q[0] : this.clearFrom;
+      this.newest = m.q.length ? m.q[m.q.length - 1] : this.clearFrom;
+      this.top = !!m.top;
+      this.end = !!m.end;
+      this.loading = null;
+      this.stale = false;
+      this.follow = true;
+      this.render();
+      this.syncState();
+      return;
+    }
+    if (m.dir === 'up') {
+      const before = this.list.scrollHeight, at = this.list.scrollTop;
+      this.rows = rows.concat(this.rows);
+      if (m.q.length) this.oldest = m.q[0];
+      this.top = !!m.top;
+      this.render();
+      // 保持正在看的那一行不动
+      this.list.scrollTop = at + (this.list.scrollHeight - before);
+      this.follow = false;
+      this.jump.hidden = false;
+    } else {
+      this.rows = this.rows.concat(rows);
+      if (m.q.length) this.newest = m.q[m.q.length - 1];
+      this.end = !!m.end;
+      // 先画占位的高度，滚到新内容上再换成真的
+      const frag = document.createDocumentFragment();
+      for (const r of rows) frag.append(this.row(r));
+      this.list.append(frag);
+      this.trim();
+      if (this.end) this.follow = true;
+    }
+    this.loading = null;
+    this.topEl.hidden = true;
+    this.endEl.hidden = this.end;
+    if (this.follow) this.pin();
   }
 
-  setQuery(s) {
-    this.words = s.toLowerCase().split(/\s+/).filter(Boolean).map(w => w.startsWith('-') && w.length > 1 ? { neg: true, w: w.slice(1) } : { neg: false, w });
+  // ---------------- 新日志 ----------------
+  add(m) {
+    if (m.g !== this.gen) return;
+    if (document.hidden || this.el.offsetParent === null) { this.stale = true; return; }
+    this.live.push(m);
+    this.schedule();
   }
-  parse(raw) {
-    const m = LOG_RE.exec(raw);
-    return m ? { raw, t: m[1], pid: +m[2], lc: m[3], lv: LOG_LV[m[3]], msg: m[4] } : { raw, t: '', pid: 0, lc: '', lv: -1, msg: raw };
+  schedule() {
+    if (this.timer) return;
+    this.timer = setTimeout(() => { this.timer = 0; this.flush(); }, LOG_TICK);
   }
-  match(e) {
-    if (e.lv >= 0 && e.lv < this.minLv) return false;
-    if (e.lv < 0 && (this.minLv > 0 || this.pkg)) return false;
-    if (this.pkg && !this.pids.has(e.pid) && !e.raw.includes(this.pkg)) return false;
-    if (this.words.length) {
-      const low = e.low || (e.low = e.raw.toLowerCase());
-      for (const { neg, w } of this.words) if (low.includes(w) === neg) return false;
+  /** 把攒下的新日志画出来 */
+  flush() {
+    const live = this.live;
+    this.live = [];
+    if (!live.length) return;
+    const total = live.reduce((n, b) => n + b.l.length, 0);
+    // 暂停、面板收起来、或者用户滚上去看历史：不画，等回到最新时重新取
+    if (this.paused) { this.pending += total; this.syncState(); return; }
+    if (!this.follow) { this.stale = true; this.jump.hidden = false; return; }
+    // 一次来了很多行（或者在别处积压过）：直接重新取一段，比自己逐行画快
+    if (total > 400 || this.stale) { this.view(); return; }
+    const hlOn = this.pluginHL();
+    const frag = document.createDocumentFragment();
+    const atBottom = this.follow;
+    for (const b of live) {
+      for (let i = 0; i < b.l.length; i++) {
+        const r = this.decode(b.l[i], b.q[i]);
+        this.rows.push(r);
+        frag.append(this.row(r, hlOn));
+        this.newest = r.seq;
+      }
     }
-    return true;
+    this.list.append(frag);
+    this.trim();
+    if (atBottom) this.pin();
   }
-  /** 一行日志；hlOn 表示插件贡献了高亮 */
+  /** 滚到底，并在下一帧再校正一次 */
+  pin() {
+    this.pinBottom = true;
+    const go = () => { this.list.scrollTop = this.list.scrollHeight; };
+    go();
+    if (this.pinRaf) return;
+    this.pinRaf = requestAnimationFrame(() => { this.pinRaf = 0; if (this.pinBottom) go(); });
+  }
+  /** 只保留最近 LOG_DOM 行 */
+  trim() {
+    const extra = this.rows.length - LOG_DOM;
+    if (extra <= 0) return;
+    this.rows.splice(0, extra);
+    for (let i = 0; i < extra && this.list.firstChild; i++) {
+      if (this.list.firstChild === this.topEl) break;
+      this.list.firstChild.remove();
+    }
+  }
+  /** 面板重新显示、或者滚动到底时补一次 */
+  wake() {
+    if (this.stale && !this.paused) this.view();
+    else if (this.live.length && this.follow) this.schedule();
+  }
+
+  // ---------------- 显示 ----------------
+  decode(raw, seq) {
+    const m = LOG_RE.exec(raw);
+    if (!m) return { raw, seq, t: '', pid: 0, lc: '', lv: -1, tag: '', msg: raw };
+    // m[4] 是级别之后的 "Tag: 正文"，拆成 Tag 和正文分别显示（Tag 可点击过滤）
+    const body = m[4], i = body.indexOf(': ');
+    const tag = i > 0 ? body.slice(0, i).trim() : '';
+    return { raw, seq, t: m[1], pid: +m[2], lc: m[3], lv: LOG_LV[m[3]], tag, msg: tag ? body.slice(i + 2) : body };
+  }
   row(e, hlOn) {
     if (e.lv < 0) return h('div', { class: 'll lm' }, e.msg);
-    const el = h('div', { class: 'll l' + e.lv }, h('span', { class: 'lt' }, e.t), ' ', h('b', {}, e.lc), ' ', e.msg);
+    let tag = null;
+    if (e.tag) {
+      tag = h('b', { class: 'ltag', title: t('只看这个 Tag'), onclick: (ev) => { ev.stopPropagation(); this.tagOnly(e.tag); } }, e.tag);
+      if (this.tagSeen.size < 500) this.tagSeen.add(e.tag);
+    } else {
+      tag = h('b', {}, e.lc);
+    }
+    const el = h('div', { class: 'll l' + e.lv }, h('span', { class: 'lt' }, e.t), ' ', tag, h('span', { class: 'lm2' }, e.msg));
     // 插件贡献的日志高亮（不区分大小写的子串匹配）
     if (hlOn) {
       const hl = pluginLogHighlight(e.raw, e.tag);
@@ -136,94 +330,75 @@ class LogPanel {
     el._e = e;
     return el;
   }
-  /** 插件有没有贡献日志高亮：没有就不用逐行调用 */
+  render() {
+    const hlOn = this.pluginHL();
+    const frag = document.createDocumentFragment();
+    for (const e of this.rows) frag.append(this.row(e, hlOn));
+    this.list.replaceChildren(this.topEl, this.endEl, frag);
+    this.topEl.hidden = true;
+    this.endEl.hidden = this.end;
+    this.pin();
+    this.jump.hidden = this.follow;
+    this.fillTags();
+  }
   pluginHL() {
     if (typeof pluginContribCached !== 'function') return false;
     const d = pluginContribCached('');
     return !!(d && d.loghl && d.loghl.length);
   }
+  /** 见过的 Tag 作为输入框的候选 */
+  fillTags() {
+    this.qList.replaceChildren(...[...this.tagSeen].slice(-80).map(x => h('option', { value: 'tag:' + x })));
+  }
 
-  add(lines) {
-    for (const raw of lines) {
-      const e = this.parse(raw);
-      this.buf.push(e);
-      if (this.match(e)) { if (this.paused) this.pending++; else this.queue.push(e); }
+  // ---------------- 过滤 ----------------
+  /** "标签"、"关键字"、"-排除"、"tag:x"（按 Tag 过滤） */
+  setQuery(s) {
+    this.inc = []; this.exc = []; this.tags = []; this.xtags = [];
+    for (const w of s.toLowerCase().split(/\s+/).filter(Boolean)) {
+      const neg = w.startsWith('-') && w.length > 1;
+      const word = neg ? w.slice(1) : w;
+      if (word.startsWith('tag:') && word.length > 4) (neg ? this.xtags : this.tags).push(word.slice(4));
+      else (neg ? this.exc : this.inc).push(word);
     }
-    // 攒出一段余量再截断，避免每批都搬整个数组
-    if (this.buf.length > LOG_MAX + 2000) this.buf.splice(0, this.buf.length - LOG_MAX);
-    if (this.paused) { this.updateState(); return; }
-    this.schedule();
+    this.view();
   }
-  /** 安排一次刷新：最多每 LOG_TICK 毫秒一次 */
-  schedule() {
-    if (this.timer || !this.queue.length) return;
-    this.timer = setTimeout(() => { this.timer = 0; this.flush(); }, LOG_TICK);
-  }
-  flush() {
-    const q = this.queue;
-    this.queue = [];
-    if (!q.length) return;
-    // 页面在后台、面板收起来了，或者用户滚上去看历史：先不动 DOM，等回到最新 / 重新显示时整块重画
-    if (document.hidden || this.el.offsetParent === null || !this.follow) { this.stale = true; return; }
-    if (this.stale) return this.rerender();
-    if (q.length > LOG_BATCH) return this.rerender();
-    const hlOn = this.pluginHL();
-    const frag = document.createDocumentFragment();
-    for (const e of q) frag.append(this.row(e, hlOn));
-    this.list.append(frag);
-    this.rows += q.length;
-    // 超出上限的旧行一次性删掉
-    const extra = this.rows - LOG_DOM;
-    if (extra > 0 && this.list.firstChild) {
-      const range = document.createRange();
-      range.setStartBefore(this.list.firstChild);
-      const upto = this.list.children[extra];
-      if (upto) range.setEndBefore(upto); else range.setEnd(this.list, this.list.childNodes.length);
-      range.deleteContents();
-      this.rows -= extra;
-    }
-    if (this.follow) this.list.scrollTop = this.list.scrollHeight;
-  }
-  rerender() {
-    clearTimeout(this.timer); this.timer = 0;
-    this.queue = [];
-    if (document.hidden || this.el.offsetParent === null) { this.stale = true; return; }
-    this.stale = false;
-    const hlOn = this.pluginHL();
-    const out = [];
-    for (let i = this.buf.length - 1; i >= 0 && out.length < LOG_DOM; i--) if (this.match(this.buf[i])) out.push(this.buf[i]);
-    const frag = document.createDocumentFragment();
-    for (let i = out.length - 1; i >= 0; i--) frag.append(this.row(out[i], hlOn));
-    this.list.replaceChildren(frag);
-    this.rows = out.length;
-    this.follow = true; this.jump.hidden = true;
-    this.list.scrollTop = this.list.scrollHeight;
-  }
-  /** 面板重新显示时补一次刷新 */
-  wake() {
-    if (this.stale) this.rerender();
-    else if (this.queue.length) this.schedule();
+  /** 点 Tag：只看它；已经只看它时再点一次取消 */
+  tagOnly(tag) {
+    const only = this.tags.length === 1 && this.tags[0] === tag.toLowerCase() && !this.inc.length && !this.exc.length;
+    this.qInput.value = only ? '' : 'tag:' + tag;
+    this.setQuery(this.qInput.value);
   }
   togglePause() {
     this.paused = !this.paused;
     this.pauseBtn.innerHTML = svg(this.paused ? 'play' : 'pause');
     this.pauseBtn.title = this.paused ? t('继续') : t('暂停');
     this.pauseBtn.classList.toggle('on', this.paused);
-    if (!this.paused) { this.pending = 0; this.rerender(); }
-    this.updateState();
+    if (!this.paused) { this.pending = 0; this.view(); }
+    this.syncState();
   }
-  clear() {
-    clearTimeout(this.timer); this.timer = 0;
-    this.buf = []; this.queue = []; this.pending = 0; this.rows = 0; this.stale = false;
-    this.follow = true; this.jump.hidden = true;
-    this.list.replaceChildren(); this.updateState();
-  }
-  save() {
-    const lines = this.buf.filter(e => this.match(e)).map(e => e.raw);
-    if (!lines.length) { toast(t('没有可保存的日志')); return; }
-    const name = (this.v.dev.model || this.v.dev.serial).replace(/[^\w.-]/g, '_');
-    const a = h('a', { href: URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/plain' })), download: `${name}-logcat-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}.txt` });
-    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    toast(t('已保存 {0} 行日志', lines.length));
+
+  // ---------------- 保存 ----------------
+  async save() {
+    const spec = this.spec();
+    const tt = toast(t('正在导出日志…'), { sticky: true });
+    try {
+      const qs = new URLSearchParams({ serial: this.v.dev.serial, peer: this.v.host.id, spec: JSON.stringify(spec) });
+      const r = await fetch(withToken('/api/logs/export?' + qs));
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+      const text = await r.text();
+      if (!text.trim()) { tt.close?.(); toast(t('没有可保存的日志')); return; }
+      const name = (this.v.dev.model || this.v.dev.serial).replace(/[^\w.-]/g, '_');
+      const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/plain' })), download: `${name}-logcat-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}.txt` });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      tt.close?.();
+      toast(t('已保存 {0} 行日志', text.split('\n').filter(Boolean).length));
+    } catch (e) {
+      tt.close?.();
+      toast(String(e.message || e), 'bad');
+    }
   }
 }

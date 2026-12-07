@@ -877,6 +877,7 @@ addEventListener('message', (e) => {
   const d = e.data;
   if (!d || typeof d !== 'object' || d.__droidbridge !== 1) return;
   if (d.t === 'open') { pluginOpenUrl(ctx.plugin, d.url, { name: d.name, title: d.title, mode: d.mode }); return; }
+  if (d.t === 'settings') { pluginOpenSettings(ctx.plugin); return; }
   if (d.t === 'notify') {
     const kind = d.kind === 'error' ? 'bad' : d.kind === 'warn' ? 'warn' : d.kind === 'ok' ? 'ok' : undefined;
     toast(pluginTxt(d.text), { kind, ms: 5000 });
@@ -1766,6 +1767,13 @@ function pluginToolbarEntries(devId, pinned) {
 
 function pluginViewerUpdate(v) {
   if (!v || !v.plugBtn) return;
+  // 插件通过 adb 操作设备，鸿蒙设备上不显示插件入口
+  if (v.harmony) {
+    v.plugPins.replaceChildren();
+    v.plugBtn.hidden = true;
+    pluginDockClose(v);
+    return;
+  }
   const devId = pluginDevId(v.host, v.dev.serial);
   const panels = pluginPanelsFor(devId, 'device');
   const menus = pluginToolbarEntries(devId, false);

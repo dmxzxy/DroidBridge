@@ -49,9 +49,12 @@ Source: "{#SourceDir}\droidbridge-server.exe"; DestDir: "{app}"; Flags: ignoreve
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\scrcpy-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\hosscrcpy-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\start.bat"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\start-server.bat"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\platform-tools\*"; DestDir: "{app}\platform-tools"; Flags: ignoreversion recursesubdirs createallsubdirs
+; tailcat（跨网络连接，实验性）：开发机没有下载时不打进安装包
+Source: "{#SourceDir}\tailcat\*"; DestDir: "{app}\tailcat"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 ; data 目录由程序运行时创建（设备列表、相册、更新缓存），不随安装包分发，卸载时也不删除
 
 [Icons]

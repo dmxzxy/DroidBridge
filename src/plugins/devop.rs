@@ -264,7 +264,7 @@ mod tests {
     use super::*;
 
     fn peer() -> peers::Peer {
-        peers::Peer { id: "p1".into(), name: "PCB".into(), addr: "127.0.0.1:1".into(), token: None, ssh: None }
+        peers::Peer { id: "p1".into(), name: "PCB".into(), addr: "127.0.0.1:1".into(), token: None, ssh: None, link: None }
     }
 
     #[test]

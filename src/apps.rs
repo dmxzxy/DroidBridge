@@ -6,7 +6,7 @@
 use crate::{adb, logcat::valid_pkg, AppState};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// 与投屏使用的 jar 分开放，避免和正在启动的投屏互相覆盖、删除
@@ -58,6 +58,28 @@ fn parse_ps(out: &str) -> HashSet<String> {
     out.lines().filter_map(|l| l.split_whitespace().last()).map(|n| n.split(':').next().unwrap_or(n).to_string()).collect()
 }
 
+/// 从 `dumpsys package packages` 的输出里取出每个包的版本名（versionName）
+fn parse_versions(out: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut pkg = None;
+    for line in out.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("Package [") {
+            pkg = rest.split(']').next().filter(|p| valid_pkg(p)).map(str::to_string);
+        } else if let Some(v) = l.strip_prefix("versionName=") {
+            if let Some(p) = &pkg {
+                map.insert(p.clone(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+/// 各包的版本名：一次 dumpsys 读出全部；读不到（旧系统、被厂商删减）时为空表
+async fn versions(adb_path: &std::path::Path, s: &str) -> HashMap<String, String> {
+    adb::run_timeout(adb_path, &["-s", s, "shell", "dumpsys package packages"], Duration::from_secs(30)).await.map(|o| parse_versions(&o)).unwrap_or_default()
+}
+
 pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String> {
     let adb_path = &st.cfg.adb;
     let s = r.serial.as_str();
@@ -79,9 +101,16 @@ pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String
         apps = all.into_iter().map(|p| App { system: !user.contains(&p), name: String::new(), pkg: p }).collect();
     }
     let running = adb::run(adb_path, &["-s", s, "shell", "ps -A -o NAME 2>/dev/null || ps"]).await.map(|o| parse_ps(&o)).unwrap_or_default();
+    let versions = versions(adb_path, s).await;
     let list: Vec<_> = apps
         .iter()
-        .map(|a| json!({"pkg": a.pkg, "name": a.name, "system": a.system, "running": running.contains(&a.pkg)}))
+        .map(|a| {
+            let mut v = json!({"pkg": a.pkg, "name": a.name, "system": a.system, "running": running.contains(&a.pkg)});
+            if let Some(ver) = versions.get(&a.pkg) {
+                v["version"] = json!(ver);
+            }
+            v
+        })
         .collect();
     Ok(json!({"apps": list, "named": named}))
 }
@@ -173,5 +202,16 @@ mod tests {
         assert_eq!(parse_pm("package:com.a.b\r\npackage:x.y\n"), vec!["com.a.b", "x.y"]);
         let ps = parse_ps("NAME\ninit\ncom.a.b\ncom.a.b:remote\n");
         assert!(ps.contains("com.a.b") && ps.contains("init"));
+    }
+
+    #[test]
+    fn versions_from_dumpsys() {
+        let out = "Activity Resolver Table:\n  Non-Data Actions:\nPackages:\n  Package [com.android.settings] (abc123):\n    userId=1000\n    pkg=Package{com.android.settings}\n    codePath=/system/priv-app\n    versionName=14\n    versionCode=34\n    Package [com.example.game] (def):\n    codePath=/data/app\n    versionName=2.4.1\n    versionCode=241\n  Package [com.bad;pkg] (x):\n    versionName=1\n  Hidden system packages:\n  Package [com.android.se] (y):\n    versionName=13\n";
+        let v = parse_versions(out);
+        assert_eq!(v.get("com.android.settings").map(String::as_str), Some("14"));
+        assert_eq!(v.get("com.example.game").map(String::as_str), Some("2.4.1"));
+        assert_eq!(v.get("com.android.se").map(String::as_str), Some("13"), "隐藏的系统包也要认");
+        assert!(!v.contains_key("com.bad;pkg"), "包名不合法的不收");
+        assert!(!v.contains_key("versionName"));
     }
 }

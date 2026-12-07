@@ -104,31 +104,142 @@ pub async fn media_dir(st: &AppState) -> PathBuf {
 #[derive(Default, Clone)]
 pub struct Settings {
     pub media_dir: Option<PathBuf>,
+    /// hdc 可执行文件的路径（用于鸿蒙设备）
+    pub hdc: Option<String>,
 }
 
 fn settings_path(st: &AppState) -> PathBuf {
     st.cfg.data_dir.join("settings.json")
 }
 
-pub async fn load_settings(st: &AppState) -> Settings {
+/// settings.json 的完整内容（读不到或格式错误时为空对象）；其他键原样保留
+pub(crate) async fn load_settings_raw(st: &AppState) -> serde_json::Map<String, serde_json::Value> {
     let p = settings_path(st);
     let raw = tokio::fs::read(&p).await.ok();
-    let media_dir = raw
-        .as_deref()
+    raw.as_deref()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-        .and_then(|v| v.get("media_dir").and_then(|d| d.as_str()).map(PathBuf::from));
-    Settings { media_dir }
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
 }
 
-async fn save_settings(st: &AppState, media_dir: PathBuf) -> Result<(), String> {
+pub(crate) async fn save_settings_raw(st: &AppState, v: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     let p = settings_path(st);
     if let Some(dir) = p.parent() {
         let _ = tokio::fs::create_dir_all(dir).await;
     }
-    let v = serde_json::json!({ "media_dir": media_dir.to_string_lossy() });
-    let data = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    let data = serde_json::to_vec_pretty(&serde_json::Value::Object(v)).map_err(|e| e.to_string())?;
     tokio::fs::write(&p, data).await.map_err(|e| e.to_string())
 }
+
+pub async fn load_settings(st: &AppState) -> Settings {
+    let v = load_settings_raw(st).await;
+    let media_dir = v.get("media_dir").and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let hdc = v.get("hdc").and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    Settings { media_dir, hdc }
+}
+
+/// 保存设置；`keep_hdc` 为 true 时保留原来的 hdc 路径
+async fn save_settings(st: &AppState, media_dir: PathBuf, hdc: Option<String>, keep_hdc: bool) -> Result<(), String> {
+    let mut v = load_settings_raw(st).await;
+    let hdc = if keep_hdc { v.get("hdc").and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(str::to_string) } else { hdc };
+    v.insert("media_dir".into(), serde_json::json!(media_dir.to_string_lossy()));
+    v.insert("hdc".into(), serde_json::json!(hdc));
+    save_settings_raw(st, v).await
+}
+
+// ---------------------------------------------------------------- 按设备保存的投屏参数
+
+/// 设备标识（uid 或 serial）的合法形式
+fn valid_device_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
+}
+
+/// 全部设备的投屏参数：{ <设备标识>: { size, rate, fps } }
+pub async fn device_quality_get_handler(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let st2 = st.clone();
+    crate::local_or_peer(&st, &q, "GET", "/api/device-settings", b"", || async move {
+        let v = load_settings_raw(&st2).await;
+        Ok(v.get("device_quality").cloned().unwrap_or_else(|| serde_json::json!({})))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+pub struct DeviceQualityReq {
+    /// 留空（None）的项表示不改；三项都没有表示清除这台设备的单独设置
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub rate: Option<String>,
+    #[serde(default)]
+    pub fps: Option<String>,
+}
+
+/// 保存（或清除）一台设备的投屏参数；需要管理权限。远程电脑上的设备写到那台电脑上
+pub async fn device_quality_put_handler(
+    State(st): State<Shared>,
+    ident: Option<axum::Extension<crate::access::Ident>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = crate::require_manage(&ident).err() {
+        return r;
+    }
+    if !valid_device_id(&id) {
+        return err_resp(StatusCode::BAD_REQUEST, &tr!("设备标识不正确", "Invalid device id"));
+    }
+    if let Some(r) = parse_device_quality(&body).err() {
+        return r;
+    }
+    let st2 = st.clone();
+    let b = body.clone();
+    let path = format!("/api/device-settings/{}", crate::util::url_encode(&id));
+    crate::local_or_peer(&st, &q, "PUT", &path, &body, || async move {
+        let req: DeviceQualityReq = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+        let mut v = load_settings_raw(&st2).await;
+        let mut map = v.get("device_quality").and_then(|d| d.as_object().cloned()).unwrap_or_default();
+        let entry = map.get_mut(&id).and_then(|e| e.as_object_mut());
+        let update = |e: &mut serde_json::Map<String, serde_json::Value>, k: &str, val: &Option<String>| {
+            if let Some(s) = val {
+                e.insert(k.to_string(), serde_json::json!(s));
+            }
+        };
+        match (entry, req.size.is_none() && req.rate.is_none() && req.fps.is_none()) {
+            (_, true) => {
+                map.remove(&id);
+            }
+            (Some(e), false) => {
+                update(e, "size", &req.size);
+                update(e, "rate", &req.rate);
+                update(e, "fps", &req.fps);
+            }
+            (None, false) => {
+                let mut e = serde_json::Map::new();
+                update(&mut e, "size", &req.size);
+                update(&mut e, "rate", &req.rate);
+                update(&mut e, "fps", &req.fps);
+                map.insert(id.clone(), serde_json::Value::Object(e));
+            }
+        }
+        v.insert("device_quality".into(), serde_json::Value::Object(map.clone()));
+        save_settings_raw(&st2, v).await?;
+        Ok(map.get(&id).cloned().unwrap_or(serde_json::Value::Null))
+    })
+    .await
+}
+
+/// 请求体里的参数只能是允许的选项值
+fn parse_device_quality(body: &[u8]) -> Result<DeviceQualityReq, Response> {
+    let req: DeviceQualityReq = serde_json::from_slice(body).map_err(|_| err_resp(StatusCode::BAD_REQUEST, &tr!("请求内容不正确", "Invalid request")))?;
+    let ok = |v: &Option<String>, allowed: &[&str]| v.as_deref().map_or(true, |s| allowed.contains(&s));
+    if !ok(&req.size, &["720", "1280", "1920", "0"]) || !ok(&req.rate, &["2000000", "4000000", "8000000", "16000000", "32000000"]) || !ok(&req.fps, &["30", "60", "90"]) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, &tr!("投屏参数不正确", "Invalid picture settings")));
+    }
+    Ok(req)
+}
+
+
 
 /// 解析安全的文件名（校验目录穿越），并返回其在媒体目录中的绝对路径。
 async fn resolve_path(st: &AppState, name: &str) -> Result<PathBuf, String> {
@@ -310,23 +421,37 @@ pub async fn rec_abort(st: &AppState, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 删除一个媒体文件。
+/** 删除一个媒体文件。 */
 pub async fn delete(st: &AppState, name: &str) -> Result<(), String> {
     let p = resolve_path(st, name).await?;
     tokio::fs::remove_file(&p).await.map_err(|e| e.to_string())
 }
 
-/// 在系统文件管理器中打开并选中文件（仅本机）。
-pub async fn reveal(st: &AppState, name: &str) -> Result<(), String> {
+/// 批量删除媒体文件：逐个删除，返回删不掉的文件及原因
+pub async fn delete_many(st: &AppState, names: &[String]) -> serde_json::Value {
+    let mut failed = Vec::new();
+    for name in names {
+        if let Err(e) = delete(st, name).await {
+            failed.push(serde_json::json!({ "name": name, "error": e }));
+        }
+    }
+    serde_json::json!({ "ok": failed.is_empty(), "failed": failed })
+}
+
+/// 在系统文件管理器中打开并选中文件（仅本机调用方使用）。
+async fn reveal(st: &AppState, name: &str) -> Result<(), String> {
     let p = resolve_path(st, name).await?;
-    let p = p.to_string_lossy().to_string();
+    reveal_path(&p.to_string_lossy())
+}
+
+/// 用系统文件管理器打开 p 所在的文件夹并选中它（Linux 只能打开所在目录）
+pub fn reveal_path(p: &str) -> Result<(), String> {
     let res = if cfg!(windows) {
-        std::process::Command::new("explorer").arg("/select,").arg(&p).spawn()
+        std::process::Command::new("explorer").arg("/select,").arg(p).spawn()
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg("-R").arg(&p).spawn()
+        std::process::Command::new("open").arg("-R").arg(p).spawn()
     } else {
-        // Linux 无法在文件管理器中选中具体文件，打开所在目录
-        let dir = std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or(p);
+        let dir = std::path::Path::new(p).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
         std::process::Command::new("xdg-open").arg(dir).spawn()
     };
     match res {
@@ -335,21 +460,98 @@ pub async fn reveal(st: &AppState, name: &str) -> Result<(), String> {
     }
 }
 
+/// 弹出系统的“选择文件夹”对话框，返回选中的目录；取消时返回 None（仅本机）。
+/// Linux 需要 zenity 或 kdialog；都没有时提示改为手动填写路径
+pub async fn pick_folder() -> Result<Option<PathBuf>, String> {
+    tokio::task::spawn_blocking(|| {
+        use std::process::Stdio;
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        let mut cmd = pick_folder_command()?;
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        let out = cmd.output().map_err(|e| tr!("无法打开文件夹选择对话框：{e}", "Cannot open the folder picker: {e}"))?;
+        // Windows 的对话框输出 base64（中文路径不受控制台编码影响）；macOS 的 POSIX path 以 / 结尾
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        #[cfg(windows)]
+        let s = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(&raw)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        #[cfg(not(windows))]
+        let s = raw.trim_end_matches('/').to_string();
+        Ok((!s.is_empty()).then(|| PathBuf::from(s)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+fn pick_folder_command() -> Result<std::process::Command, String> {
+    let mut c = std::process::Command::new("powershell");
+    c.args([
+        "-NoProfile", "-STA", "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($f.SelectedPath)) }",
+    ]);
+    Ok(c)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_command() -> Result<std::process::Command, String> {
+    let mut c = std::process::Command::new("osascript");
+    c.args(["-e", "POSIX path of (choose folder)"]);
+    Ok(c)
+}
+
+/// Linux：zenity 或 kdialog；都没有时提示改为手动填写路径
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pick_folder_command() -> Result<std::process::Command, String> {
+    let on_path = |bin: &str| std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| d.join(bin).exists())).unwrap_or(false);
+    if on_path("zenity") {
+        let mut c = std::process::Command::new("zenity");
+        c.args(["--file-selection", "--directory"]);
+        return Ok(c);
+    }
+    if on_path("kdialog") {
+        let mut c = std::process::Command::new("kdialog");
+        c.args(["--getexistingdirectory", &std::env::var("HOME").unwrap_or_default()]);
+        return Ok(c);
+    }
+    Err(tr!("这个系统没有可用的文件夹选择对话框，请直接填写路径", "No folder picker is available on this system; enter the path directly"))
+}
+
 /// 把媒体文件放到系统剪贴板（文件形式，仅本机），之后可在飞书、微信等应用里直接粘贴发送。
 pub async fn copy(st: &AppState, name: &str) -> Result<(), String> {
-    let p = resolve_path(st, name).await?;
-    if tokio::fs::metadata(&p).await.is_err() {
-        return Err(tr!("文件不存在", "File not found"));
+    copy_many(st, &[name.to_string()]).await
+}
+
+/// 把多个媒体文件放到系统剪贴板（文件形式，仅本机）
+pub async fn copy_many(st: &AppState, names: &[String]) -> Result<(), String> {
+    let mut paths = Vec::new();
+    for name in names {
+        let p = resolve_path(st, name).await?;
+        if tokio::fs::metadata(&p).await.is_err() {
+            return Err(tr!("文件不存在", "File not found"));
+        }
+        paths.push(tokio::fs::canonicalize(&p).await.unwrap_or(p));
     }
-    let p = tokio::fs::canonicalize(&p).await.unwrap_or(p);
-    tokio::task::spawn_blocking(move || copy_file_blocking(&p))
+    if paths.is_empty() {
+        return Err(tr!("没有选择文件", "Nothing selected"));
+    }
+    tokio::task::spawn_blocking(move || copy_files_blocking(&paths))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Windows：直接写 CF_HDROP（和在资源管理器里“复制”文件一样），比起 PowerShell 快得多。
 #[cfg(windows)]
-fn copy_file_blocking(p: &FsPath) -> Result<(), String> {
+fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
@@ -360,15 +562,22 @@ fn copy_file_blocking(p: &FsPath) -> Result<(), String> {
     const DROPEFFECT_COPY: u32 = 1;
 
     // canonicalize 在 Windows 上返回 \\?\ 前缀，粘贴目标不一定认
-    let mut path = p.to_string_lossy().to_string();
-    if let Some(s) = path.strip_prefix(r"\\?\UNC\") {
-        path = format!(r"\\{s}");
-    } else if let Some(s) = path.strip_prefix(r"\\?\") {
-        path = s.to_string();
-    }
+    let plain = |p: &FsPath| {
+        let mut path = p.to_string_lossy().to_string();
+        if let Some(s) = path.strip_prefix(r"\\?\UNC\") {
+            path = format!(r"\\{s}");
+        } else if let Some(s) = path.strip_prefix(r"\\?\") {
+            path = s.to_string();
+        }
+        path
+    };
     // 文件列表：每个路径以 0 结尾，整个列表再以 0 结尾
-    let mut wide: Vec<u16> = path.encode_utf16().collect();
-    wide.extend([0, 0]);
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(plain(p).encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
     let fail = |what: &str| {
         let e = std::io::Error::last_os_error();
         tr!("无法复制到剪贴板（{what}）：{e}", "Cannot copy to clipboard ({what}): {e}")
@@ -437,9 +646,8 @@ fn copy_file_blocking(p: &FsPath) -> Result<(), String> {
 
 /// macOS / Linux：交给系统自带的命令。
 #[cfg(not(windows))]
-fn copy_file_blocking(p: &FsPath) -> Result<(), String> {
+fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    let path = p.to_string_lossy().to_string();
     #[cfg(target_os = "macos")]
     let (mut cmd, input) = {
         let mut c = Command::new("osascript");
@@ -447,9 +655,11 @@ fn copy_file_blocking(p: &FsPath) -> Result<(), String> {
             "-l",
             "JavaScript",
             "-e",
-            "function run(a){ObjC.import('AppKit');var pb=$.NSPasteboard.generalPasteboard;pb.clearContents;pb.writeObjects($([$.NSURL.fileURLWithPath(a[0])]));}",
+            "function run(a){ObjC.import('AppKit');var pb=$.NSPasteboard.generalPasteboard;pb.clearContents;pb.writeObjects(a.map(function(x){return $.NSURL.fileURLWithPath(x)}));}",
         ]);
-        c.arg(&path);
+        for p in paths {
+            c.arg(p.to_string_lossy().to_string());
+        }
         (c, None::<String>)
     };
     #[cfg(not(target_os = "macos"))]
@@ -461,8 +671,11 @@ fn copy_file_blocking(p: &FsPath) -> Result<(), String> {
         } else {
             c.args(["-selection", "clipboard", "-t", "text/uri-list", "-i"]);
         }
-        let uri = format!("file://{}\r\n", crate::util::url_encode(&path).replace("%2F", "/"));
-        (c, Some(uri))
+        let list = paths
+            .iter()
+            .map(|p| format!("file://{}\r\n", crate::util::url_encode(&p.to_string_lossy()).replace("%2F", "/")))
+            .collect::<String>();
+        (c, Some(list))
     };
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -661,11 +874,25 @@ pub async fn media_delete_handler(
     }
 }
 
+/// 批量删除：body {"names":[...]}，返回删不掉的文件 {"ok":bool,"failed":[{"name","error"}]}
+pub async fn media_delete_many_handler(State(st): State<Shared>, body: Bytes) -> Response {
+    let req: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let names: Vec<String> = req.get("names").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default();
+    if names.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, &tr!("没有选择文件", "Nothing selected"));
+    }
+    Json(delete_many(&st, &names).await).into_response()
+}
+
 pub async fn media_copy_handler(
     State(st): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
     if !crate::is_local_request(&st, &headers, Some(addr.ip()), &q) {
         return err_resp(
@@ -673,8 +900,17 @@ pub async fn media_copy_handler(
             &tr!("仅本机可执行此操作", "Only local requests can do this"),
         );
     }
-    let name = q.get("name").map(String::as_str).unwrap_or("");
-    match copy(&st, name).await {
+    // 一个文件：?name=；多个文件：body {"names":[...]}
+    let mut names: Vec<String> = q.get("name").map(String::as_str).filter(|s| !s.is_empty()).map(String::from).into_iter().collect();
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+        if let Some(a) = v.get("names").and_then(|n| n.as_array()) {
+            names = a.iter().filter_map(|n| n.as_str().map(String::from)).collect();
+        }
+    }
+    if names.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, &tr!("没有选择文件", "Nothing selected"));
+    }
+    match copy_many(&st, &names).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, &e),
     }
@@ -729,12 +965,16 @@ pub async fn media_file_handler(
 
 pub async fn settings_get_handler(State(st): State<Shared>) -> Response {
     let dir = media_dir(&st).await;
-    Json(serde_json::json!({ "media_dir": dir.to_string_lossy() })).into_response()
+    let hdc = load_settings(&st).await.hdc;
+    Json(serde_json::json!({ "media_dir": dir.to_string_lossy(), "hdc": hdc })).into_response()
 }
 
 #[derive(serde::Deserialize)]
 pub struct SettingsReq {
     pub media_dir: String,
+    /// hdc 路径：不传表示不改，传空字符串表示清除
+    #[serde(default)]
+    pub hdc: Option<String>,
 }
 
 pub async fn settings_put_handler(
@@ -757,8 +997,17 @@ pub async fn settings_put_handler(
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return err_resp(StatusCode::BAD_REQUEST, &tr!("无法创建目录：{e}", "Cannot create directory: {e}"));
     }
-    match save_settings(&st, dir.clone()).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "media_dir": dir.to_string_lossy() })).into_response(),
+    let (hdc, keep_hdc) = match body.hdc.as_deref().map(str::trim) {
+        Some(s) if s.is_empty() => (None, false),
+        Some(s) => (Some(s.to_string()), false),
+        None => (None, true),
+    };
+    match save_settings(&st, dir.clone(), hdc, keep_hdc).await {
+        Ok(()) => {
+            crate::hdc::refresh();
+            crate::invalidate_devices();
+            Json(serde_json::json!({ "ok": true, "media_dir": dir.to_string_lossy() })).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
@@ -838,6 +1087,8 @@ mod tests {
             access: crate::access::Access::load(dir, vec![], &[]),
             plugins: crate::plugins::Plugins::new(dir),
             mirrors: crate::scrcpy::Mirrors::default(),
+            logs: crate::logcat::Hub::default(),
+            links: std::sync::Arc::new(crate::link::Manager::new(std::sync::Arc::new(crate::link::Tailcat::default()))),
             cfg,
         })
     }
@@ -869,6 +1120,24 @@ mod tests {
         delete(&st, &item.name).await.unwrap();
         let l2 = list(&st).await.unwrap();
         assert_eq!(l2["items"].as_array().unwrap().len(), 0);
+
+        // 批量删除：删不掉的（不存在的）文件列在 failed 里，其余照常删除
+        let a = save_shot(&st, "Pixel 7", b"\x89PNG a").await.unwrap();
+        let b = save_shot(&st, "Pixel 7", b"\x89PNG b").await.unwrap();
+        let r = delete_many(&st, &[a.name.clone(), "missing.png".into(), b.name.clone()]).await;
+        assert_eq!(r["ok"], false);
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["name"], "missing.png");
+        assert!(list(&st).await.unwrap()["items"].as_array().unwrap().is_empty());
+        assert_eq!(delete_many(&st, &[]).await["ok"], true);
+        // 批量删除不会越过媒体目录：穿越、子目录、非法名字都删不到别处
+        let outside = dir.join("outside.png");
+        tokio::fs::write(&outside, b"x").await.unwrap();
+        let r = delete_many(&st, &["../outside.png".into(), "sub/x.png".into(), "..\\outside.png".into()]).await;
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["failed"].as_array().unwrap().len(), 3);
+        assert!(tokio::fs::metadata(&outside).await.is_ok(), "媒体目录外的文件不能被删");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

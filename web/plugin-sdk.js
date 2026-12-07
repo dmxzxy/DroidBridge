@@ -6,6 +6,7 @@
 //   droidbridge.lang                           // 界面语言 "zh" / "en"
 //   droidbridge.theme                          // 宿主界面的外观 "dark" / "light"（写在 <html data-theme> 上）
 //   droidbridge.notify('完成', { kind: 'ok' })  // 在界面上弹提示
+//   droidbridge.openSettings()                 // 打开 DroidBridge 设置里本插件的设置页（老版本宿主没有，先判断是否存在）
 // 与父页面通过 postMessage 通信：带请求 id，超时 5 分钟。
 (function () {
   'use strict';
@@ -40,6 +41,10 @@
     /** 在界面上弹提示。opts: {kind: 'info' | 'ok' | 'warn' | 'error'} */
     notify: function (text, opts) {
       post({ __droidbridge: 1, t: 'notify', text: String(text), kind: (opts || {}).kind });
+    },
+    /** 打开 DroidBridge 设置 → 插件 里本插件的详情（插件设置在这里填） */
+    openSettings: function () {
+      post({ __droidbridge: 1, t: 'settings' });
     },
     /** 监听 db.web.emit 发来的消息 */
     on: function (name, fn) {
