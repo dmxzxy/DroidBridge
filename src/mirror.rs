@@ -1550,6 +1550,11 @@ pub async fn run_session(state: Arc<AppState>, serial: String, opts: StreamOpts,
 mod tests {
     use super::*;
 
+    /// 服务端的提示跟随系统语言（CI 上是英文）：中英文都认
+    fn either(m: &str, zh: &str, en: &str) -> bool {
+        m.contains(zh) || m.contains(en)
+    }
+
     fn opts() -> StreamOpts {
         StreamOpts { max_size: 0, bit_rate: 0, max_fps: 0, stay_awake: false, audio: false, audio_codec: "opus".into(), audio_dup: false }
     }
@@ -1984,7 +1989,7 @@ mod tests {
         m.handle_text("a", r#"{"t":"text","text":"hi"}"#);
         wait_msg_in(&log, TIMEOUT, |l| l.contains("\"paste\":false")).await;
         let got = wait_msg(&mut ra, TIMEOUT, |m| m.contains("notice")).await;
-        let n = got.iter().filter(|m| m.contains("没能恢复手机剪贴板")).count();
+        let n = got.iter().filter(|m| either(m, "没能恢复手机剪贴板", "could not be restored")).count();
         assert_eq!(n, 1, "{got:?}");
         assert!(got.iter().all(|m| !m.contains("已同步")), "{got:?}");
         m.st.lock().unwrap().ctl = None;
@@ -1995,7 +2000,7 @@ mod tests {
         let mut ra = rxs.remove(0);
         m.handle_text("a", r#"{"t":"text","text":"x"}"#);
         let got = wait_msg(&mut ra, TIMEOUT, |m| m.contains("notice")).await;
-        assert!(got.iter().any(|m| m.contains("无法读取手机剪贴板")), "{got:?}");
+        assert!(got.iter().any(|m| either(m, "无法读取手机剪贴板", "could not be read")), "{got:?}");
         m.on_device_clipboard("late-reply".into());
         assert!(drain(&mut ra).is_empty(), "迟到的读取回复不转发");
         tokio::time::sleep(Duration::from_millis(2200)).await;
@@ -2020,7 +2025,7 @@ mod tests {
         m.st.lock().unwrap().clip_saved = Some(Some("orig".into()));
         m.session_over_clipboard();
         let got = drain(&mut ra);
-        assert!(got.iter().any(|m| m.contains("连接已断开，没能恢复手机剪贴板")), "{got:?}");
+        assert!(got.iter().any(|m| either(m, "连接已断开，没能恢复手机剪贴板", "connection closed before the device clipboard could be restored")), "{got:?}");
     }
 
     /// 设备不回复剪贴板读取：连续输入三段，照常粘贴，提示只来一次

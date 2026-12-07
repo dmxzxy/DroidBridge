@@ -410,11 +410,14 @@ pub fn check_save_dir(dir: &str, approved: &[String]) -> Result<PathBuf, String>
         return Err(tr!("没有指定保存位置", "No destination folder given"));
     }
     let meta = std::fs::symlink_metadata(&raw).map_err(|e| tr!("无法访问文件夹：{e}", "Cannot access the folder: {e}"))?;
-    let is_link = meta.file_type().is_symlink()
-        || (cfg!(windows) && {
-            use std::os::windows::fs::MetadataExt;
-            meta.file_attributes() & 0x400 != 0   // FILE_ATTRIBUTE_REPARSE_POINT
-        });
+    #[cfg(windows)]
+    let is_reparse_point = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0   // FILE_ATTRIBUTE_REPARSE_POINT
+    };
+    #[cfg(not(windows))]
+    let is_reparse_point = false;
+    let is_link = meta.file_type().is_symlink() || is_reparse_point;
     if is_link || !meta.is_dir() {
         return Err(tr!("保存位置必须是一个普通的文件夹（不能是链接）", "The destination must be a regular folder (not a link)"));
     }
@@ -668,6 +671,10 @@ mod tests {
         std::fs::create_dir_all(&picked).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let dl = download_dir().expect("系统下载文件夹");
+        // Linux / macOS 上是 ~/Downloads，不一定已经存在（CI 的机器上就没有）：先建出来再验
+        if !dl.is_dir() {
+            std::fs::create_dir_all(&dl).unwrap();
+        }
         // 系统下载文件夹总是可以；选过的目录可以；没选过的不行
         assert!(check_save_dir(dl.to_str().unwrap(), &[]).is_ok());
         let ok = check_save_dir(picked.to_str().unwrap(), &[picked.to_string_lossy().into_owned()]).unwrap();
