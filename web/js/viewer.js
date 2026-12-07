@@ -128,6 +128,7 @@ class Viewer {
     this.recording = false; this.recorder = null; this.recStream = null;
     this.recId = null; this.recExt = 'webm'; this.recQueue = Promise.resolve(); this.recSeq = 0;
     this.recTimer = null; this.recStart = 0; this.recFinishing = false;
+    this.recPaused = false; this.recPausedMs = 0; this.recPauseAt = 0;
     this.build();
     this.connect();
     this.statTimer = setInterval(() => this.updateStat(), 1000);
@@ -172,6 +173,8 @@ class Viewer {
     this.audioBtn.classList.toggle('on', this.audioOn);
     this.audioBtn.hidden = this.harmony;
     this.recBtn = ib('record', t('录制屏幕'), () => this.toggleRecord());
+    this.recPauseBtn = ib('pause', t('暂停录屏'), () => this.toggleRecPause());
+    this.recPauseBtn.hidden = true;
     this.recEl = h('span', { class: 'rec', hidden: true });
     this.perfBtn = ib('activity', t('性能数据'), () => this.togglePerf());
     this.perfBtn.hidden = this.harmony;
@@ -216,7 +219,7 @@ class Viewer {
           ib('power', t('电源键'), key(AKEY.POWER)), ib('volUp', t('音量 +'), key(AKEY.VOLUME_UP)), ib('volDown', t('音量 −'), key(AKEY.VOLUME_DOWN)),
           rotate,
           h('div', { class: 'sep' }),
-          ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.kbBtn, this.audioBtn, this.logBtn, this.filesBtn, this.plugBtn, this.perfBtn, this.moreBtn)),
+          ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.recPauseBtn, this.kbBtn, this.audioBtn, this.logBtn, this.filesBtn, this.plugBtn, this.perfBtn, this.moreBtn)),
       this.vlog),
       this.fileInput);
     this.bindInput(pill);
@@ -617,7 +620,8 @@ class Viewer {
       case 'log': console.log('[' + this.dev.serial + ']', m.msg); break;
       case 'agent': this.onAgent(m); break;
       case 'clipboard':
-        if (navigator.clipboard && isSecureContext) navigator.clipboard.writeText(m.text).then(() => toast(t('已同步手机剪贴板')), () => {});
+        // 手机剪贴板同步到电脑：默认静默，设置里开了“剪贴板同步时提示”才提示
+        if (navigator.clipboard && isSecureContext) navigator.clipboard.writeText(m.text).then(() => { if (pref.get('clipnote', '0') === '1') toast(t('已同步手机剪贴板')); }, () => {});
         break;
     }
   }
@@ -889,6 +893,33 @@ class Viewer {
     else this.startRecord();
   }
 
+  /** 录屏帧率：设置里选的 15 / 30 / 60 */
+  recFps() {
+    const f = parseInt(pref.get('rec_fps', '30'), 10);
+    return [15, 30, 60].includes(f) ? f : 30;
+  }
+
+  /** 暂停 / 继续录屏；暂停的时间不计入时长 */
+  toggleRecPause() {
+    if (!this.recording || !this.recorder) return;
+    if (this.recPaused) {
+      this.recorder.resume();
+      this.recPausedMs += Date.now() - this.recPauseAt;
+      this.recPaused = false;
+      toast(t('继续录屏'));
+    } else {
+      this.recorder.pause();
+      this.recPauseAt = Date.now();
+      this.recPaused = true;
+      toast(t('已暂停录屏'));
+    }
+    this.recPauseBtn.innerHTML = svg(this.recPaused ? 'play' : 'pause');
+    this.recPauseBtn.title = this.recPaused ? t('继续录屏') : t('暂停录屏');
+    this.recPauseBtn.classList.toggle('on', this.recPaused);
+    this.recEl.classList.toggle('paused', this.recPaused);
+    this.updateRecTimer();
+  }
+
   async startRecord() {
     if (!this.gotFrame || this.recording || this.recFinishing) return;
     if (!window.MediaRecorder) { toast(t('当前浏览器不支持录屏')); return; }
@@ -907,7 +938,7 @@ class Viewer {
       recId = r.id;
     } catch (e) { toast(e.message, { kind: 'bad' }); return; }
 
-    const stream = this.canvas.captureStream(30);
+    const stream = this.canvas.captureStream(this.recFps());
     if (this.audioOut && this.audioOut.capture) {
       this.audioOut.capture.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
     }
@@ -934,9 +965,14 @@ class Viewer {
     this.recorder.start(1000);
 
     this.recording = true;
+    this.recPaused = false; this.recPausedMs = 0;
     this.recBtn.classList.add('rec');
     this.recBtn.innerHTML = svg('stop');
     this.recBtn.title = t('停止录屏');
+    this.recPauseBtn.hidden = false;
+    this.recPauseBtn.innerHTML = svg('pause');
+    this.recPauseBtn.title = t('暂停录屏');
+    this.recPauseBtn.classList.remove('on');
     this.recStart = Date.now();
     this.updateRecTimer();
     this.recTimer = setInterval(() => this.updateRecTimer(), 1000);
@@ -951,7 +987,8 @@ class Viewer {
 
   updateRecTimer() {
     if (!this.recording) return;
-    const s = Math.floor((Date.now() - this.recStart) / 1000);
+    const paused = this.recPausedMs + (this.recPaused ? Date.now() - this.recPauseAt : 0);
+    const s = Math.floor((Date.now() - this.recStart - paused) / 1000);
     const mm = String(Math.floor(s / 60)).padStart(2, '0');
     const ss = String(s % 60).padStart(2, '0');
     this.recEl.textContent = mm + ':' + ss;
@@ -960,12 +997,13 @@ class Viewer {
 
   async stopRecord() {
     if (!this.recording && !this.recFinishing) return;
-    this.recording = false;
+    this.recording = false; this.recPaused = false;
     clearInterval(this.recTimer); this.recTimer = null;
     this.recBtn.classList.remove('rec');
     this.recBtn.innerHTML = svg('record');
     this.recBtn.title = t('录制屏幕');
-    this.recEl.hidden = true;
+    this.recEl.hidden = true; this.recEl.classList.remove('paused');
+    this.recPauseBtn.hidden = true;
     const rec = this.recorder;
     if (!rec) { this.recFinishing = false; return; }
     this.recFinishing = true;
@@ -988,23 +1026,34 @@ class Viewer {
   abortRecord() {
     if (!this.recId) return;
     const id = this.recId; this.recId = null;
-    this.recording = false; this.recFinishing = false;
+    this.recording = false; this.recFinishing = false; this.recPaused = false;
     clearInterval(this.recTimer); this.recTimer = null;
     this.recBtn.classList.remove('rec');
     this.recBtn.innerHTML = svg('record');
     this.recBtn.title = t('录制屏幕');
-    this.recEl.hidden = true;
+    this.recEl.hidden = true; this.recEl.classList.remove('paused');
+    this.recPauseBtn.hidden = true;
     if (this.recorder) { try { this.recorder.stop(); } catch {} this.recorder = null; }
     if (this.recStream) { this.recStream.getTracks().forEach(t => t.stop()); this.recStream = null; }
     api('/api/media/rec/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
   }
 
+  /** 拖到画面上的文件传到哪里：这台设备的文件面板打开过就用它当前的目录，否则是下载目录（鸿蒙设备只有“文档”目录） */
+  dropDir() {
+    if (this.harmony) return '';
+    return this.files ? this.files.path : '/sdcard/Download';
+  }
+  /** 拖文件进来时的提示 */
+  dropHint() {
+    return this.harmony ? t('松开以安装 APK 或传到手机') : t('松开以安装 APK 或传到 {0}', this.dropDir());
+  }
   /** 松开后的安装 / 传输一个接一个进行，进度和结果都显示在画面上 */
   upload(files) {
     const run = () => this.sendFiles(files);
     this.uploadChain = (this.uploadChain || Promise.resolve()).then(run, run);
   }
   async sendFiles(files) {
+    const dir = this.dropDir();
     for (const f of files) {
       const apk = /\.apk$/i.test(f.name);
       // 鸿蒙设备安装得久，后台会报告进行到哪一步；安装时出错，原因里已经写了接下来该怎么做
@@ -1015,6 +1064,7 @@ class Viewer {
       try {
         const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.host.id, name: f.name, lang: LANG });
         if (stage) qs.set('job', stage.job);
+        if (!apk && dir) qs.set('dir', dir);
         const r = await fetch(withToken('/api/push?' + qs), { method: 'POST', body: f });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
@@ -1043,7 +1093,7 @@ class Viewer {
     const r = this.root;
     let depth = 0;
     const isFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
-    zone.addEventListener('dragenter', e => { if (isFiles(e)) { depth++; r.classList.add('dropping'); } });
+    zone.addEventListener('dragenter', e => { if (isFiles(e)) { depth++; this.dropTxt.textContent = this.dropHint(); r.classList.add('dropping'); } });
     zone.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; r.classList.remove('dropping'); } });
     zone.addEventListener('dragover', e => { if (isFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
     // 拖放被取消（Esc、拖出窗口）时浏览器不一定发 dragleave：任何地方 drop / dragend 后都清掉提示

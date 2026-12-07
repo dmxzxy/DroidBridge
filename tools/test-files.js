@@ -9,8 +9,8 @@ let html = fs.readFileSync('web/index.html', 'utf8');
 html = html.replace('<meta charset="utf-8">', () => `<meta charset="utf-8">\n<script>\n${fs.readFileSync('tools/demo/mock.js', 'utf8')}\n</script>`);
 html = html.replace('<link rel="stylesheet" href="app.css">', () => `<style>\n${fs.readFileSync('web/app.css', 'utf8')}\n</style>`);
 html = html.replace(/<script src="js\/([A-Za-z0-9_-]+)\.js"><\/script>/g, (m, n) => `<script>\n${fs.readFileSync('web/js/' + n + '.js', 'utf8')}\n</script>`);
-const page = path.join(os.tmpdir(), 'db-files-test.html');
-fs.writeFileSync(page, html);
+// 临时页面和浏览器配置目录由 ui-test-tmp 管理：退出时（包括失败、被中断）一定删除，启动时清掉上次遗留的
+const tmp = require('./ui-test-tmp');
 // 预览接口：图片缩略图请求（<img src>）不经过页面里的 fetch，这里直接返回一张小 JPEG
 const jpg = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=', 'base64');
 const srv = require('http').createServer((q, r) => {
@@ -24,15 +24,16 @@ const browser = process.env.BROWSER || [
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
 ].find(f => fs.existsSync(f));
 if (!browser) { console.error('未找到 Chrome / Edge / Chromium'); process.exit(2); }
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'db-files-'));
-const p = spawn(browser, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=9344', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank']);
+const profile = path.join(tmp.dir('db-files'), 'profile');
+const page = tmp.file('db-files-test.html', html);
+const p = spawn(browser, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=9344', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank'], { windowsHide: true });
 let fails = 0;
 const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== undefined ? '  ' + d : '')); if (!ok) fails++; };
 (async () => {
   let tabs;
   // 浏览器冷启动可能较慢（CI 上可能超过 10 秒），最多等 60 秒
   for (let i = 0; i < 240; i++) { try { tabs = await (await fetch('http://127.0.0.1:9344/json')).json(); if (tabs && tabs.some(t => t.type === 'page')) break; } catch {} await sleep(250); }
-  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); p.kill(); process.exit(3); }
+  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); await tmp.finish(3, () => srv.close()); }
   const ws = new WebSocket(tabs.find(t => t.type === 'page').webSocketDebuggerUrl);
   await new Promise(r => ws.onopen = r);
   let id = 0; const pend = new Map(); const errs = [];
@@ -118,8 +119,10 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== un
   await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'right', clickCount: 1 });
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'right', clickCount: 1 });
   await sleep(300);
-  check('右键多选：批量下载 / 删除', (await ev(`[...document.querySelectorAll('.menu button')].map(b => b.textContent).join('/')`)) === '下载所选（2 项）/删除所选（2 项）');
+  check('右键多选：批量下载 / 保存到电脑 / 删除', (await ev(`[...document.querySelectorAll('.menu button')].map(b => b.textContent).join('/')`)) === '下载所选（2 项）/保存到电脑…/删除所选（2 项）');
   await ev(`closeMenu(); 1`);
+  // 鸿蒙设备没有“当前应用”按钮（不能定位应用目录）
+  check('鸿蒙设备不显示“当前应用”', (await ev(`(() => { const fb = new FileBrowser(hosts.get('local'), { serial: 'hos1', kind: 'harmony' }); const r = !fb.appBtn && !fb.el.querySelector('.ib[title="当前应用"]'); fb.destroy(); return r; })()`)) === true);
   // 视图切换
   await ev(`[...document.querySelectorAll('dialog.files .fb-bar .ib')].find(x => x.title === '缩略图视图').click(); 1`);
   await sleep(300);
@@ -153,7 +156,7 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== un
   // 拖放：拖到侧栏文件面板时，画面不应出现“安装 APK / 传到手机”的蓝框，文件面板显示上传目录
   await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); [...viewers.values()][0].toggleFiles(true); 1`);
   await sleep(600);
-  const tmpFile = path.join(os.tmpdir(), 'db-drop.txt');
+  const tmpFile = path.join(tmp.dir('db-files'), 'db-drop.txt');
   fs.writeFileSync(tmpFile, 'drop test');
   const lp = JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector('.vlog .fb-list').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })())`));
   const dragData = { items: [], files: [tmpFile], dragOperationsMask: 1 };
@@ -172,7 +175,7 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== un
   // 拖到画面上：松开后在原位置显示“正在安装”，完成后显示结果；失败时显示原因，悬停看原始报错，点一下关掉
   await ev(`[...viewers.values()][0].toggleFiles(false); 1`);
   await sleep(300);
-  const apk = path.join(os.tmpdir(), 'db-drop.apk');
+  const apk = path.join(tmp.dir('db-files'), 'db-drop.apk');
   fs.writeFileSync(apk, 'fake apk');
   const sp = JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector('.viewer .screen').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })())`));
   const dragApk = { items: [], files: [apk], dragOperationsMask: 1 };
@@ -298,7 +301,150 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d !== un
   check('滚离后再点提示：滚回上传的行', (await ev(`(() => { const v = [...viewers.values()][0]; return v.files.list.scrollTop === 0 && v.files.list.querySelector('.fb-row.up').getBoundingClientRect().top >= v.files.list.getBoundingClientRect().top; })()`)) === true);
   await finish(await ev(`window.__xhr.length - 1`), 200, { ok: true });
 
+  // ---- 前进 / 后退、Ctrl+L 输入路径、当前应用、常用位置 ----
+  await ev(`window.__part = null; document.querySelectorAll('dialog[open]').forEach(d => d.close()); localStorage.setItem('db_files_path_R5CT20ABCDE', '/sdcard'); window.__fb = filesDialog(hosts.get('local'), __DEV.local[0]); 1`);
+  await sleep(500);
+  const crumbs = () => ev(`document.querySelector('dialog.files .fb-crumbs').innerText.replace(/\\s+/g, '')`);
+  const btn = (title) => `document.querySelector('dialog.files .fb-head .ib[title="${title}"]')`;
+  await ev(`[...document.querySelectorAll('dialog.files .fb-row.dir')].find(r => r.innerText.includes('DCIM')).click(); 1`);
+  await sleep(300);
+  await ev(`${btn('后退')}.click(); 1`);
+  await sleep(300);
+  check('后退后可以前进', (await crumbs()) === '存储' && (await ev(`${btn('前进')}.disabled`)) === false && (await ev(`${btn('后退')}.disabled`)) === true);
+  await ev(`${btn('前进')}.click(); 1`);
+  await sleep(300);
+  check('前进回到刚才的目录', (await crumbs()) === '存储›DCIM' && (await ev(`${btn('后退')}.disabled`)) === false && (await ev(`${btn('前进')}.disabled`)) === true, await crumbs() + ' ' + await ev(`${btn('后退')}.disabled + '/' + ${btn('前进')}.disabled`));
+  // 走到别处后，前进的历史清空
+  await ev(`[...document.querySelectorAll('dialog.files .fb-row.dir')].find(r => r.innerText.includes('Camera')).click(); 1`);
+  await sleep(300);
+  check('去了新的目录后不能再前进', (await ev(`${btn('前进')}.disabled`)) === true);
+  // Ctrl+L：面包屑换成输入框，输入相对路径补全到 /sdcard，Esc 恢复
+  await ev(`document.querySelector('dialog.files .fb-list').focus(); 1`);
+  await key('l', 'KeyL', 76, 2);
+  check('Ctrl+L 把面包屑换成路径输入框', (await ev(`(() => { const i = document.querySelector('dialog.files .fb-path'); return !!i && i.value === '/sdcard/DCIM/Camera' && document.activeElement === i; })()`)) === true, await ev(`(() => { const i = document.querySelector('dialog.files .fb-path'); return JSON.stringify([crumbText(), i && i.value, document.activeElement && document.activeElement.className]); function crumbText(){ return document.querySelector('dialog.files .fb-crumbs').innerText } })()`));
+  await ev(`(() => { const i = document.querySelector('dialog.files .fb-path'); i.value = 'Download'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return 1; })()`);
+  await sleep(400);
+  check('输入相对路径补全到 /sdcard', (await crumbs()) === '存储›Download' && (await ev(`!!document.querySelector('dialog.files .fb-path')`)) === false);
+  await ev(`document.querySelector('dialog.files .fb-list').focus(); 1`);
+  await key('l', 'KeyL', 76, 2);
+  await ev(`(() => { const i = document.querySelector('dialog.files .fb-path'); i.value = '~/Music'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return 1; })()`);
+  await sleep(400);
+  check('~ 开头的路径也补全到 /sdcard', (await crumbs()) === '存储›Music');
+  await ev(`document.querySelector('dialog.files .fb-list').focus(); 1`);
+  await key('l', 'KeyL', 76, 2);
+  await key('Escape', 'Escape', 27);
+  check('Esc 取消输入，面包屑恢复', (await ev(`!!document.querySelector('dialog.files .fb-path')`)) === false && (await crumbs()) === '存储›Music');
+  // 当前应用：问前台应用的包名，再列出它的目录；多个时弹菜单
+  await ev(`window.__appdirs = null; window.__fg = 0; ${btn('当前应用')} ? 0 : document.querySelector('dialog.files .fb-bar .ib[title="当前应用"]').click(); 1`);
+  await sleep(400);
+  check('“当前应用”按前台包名查找目录，多个时列出来', (await ev(`window.__fg`)) === 1 && (await ev(`JSON.stringify(window.__appdirs)`)) === '["com.example.game"]' && (await ev(`[...document.querySelectorAll('.menu button')].map(b => b.textContent).join('/')`)) === '/sdcard/Android/data/com.example.game//sdcard/Android/obb/com.example.game', await ev(`[...document.querySelectorAll('.menu button')].map(b => b.textContent).join('/')`));
+  await ev(`[...document.querySelectorAll('.menu button')].find(b => b.textContent.includes('obb')).click(); 1`);
+  await sleep(400);
+  check('选中后跳到应用目录', (await crumbs()) === '存储›Android›obb›com.example.game');
+  check('常用位置里有 Android/data 和 obb', (await ev(`(() => { document.querySelector('dialog.files .fb-head .ib[title="常用位置"]').click(); const l = [...document.querySelectorAll('.menu button')].map(b => b.textContent).join('/'); closeMenu(); return l; })()`)).includes('应用数据 (Android/data)/应用数据 (obb)'));
+  // 鸿蒙设备：常用位置只有“文档”
+  check('鸿蒙设备：常用位置只有文档', (await ev(`(() => { const fb = new FileBrowser(hosts.get('local'), { serial: 'hos1', kind: 'harmony' }); fb.el.querySelector('.fb-head .ib[title="常用位置"]').click(); const l = [...document.querySelectorAll('.menu button')].map(b => b.textContent).join('/'); closeMenu(); fb.destroy(); return l; })()`)) === '文档');
+
+  // ---- 下载落点：浏览器下载目录 / 保存到电脑（选文件夹、打开所在文件夹）/ 多选只提示一次 ----
+  const toastsNow = () => ev(`JSON.stringify([...document.querySelectorAll('#toasts .toast')].map(e => e.textContent))`);
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); localStorage.setItem('db_dl_mode', 'browser'); window.__fb.go('/sdcard/Download'); 1`);
+  await sleep(400);
+  await ev(`window.__fb.download({ name: 'edit.txt', dir: false, size: 2048, mtime: 1 }); 1`);
+  await sleep(500);
+  check('浏览器下载：提示写明去了浏览器的下载目录', JSON.parse(await toastsNow()).some(x => x.includes('已开始下载 edit.txt（浏览器的下载目录）')), await toastsNow());
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); window.__fb.selected = new Set(['edit.txt', 'big.log']); window.__fb.renderStatusOnly(); window.__fb.downloadSelected(); 1`);
+  await sleep(600);
+  check('多选下载只提示一次', JSON.parse(await toastsNow()).length === 1 && JSON.parse(await toastsNow())[0].includes('已开始下载 2 个文件'), await toastsNow());
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); localStorage.setItem('db_dl_mode', 'folder'); localStorage.removeItem('db_dl_dir'); window.__pickdir = 0; window.__saved = null; window.__revealed = null; window.__fb.saveToComputer([{ name: 'edit.txt', dir: false, size: 2048, mtime: 1 }], {}); 1`);
+  await sleep(300);
+  check('保存到电脑：先选文件夹（可以浏览）', (await ev(`!!document.querySelector('dialog .input[placeholder="这台电脑上的文件夹"]')`)) === true);
+  await ev(`[...document.querySelectorAll('dialog button')].find(b => b.textContent === '浏览…').click(); 1`);
+  await sleep(300);
+  check('浏览：用系统的文件夹选择对话框', (await ev(`window.__pickdir`)) === 1 && (await ev(`document.querySelector('dialog .input[placeholder="这台电脑上的文件夹"]').value`)) === 'C:\\Users\\demo\\Downloads', await ev(`document.querySelector('dialog .input[placeholder="这台电脑上的文件夹"]').value`));
+  await ev(`(() => { const d = [...document.querySelectorAll('dialog[open]')].pop(); d.querySelector('button[type=submit]').click(); return 1; })()`);
+  await sleep(600);
+    check('保存到电脑：从设备取回到选定的文件夹', JSON.parse(await ev(`JSON.stringify(window.__saved && window.__saved[0])`))?.dir === 'C:\\Users\\demo\\Downloads' && JSON.parse(await ev(`JSON.stringify(window.__saved[0].paths)`))[0] === '/sdcard/Download/edit.txt', await ev(`JSON.stringify(window.__saved)`));
+  check('保存到电脑：提示里可以打开所在文件夹', JSON.parse(await toastsNow()).some(x => x.includes('已保存到 C:\\Users\\demo\\Downloads打开所在文件夹')), await toastsNow());
+  await ev(`[...document.querySelectorAll('#toasts .toast button')].find(b => b.textContent === '打开所在文件夹').click(); 1`);
+  await sleep(300);
+  check('点“打开所在文件夹”在文件管理器里显示文件', JSON.parse(await ev(`JSON.stringify(window.__revealed)`))[0] === 'C:\\Users\\demo\\Downloads/edit.txt');
+  check('选过的文件夹记住了', (await ev(`localStorage.getItem('db_dl_dir')`)) === 'C:\\Users\\demo\\Downloads');
+  // 文件夹也可以整个取回；失败的文件列出来
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); window.__saved = null; window.__fb.saveToComputer([{ name: 'DCIM', dir: true, size: 4096, mtime: 1 }, { name: 'bad.bin', dir: false, size: 1, mtime: 1 }], { dir: 'D:\\out' }); 1`);
+  await sleep(500);
+  const saved2 = JSON.parse(await ev(`JSON.stringify(window.__saved[0])`));
+  check('保存到电脑：文件夹整个取回，失败的列出来', saved2.paths.join() === '/sdcard/Download/DCIM,/sdcard/Download/bad.bin' && JSON.parse(await toastsNow()).some(x => x.includes('1 个文件保存失败：下载失败：没有权限')), await toastsNow());
+
+  // ---- 文本编辑：小于 512 KB 的文本可以改，保存走上传；文件在手机上被改过时先确认；大文件和二进制不能编辑 ----
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); window.__texts = null; window.__notesVer = ''; (() => { const r = [...document.querySelectorAll('dialog.files .fb-row')].find(r => r.dataset.name === 'edit.txt'); r.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return 1; })()`);
+  await sleep(500);
+  check('文本预览有“编辑”按钮', (await ev(`(() => { const b = [...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="编辑"]')].pop(); return !!b && !b.hidden; })()`)) === true && (await ev(`[...document.querySelectorAll('dialog.fb-preview pre.fb-pv-text')].pop().textContent`)).includes('line 2 v1'));
+  await ev(`[...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="编辑"]')].pop().click(); 1`);
+  check('点“编辑”变成可编辑的文本框，出现保存 / 取消', (await ev(`(() => { const ta = [...document.querySelectorAll('dialog.fb-preview textarea.fb-pv-edit')].pop(); return !!ta && document.activeElement === ta && ![...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="保存 (Ctrl+S)"]')].pop().hidden; })()`)) === true);
+  // 设备上的文件在打开之后被其他程序改过：服务端按修改时间和大小核对，返回冲突、不覆盖，编辑内容保留
+  await ev(`(() => { const ta = [...document.querySelectorAll('dialog.fb-preview textarea.fb-pv-edit')].pop(); ta.value = 'new content'; window.__notesVer = 'v2'; window.__textConflict = true; return 1; })()`);
+  await ev(`[...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="保存 (Ctrl+S)"]')].pop().click(); 1`);
+  await sleep(500);
+  const sent = JSON.parse(await ev(`JSON.stringify(window.__texts && window.__texts[0])`));
+  check('保存时带上打开时的修改时间和大小', sent && sent.path === '/sdcard/Download/edit.txt' && sent.text === 'new content' && sent.expect_size === 2048 && sent.expect_mtime > 0, JSON.stringify(sent));
+  check('文件在手机上被改过：返回冲突、不覆盖', (await toastsNow()).includes('没有覆盖') && (await ev(`!![...document.querySelectorAll('dialog.fb-preview textarea.fb-pv-edit')].pop()`)) === true, await toastsNow());
+  // 文件没变：保存成功（允许清空）
+  await ev(`window.__notesVer = ''; window.__textConflict = false; [...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="保存 (Ctrl+S)"]')].pop().click(); 1`);
+  await sleep(500);
+  check('保存成功后预览显示新内容，退出编辑', (await ev(`[...document.querySelectorAll('dialog.fb-preview pre')].pop().textContent`)) === 'new content' && (await ev(`[...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="编辑"]')].pop().hidden`)) === false && JSON.parse(await toastsNow()).some(x => x.includes('已保存')), await toastsNow());
+  await ev(`(() => { [...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="编辑"]')].pop().click(); const ta = [...document.querySelectorAll('dialog.fb-preview textarea.fb-pv-edit')].pop(); ta.value = ''; ta.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })); return 1; })()`);
+  await sleep(500);
+  check('Ctrl+S 可以把文件清空', (await ev(`window.__texts.length`)) === 3 && (await ev(`window.__texts[2].text`)) === '' && (await ev(`[...document.querySelectorAll('dialog.fb-preview pre')].pop().textContent`)) === '', await ev(`JSON.stringify(window.__texts.slice(-1))`));
+  await ev(`document.querySelector('dialog.fb-preview').close(); 1`);
+  // 非 UTF-8 文本：只读并提示
+  await ev(`(() => { const r = [...document.querySelectorAll('dialog.files .fb-row')].find(r => r.dataset.name === 'gbk.txt'); r.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return 1; })()`);
+  for (let i = 0; i < 30; i++) { await sleep(100); if ((await ev(`[...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="仅支持 UTF-8 编辑"]')].pop()`)) === true && (await ev(`[...document.querySelectorAll('dialog.fb-preview pre')].pop().textContent`)).includes('仅支持')) break; }
+  await sleep(300);
+  check('非 UTF-8 文本只能看不能编辑，并说明原因', (await ev(`!![...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="仅支持 UTF-8 编辑"]')].pop()`)) === true && (await ev(`[...document.querySelectorAll('dialog.fb-preview pre')].pop().textContent`)).includes('仅支持 UTF-8 编辑'), await ev(`[...document.querySelectorAll('dialog.fb-preview pre')].map(p => p.textContent).join('|') + ' ' + document.querySelectorAll('dialog.fb-preview').length`));
+  await ev(`document.querySelector('dialog.fb-preview').close(); (() => { const r = [...document.querySelectorAll('dialog.files .fb-row')].find(r => r.dataset.name === 'big.log'); r.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return 1; })()`);
+  await sleep(500);
+  check('超过 512 KB 的文本不能编辑', (await ev(`[...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="编辑"]')].pop().hidden`)) === true && (await ev(`[...document.querySelectorAll('dialog.fb-preview pre')].pop().textContent`)).includes('只显示前 512 KB'));
+  await ev(`document.querySelector('dialog.fb-preview').close(); (() => { const r = [...document.querySelectorAll('dialog.files .fb-row')].find(r => r.dataset.name === 'bin.log'); r.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return 1; })()`);
+  await sleep(500);
+  check('二进制文件不能编辑', (await ev(`[...document.querySelectorAll('dialog.fb-preview .fb-pv-bar .ib[title="编辑"]')].pop().hidden`)) === true);
+  await ev(`document.querySelector('dialog.fb-preview').close(); 1`);
+
+  // ---- 设置：下载保存位置、录屏帧率 ----
+  await ev(`settingsDialog('general'); 1`);
+  await sleep(300);
+  check('设置里有“下载保存位置”和“录屏帧率”', (await ev(`(() => { const d = [...document.querySelectorAll('dialog[open]')].pop(); const sel = [...d.querySelectorAll('.set-r')].filter(r => ['录屏帧率', '下载保存位置'].includes(r.querySelector('.k').textContent)); if (sel.length !== 2) return JSON.stringify([...d.querySelectorAll('.set-r .k')].map(k => k.textContent)) + location.search; return sel.length === 2 && [...sel[1].querySelectorAll('option')].map(o => o.value).join() === 'browser,ask,folder' && [...sel[0].querySelectorAll('option')].map(o => o.value).join() === '15,30,60'; })()`)) === true);
+  check('选了“保存到文件夹”时显示文件夹和更改按钮', (await ev(`(() => { const d = [...document.querySelectorAll('dialog[open]')].pop(); const r = [...d.querySelectorAll('.set-r')].find(r => r.querySelector('.k').textContent === '下载保存位置'); const v = r.querySelector('.v.path'); return JSON.stringify([r.querySelector('select').value, v.hidden, v.textContent === localStorage.getItem('db_dl_dir'), !r.querySelector('.ib[title="更改文件夹"]').hidden]); })()`)) === '["folder",false,true,true]', await ev(`(() => { const d = [...document.querySelectorAll('dialog[open]')].pop(); const r = [...d.querySelectorAll('.set-r')].find(r => r.querySelector('.k').textContent === '下载保存位置'); const v = r.querySelector('.v.path'); return JSON.stringify([r.querySelector('select').value, v.hidden, v.textContent, localStorage.getItem('db_dl_dir')]); })()`));
+  await ev(`(() => { const d = [...document.querySelectorAll('dialog[open]')].pop(); const s = [...d.querySelectorAll('.set-r')].find(r => r.querySelector('.k').textContent === '录屏帧率').querySelector('select'); s.value = '60'; s.dispatchEvent(new Event('change')); localStorage.setItem('db_dl_mode', 'browser'); d.close(); return 1; })()`);
+  check('录屏帧率保存在设置里', (await ev(`localStorage.getItem('db_rec_fps')`)) === '60');
+
+  // ---- 英文界面 ----
+  await send('Page.navigate', { url: 'http://127.0.0.1:8889/?s=mview&lang=en' });
+  for (let i = 0; i < 40; i++) { if ((await ev(`typeof viewers === 'object' && viewers.size > 0 && typeof FileBrowser === 'function'`)) === true) break; await sleep(250); }
+  await sleep(600);
+  await ev(`localStorage.setItem('db_files_path_R5CT20ABCDE', '/sdcard'); window.__fb = filesDialog(hosts.get('local'), __DEV.local[0]); 1`);
+  await sleep(500);
+  await ev(`[...document.querySelectorAll('dialog.files .fb-row.dir')].find(r => r.innerText.includes('DCIM')).click(); 1`);
+  await sleep(300);
+  await ev(`document.querySelector('dialog.files .fb-head .ib[title="Back"]').click(); 1`);
+  await sleep(300);
+  check('English: Forward button', (await ev(`document.querySelector('dialog.files .fb-head .ib[title="Forward"]').disabled`)) === false);
+  await ev(`document.querySelector('dialog.files .fb-bar .ib[title="Current app"]').click(); 1`);
+  await sleep(400);
+  check('English: Current app lists folders', (await ev(`[...document.querySelectorAll('.menu button')].map(b => b.textContent).join('/')`)).includes('/sdcard/Android/obb/com.example.game'), await ev(`JSON.stringify([window.__fg, window.__appdirs, [...document.querySelectorAll('.menu button')].map(b => b.textContent), [...document.querySelectorAll('#toasts .toast')].map(e => e.textContent)])`));
+  await ev(`[...document.querySelectorAll('.menu button')][0].click(); 1`);
+  await sleep(400);
+  check('English: jumps to the app folder', (await ev(`document.querySelector('dialog.files .fb-crumbs').innerText.replace(/\\s+/g, '')`)) === 'Storage›Android›data›com.example.game');
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); window.__fb.go('/sdcard/Download'); 1`);
+  await sleep(400);
+  await ev(`window.__fb.download({ name: 'edit.txt', dir: false, size: 2048, mtime: 1 }); 1`);
+  await sleep(500);
+  check('English: download toast names the browser Downloads folder', JSON.parse(await toastsNow()).some(x => x.includes("Started downloading edit.txt (the browser's Downloads folder)")), await toastsNow());
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); settingsDialog('general'); 1`);
+  await sleep(300);
+  check('English: settings rows', (await ev(`(() => { const d = [...document.querySelectorAll('dialog[open]')].pop(); const ks = [...d.querySelectorAll('.set-r .k')].map(k => k.textContent); return ks.includes('Download location') && ks.includes('Recording frame rate') && [...d.querySelector('select[aria-label="Download location"]').options].map(o => o.textContent).join('/') === "Browser's Downloads folder/Ask where to save/Save to a folder"; })()`)) === true);
+  await ev(`[...document.querySelectorAll('dialog[open]')].pop().close(); 1`);
+
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
-  ws.close(); p.kill(); srv.close(); process.exit(fails ? 1 : 0);
-})().catch(e => { console.error(e); p.kill(); process.exit(1); });
+  await tmp.finish(fails ? 1 : 0, () => { ws.close(); srv.close(); });
+})().catch(e => { console.error(e); return tmp.finish(1, () => srv.close()); });

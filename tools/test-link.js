@@ -12,8 +12,8 @@ let html = fs.readFileSync('web/index.html', 'utf8');
 html = html.replace('<meta charset="utf-8">', () => `<meta charset="utf-8">\n<script>\n${fs.readFileSync('tools/demo/mock.js', 'utf8')}\n</script>`);
 html = html.replace('<link rel="stylesheet" href="app.css">', () => `<style>\n${fs.readFileSync('web/app.css', 'utf8')}\n</style>`);
 html = html.replace(/<script src="js\/([A-Za-z0-9_-]+)\.js"><\/script>/g, (m, n) => `<script>\n${fs.readFileSync('web/js/' + n + '.js', 'utf8')}\n</script>`);
-const page = path.join(os.tmpdir(), 'db-link-test.html');
-fs.writeFileSync(page, html);
+// 临时页面和浏览器配置目录由 ui-test-tmp 管理：退出时（包括失败、被中断）一定删除，启动时清掉上次遗留的
+const tmp = require('./ui-test-tmp');
 const srv = require('http').createServer((q, r) => { r.setHeader('content-type', 'text/html; charset=utf-8'); r.end(fs.readFileSync(page)); }).listen(8898);
 const browser = process.env.BROWSER || [
   '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
@@ -22,8 +22,9 @@ const browser = process.env.BROWSER || [
   'C:/Program Files/Google Chrome/Application/chrome.exe',
 ].find(f => fs.existsSync(f));
 if (!browser) { console.error('未找到 Chrome / Edge / Chromium，可用 BROWSER 环境变量指定'); process.exit(2); }
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'db-link-'));
-const p = spawn(browser, ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank']);
+const profile = path.join(tmp.dir('db-link'), 'profile');
+const page = tmp.file('db-link-test.html', html);
+const p = spawn(browser, ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank'], { windowsHide: true });
 let fails = 0;
 const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + label + (detail ? '  ' + detail : '')); if (!ok) fails++; };
 (async () => {
@@ -34,7 +35,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
     if (tabs && tabs.some(t => t.type === 'page')) break;
     await sleep(250);
   }
-  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); p.kill(); process.exit(3); }
+  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); await tmp.finish(3, () => srv.close()); }
   const ws = new WebSocket(tabs.find(t => t.type === 'page').webSocketDebuggerUrl);
   await new Promise(r => ws.onopen = r);
   let id = 0; const pend = new Map(); const errs = [];
@@ -155,5 +156,5 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   }
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
-  ws.close(); p.kill(); srv.close(); process.exit(fails ? 1 : 0);
-})().catch(e => { console.error(e); p.kill(); process.exit(1); });
+  await tmp.finish(fails ? 1 : 0, () => { ws.close(); srv.close(); });
+})().catch(e => { console.error(e); return tmp.finish(1, () => srv.close()); });

@@ -445,6 +445,37 @@ function settingsDialog(tab) {
     shotCopy.querySelector('input').disabled = true;
     shotCopyRow.title = t('需要 HTTPS，或在本机浏览器里打开');
   }
+  // 手机剪贴板同步到电脑时的提示：默认不提示
+  const clipNoteRow = row(t('剪贴板同步时提示'), sw('clipnote', '0'));
+  // 录屏帧率
+  const recFps = h('select', { class: 'select', 'aria-label': t('录屏帧率'), onchange: () => pref.set('rec_fps', recFps.value) }, [['15', '15 fps'], ['30', '30 fps'], ['60', '60 fps']].map(([v, l]) => h('option', { value: v }, l)));
+  recFps.value = pref.get('rec_fps', '30');
+  if (![...recFps.options].some(o => o.value === recFps.value)) recFps.value = '30';
+  // 下载保存位置：浏览器下载目录 / 每次选择位置 / 这台电脑上的文件夹（仅本机）
+  const dlSel = h('select', { class: 'select', 'aria-label': t('下载保存位置'), onchange: () => setDlMode(dlSel.value) },
+    [['browser', t('浏览器下载目录')], ['ask', t('每次选择位置')], ...(isLocalHost() ? [['folder', t('保存到文件夹')]] : [])].map(([v, l]) => h('option', { value: v }, l)));
+  const dlDirEl = h('span', { class: 'v path' }, '');
+  const dlEdit = ib('edit', t('更改文件夹'), async () => {
+    const dir = await pickFolderDialog(t('下载保存位置'), pref.get('dl_dir', ''));
+    if (dir) { pref.set('dl_dir', dir); dlDirUpdate(); }
+  });
+  const dlDirUpdate = () => {
+    const m = dlMode();
+    dlSel.value = m;
+    dlDirEl.hidden = dlEdit.hidden = m !== 'folder';
+    dlDirEl.textContent = pref.get('dl_dir', '');
+    dlDirEl.title = dlDirEl.textContent;
+  };
+  const setDlMode = async (v) => {
+    if (v === 'folder' && !pref.get('dl_dir', '')) {
+      const dir = await pickFolderDialog(t('下载保存位置'), '');
+      if (!dir) { dlDirUpdate(); return; }
+      pref.set('dl_dir', dir);
+    }
+    pref.set('dl_mode', v);
+    dlDirUpdate();
+  };
+  dlDirUpdate();
 
   const ips = INFO ? (INFO.ips || []).map(ip => `${ip}:${INFO.port}`) : [];
   const mcpUrl = /^https?:$/.test(location.protocol) && !isLocalHost() ? `${location.protocol}//${location.host}/mcp` : `http://127.0.0.1:${INFO ? INFO.port : 8730}/mcp`;
@@ -462,6 +493,9 @@ function settingsDialog(tab) {
         row(LANG === 'zh' ? req('外观', 'Appearance') : req('Appearance', '外观'), theme),
         row(t('截图保存位置'), dirEl, ...dirTools),
         shotCopyRow,
+        clipNoteRow,
+        row(t('录屏帧率'), recFps),
+        row(t('下载保存位置'), dlDirEl, dlEdit, dlSel),
         closePrefRow(row)),
       note,
     ] },
@@ -505,7 +539,7 @@ function settingsDialog(tab) {
 // ---------------- 应用管理 ----------------
 function appsDialog(hst, dev) {
   const peer = hst.id, serial = dev.serial;
-  let apps = [], kind = 'user';
+  let apps = [], kind = 'user', runningOnly = false;
   const loadPinned = () => { try { return new Set(JSON.parse(pref.get('pinned_apps', '[]'))); } catch { return new Set(); } };
   let pinned = loadPinned();
   const togglePin = (pkg) => {
@@ -516,6 +550,8 @@ function appsDialog(hst, dev) {
   const search = h('input', { class: 'input', type: 'search', placeholder: t('搜索名称或包名'), spellcheck: 'false', oninput: () => render() });
   const segBtn = (k, label) => h('button', { type: 'button', class: k === kind ? 'on' : '', onclick: e => { kind = k; [...seg.children].forEach(b => b.classList.toggle('on', b === e.currentTarget)); render(); } }, label);
   const seg = h('div', { class: 'seg sm' }, segBtn('user', t('用户应用')), segBtn('system', t('系统应用')));
+  // 只看正在运行的应用（不分用户 / 系统应用）
+  const runningBtn = ib('play', t('只显示运行中'), () => { runningOnly = !runningOnly; runningBtn.classList.toggle('on', runningOnly); render(); });
   const list = h('div', { class: 'apps-list' });
   const count = h('span', { class: 'apps-n' });
   const call = async (a, action, label) => {
@@ -555,17 +591,17 @@ function appsDialog(hst, dev) {
   function render() {
     const q = search.value.trim().toLowerCase();
     const shown = apps
-      .filter(a => (kind === 'system') === a.system && (!q || a.pkg.toLowerCase().includes(q) || (a.name || '').toLowerCase().includes(q)))
+      .filter(a => (runningOnly ? a.running : (kind === 'system') === a.system) && (!q || a.pkg.toLowerCase().includes(q) || (a.name || '').toLowerCase().includes(q)))
       .sort((a, b) => (pinned.has(b.pkg) - pinned.has(a.pkg)));
     count.textContent = t('{0} 个应用', shown.length);
-    if (!shown.length) { list.replaceChildren(h('div', { class: 'apps-empty' }, q ? t('没有匹配的应用') : t('没有应用'))); return; }
+    if (!shown.length) { list.replaceChildren(h('div', { class: 'apps-empty' }, q || runningOnly ? t('没有匹配的应用') : t('没有应用'))); return; }
     list.replaceChildren(...shown.map(a => {
       const isPin = pinned.has(a.pkg);
       const pin = { icon: 'star', label: isPin ? t('取消置顶') : t('置顶'), fn: () => togglePin(a.pkg) };
-      return ctxMenu(h('div', { class: 'app' + (isPin ? ' pinned' : '') },
+      const row = ctxMenu(h('div', { class: 'app' + (isPin ? ' pinned' : '') },
         h('div', { class: 't' }, h('b', {}, h('span', {}, a.name || a.pkg),
           isPin ? h('span', { class: 'pin', html: svg('star') }) : null,
-          a.running ? h('span', { class: 'run', title: t('正在运行') }) : null), a.name ? h('small', {}, a.pkg) : null),
+          a.running ? h('span', { class: 'run', title: t('正在运行') }) : null), a.name || a.version ? h('small', {}, [a.name ? a.pkg : null, a.version].filter(Boolean).join(' · ')) : null),
         h('div', { class: 'acts' },
           ib('play', t('启动'), () => call(a, 'launch', t('正在启动'))),
           ib('star', pin.label, pin.fn, isPin ? 'on' : ''),
@@ -575,8 +611,10 @@ function appsDialog(hst, dev) {
         pin,
         ...moreItems(a),
         '-',
+        { icon: 'folder', label: t('打开数据目录'), fn: () => openAppDir(hst, dev, a.pkg, row) },
         { icon: 'copy', label: t('复制包名'), fn: () => copyText(a.pkg) },
       ]);
+      return row;
     }));
   }
   async function load() {
@@ -593,7 +631,7 @@ function appsDialog(hst, dev) {
   }
   const dlg = dialog({
     title: t('应用管理') + ' · ' + (dev.model || serial), cls: 'apps',
-    body: [h('div', { class: 'apps-bar' }, search, seg, ib('refresh', t('刷新'), load)), list],
+    body: [h('div', { class: 'apps-bar' }, search, seg, runningBtn, ib('refresh', t('刷新'), load)), list],
     actions: [count, h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, t('关闭'))],
   });
   load();

@@ -60,7 +60,8 @@
   const json = (b, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
   window.fetch = async (url, opts) => {
     const u = new URL(url, 'http://x');
-    const post = typeof opts?.body === 'string' ? JSON.parse(opts.body) : {};
+    let post = {};
+    if (typeof opts?.body === 'string') { try { post = JSON.parse(opts.body); } catch { post = {}; } }
     if (u.pathname === '/api/info') return json(INFO);
     if (u.pathname === '/api/peers' && !(opts && opts.method === 'POST' && post.link)) return json(PEERS);
     if (u.pathname === '/api/node') return json(u.searchParams.get('peer') === 'pB' ? { version: '0.0.9', build: 'old', os: 'macos' } : INFO);
@@ -78,7 +79,7 @@
     if (u.pathname === '/api/presence') return json({ list: PRESENCE[u.searchParams.get('peer') || 'local'] || [] });
     if (u.pathname === '/api/media') {
       SHOTS.forEach((s, i) => { if (!s.url) s.url = thumb(i, s.device); });
-      return json({ dir: 'C:\\DroidBridge\\data\\media', items: SHOTS });
+      return json({ dir: 'C:\\DroidBridge\\data\\media', items: SHOTS.slice().sort((a, b) => b.time - a.time) });
     }
     // 截图保存与复制到系统剪贴板（界面测试用）
     if (u.pathname === '/api/media/shot') {
@@ -88,21 +89,69 @@
       return json(item);
     }
     if (u.pathname === '/api/media/copy') {
-      (window.__copies = window.__copies || []).push(u.searchParams.get('name'));
+      (window.__copies = window.__copies || []).push(post.names || u.searchParams.get('name'));
       return json({ ok: true });
+    }
+    // 删除一张（DELETE /api/media/<name>）或批量删除（POST /api/media/delete，names）：missing.png 模拟删不掉
+    if (u.pathname.startsWith('/api/media/') && opts && opts.method === 'DELETE') {
+      const name = decodeURIComponent(u.pathname.split('/').pop());
+      (window.__mediaDeleted = window.__mediaDeleted || []).push(name);
+      SHOTS.splice(SHOTS.findIndex(s => s.name === name), 1);
+      return json({ ok: true });
+    }
+    // 录屏（界面测试用）：开始、分块、结束
+    if (u.pathname === '/api/media/rec/start') { window.__recStarts = (window.__recStarts || 0) + 1; return json({ id: 'Pixel_7_rec.webm' }); }
+    if (/^\/api\/media\/rec\/[^/]+\/finish$/.test(u.pathname)) { window.__recFinish = (window.__recFinish || 0) + 1; return json({ name: 'Pixel_7_rec.webm', kind: 'rec', device: 'Pixel 7', size: 1000, time: Math.floor(Date.now() / 1000), url: null }); }
+    if (u.pathname.startsWith('/api/media/rec/')) return json({ ok: true });
+    if (u.pathname === '/api/media/delete') {
+      const names = post.names || [];
+      (window.__mediaDeleted = window.__mediaDeleted || []).push(...names);
+      names.forEach(n => { const i = SHOTS.findIndex(s => s.name === n); if (i >= 0) SHOTS.splice(i, 1); });
+      return json({ ok: !names.includes('missing.png'), failed: names.includes('missing.png') ? [{ name: 'missing.png', error: LANG === 'en' ? 'File not found' : '文件不存在' }] : [] });
     }
     if (u.pathname === '/api/apps') return json({ named: true, apps: APPS() });
     if (u.pathname === '/api/apps/action') return json({ ok: true, msg: LANG === 'en' ? 'Done' : '完成' });
+    // 当前前台应用、应用目录、保存到电脑、选择文件夹、在文件管理器里显示（界面测试用）
+    if (u.pathname === '/api/apps/foreground') { window.__fg = (window.__fg || 0) + 1; return json({ pkg: QS.get('fg') === 'none' ? null : 'com.example.game' }); }
+    if (u.pathname === '/api/files/appdir') {
+      (window.__appdirs = window.__appdirs || []).push(post.pkg);
+      return json({ dirs: post.pkg === 'com.example.game' ? ['/sdcard/Android/data/com.example.game', '/sdcard/Android/obb/com.example.game'] : post.pkg === 'com.example.ledger' ? ['/sdcard/Android/data/com.example.ledger'] : [] });
+    }
+    if (u.pathname === '/api/files/save') {
+      (window.__saved = window.__saved || []).push(post);
+      const failed = post.paths.filter(p => p.endsWith('bad.bin')).map(p => ({ path: p, error: LANG === 'en' ? 'Download failed: no permission' : '下载失败：没有权限' }));
+      return json({ dir: post.dir, saved: post.paths.filter(p => !failed.some(f => f.path === p)).map(p => post.dir + '/' + p.split('/').pop()), failed });
+    }
+    if (u.pathname === '/api/files/pickdir') { window.__pickdir = (window.__pickdir || 0) + 1; return json({ dir: QS.get('pick') === 'cancel' ? null : 'C:\\Users\\demo\\Downloads' }); }
+    if (u.pathname === '/api/files/reveal') { (window.__revealed = window.__revealed || []).push(post.path); return json({ ok: true }); }
+    // 保存编辑过的文本（界面测试用）：__textConflict 模拟设备上的文件已经被改过
+    if (u.pathname === '/api/files/text') {
+      const b = JSON.parse(opts.body);
+      (window.__texts = window.__texts || []).push(b);
+      if (window.__textConflict) return json({ error: LANG === 'en' ? 'The file changed on the device, so it was not overwritten; reopen it to edit' : '文件在手机上已经被改动，没有覆盖；请重新打开后再编辑' }, 409);
+      return json({ ok: true, name: b.path.split('/').pop(), size: b.text.length, mtime: (window.__t0 || 0) - 50 });
+    }
+    if (u.pathname === '/api/files/upload') {
+      (window.__uploads = window.__uploads || []).push({ path: u.searchParams.get('path'), name: u.searchParams.get('name'), body: opts.body });
+      return json({ ok: true, path: u.searchParams.get('path') + '/' + u.searchParams.get('name') });
+    }
+    if (u.pathname === '/api/files/download') return new Response('file-content-of-' + u.searchParams.get('path').split('/').pop(), { headers: { 'content-type': 'application/octet-stream' } });
     // 拖到画面上的安装 / 传输（界面测试用）：__pushWait 延迟回复，__pushError 让它失败
     if (u.pathname === '/api/push') {
       const name = u.searchParams.get('name');
-      (window.__pushed = window.__pushed || []).push(name);
+      (window.__pushed = window.__pushed || []).push({ name, dir: u.searchParams.get('dir') });
       if (window.__pushWait) await window.__pushWait;
       if (window.__pushError) return json({ error: window.__pushError }, 500);
-      return json({ ok: true, msg: /\.apk$/i.test(name) ? (LANG === 'en' ? 'Installed ' : '已安装 ') + name : (LANG === 'en' ? 'Copied to Download/' : '已传到手机 Download/') + name });
+      return json({ ok: true, msg: /\.apk$/i.test(name) ? (LANG === 'en' ? 'Installed ' : '已安装 ') + name : (LANG === 'en' ? 'Copied to ' : '已传到手机 ') + (u.searchParams.get('dir') || '/sdcard/Download') + '/' + name });
     }
     if (u.pathname === '/api/files/preview') {
-      // 缩略图：用 canvas 画一张渐变图
+      // 文本文件返回文本；缩略图：用 canvas 画一张渐变图
+      if (/\.(txt|md|json|xml|log)$/i.test(u.searchParams.get('path') || '')) {
+        const p = u.searchParams.get('path') || '';
+        // GBK 编码的中文：不是合法的 UTF-8
+        if (p.endsWith('gbk.txt')) return new Response(new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]), { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+        return new Response(p.endsWith('big.log') ? 'x'.repeat(512 * 1024 + 10) : p.endsWith('bin.log') ? 'a\0b' : '# notes\nline 2 ' + (window.__notesVer || 'v1') + '\n', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+      }
       const c = document.createElement('canvas'); c.width = c.height = 160; const g = c.getContext('2d');
       const n = (u.searchParams.get('path') || '').length;
       const gr = g.createLinearGradient(0, 0, 160, 160); gr.addColorStop(0, ['#1d3b7a', '#0b6e4f', '#5a2d82', '#b05a2c'][n % 4]); gr.addColorStop(1, ['#a8426b', '#1b4332', '#2a1b3d', '#7a3b1d'][n % 4]);
@@ -227,12 +276,12 @@
       [zh ? '测试工具' : 'Test Kit', 'com.example.testkit', 1], [zh ? '视频剪辑' : 'Video Editor', 'com.example.video', 0], [zh ? '音乐' : 'Music', 'com.example.music', 0], ['WeChat', 'com.tencent.mm', 1],
       [zh ? '阅读' : 'Reader', 'com.example.reader', 0], [zh ? '天气' : 'Weather', 'com.example.weather', 0]];
     const sys = [[zh ? '设置' : 'Settings', 'com.android.settings', 1], [zh ? '相机' : 'Camera', 'com.android.camera', 0], [zh ? '电话' : 'Phone', 'com.android.dialer', 0]];
-    return [...u.map(([name, pkg, r]) => ({ name, pkg, system: false, running: !!r })), ...sys.map(([name, pkg, r]) => ({ name, pkg, system: true, running: !!r }))];
+    return [...u.map(([name, pkg, r]) => ({ name, pkg, system: false, running: !!r, version: pkg === 'com.example.game' ? '2.4.1' : pkg === 'com.android.chrome' ? '130.0.6723.98' : '' })), ...sys.map(([name, pkg, r]) => ({ name, pkg, system: true, running: !!r, version: pkg === 'com.android.settings' ? '14' : '' }))];
   };
   // 文件管理演示数据
   const FILES = (path) => {
     const zh = LANG !== 'en';
-    const t = Math.floor(Date.now() / 1000);
+    const t = window.__t0 || (window.__t0 = Math.floor(Date.now() / 1000));
     const dir = (name, mtime) => ({ name, dir: true, size: 4096, mtime });
     const file = (name, size, mtime) => ({ name, dir: false, size, mtime });
     const tree = {
@@ -241,7 +290,7 @@
       '/sdcard/DCIM': [dir('Camera', t - 3600), dir('Screenshots', t - 1800)],
       '/sdcard/DCIM/Camera': [file('IMG_20261107_102400.jpg', 3_800_000, t - 300), file('IMG_20261107_101500.jpg', 3_600_000, t - 900), file(zh ? '视频 001.mp4' : 'VID_001.mp4', 48_200_000, t - 3600)],
       '/sdcard/DCIM/Screenshots': [file('Screenshot_20261107-101500.png', 880_000, t - 1800)],
-      '/sdcard/Download': [file('example-game-2.4.1.apk', 23 * 1048576, t - 7200), file(zh ? '测试报告.pdf' : 'report.pdf', 1_240_000, t - 172800), file('DroidBridge-0.6.0-windows-x64.zip', 23_500_000, t - 43200)],
+      '/sdcard/Download': [file('example-game-2.4.1.apk', 23 * 1048576, t - 7200), file(zh ? '测试报告.pdf' : 'report.pdf', 1_240_000, t - 172800), file('DroidBridge-0.6.0-windows-x64.zip', 23_500_000, t - 43200), file('edit.txt', 2048, t - (window.__notesVer ? 100 : 600)), file('gbk.txt', 4, t - 600), file('big.log', 600 * 1024, t - 600), file('bin.log', 100, t - 600)],
       '/sdcard/Movies': [file('screen-2026-11-07.webm', 12_400_000, t - 86400 * 3)],
       '/sdcard/Music': [file('track-01.mp3', 6_200_000, t - 86400 * 9)],
       '/sdcard/Pictures': [file('wallpaper.png', 420_000, t - 86400)],

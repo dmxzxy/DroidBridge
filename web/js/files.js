@@ -30,10 +30,72 @@ const FILE_KIND = (name, dir) => {
 const KIND_ICON = { folder: 'folder', image: 'images', video: 'record', audio: 'headphones', apk: 'package', text: 'logs', archive: 'package', file: 'file' };
 const FILE_PLACES = [
   ['/sdcard', '存储根目录'], ['/sdcard/Download', '下载'], ['/sdcard/DCIM', '相机'], ['/sdcard/Pictures', '图片'],
-  ['/sdcard/Movies', '视频'], ['/sdcard/Documents', '文档'], ['/sdcard/Android/data', '应用数据'],
+  ['/sdcard/Movies', '视频'], ['/sdcard/Documents', '文档'], ['/sdcard/Android/data', '应用数据 (Android/data)'], ['/sdcard/Android/obb', '应用数据 (obb)'],
 ];
 // 鸿蒙设备只能访问“文档”目录
 const HOS_ROOT = '/storage/media/100/local/files/Docs';
+
+// ---------------- 下载保存位置 ----------------
+// browser：浏览器的下载目录（默认）；ask：每次选择位置（浏览器支持时）；folder：这台电脑上的文件夹（仅本机，由 DroidBridge 直接从设备取回）
+const dlMode = () => { const m = pref.get('dl_mode', 'browser'); return m === 'ask' || (m === 'folder' && isLocalHost()) ? m : 'browser'; };
+
+/** 选一个电脑上的文件夹：可以输入路径，也可以用系统的文件夹选择对话框（仅本机）；取消时返回 null */
+function pickFolderDialog(title, value) {
+  return new Promise(res => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; res(v); } };
+    const input = h('input', { class: 'input', value, placeholder: t('这台电脑上的文件夹'), autofocus: true, autocomplete: 'off', spellcheck: 'false' });
+    const browse = h('button', { class: 'btn', type: 'button', onclick: async () => {
+      browse.disabled = true;
+      try { const r = await api('/api/files/pickdir', { method: 'POST', body: '{}' }); if (r.dir) input.value = r.dir; } catch (e) { toast(e.message, { kind: 'bad', ms: 5000 }); }
+      browse.disabled = false; input.focus();
+    } }, t('浏览…'));
+    const dlg = dialog({
+      title, body: [field(t('文件夹'), h('div', { style: 'display:flex;gap:6px' }, input, browse))],
+      actions: [h('button', { class: 'btn', type: 'button', onclick: () => { finish(null); dlg.close(); } }, t('取消')), h('button', { class: 'btn primary', type: 'submit' }, t('确定'))],
+      onsubmit: () => { finish(input.value.trim() || null); dlg.close(); },
+    });
+    // Esc 关闭
+    dlg.addEventListener('close', () => finish(null));
+  });
+}
+
+/** 提示文字后面带一个按钮 */
+function toastBtn(text, opt, label, fn) {
+  const tt = toast(text, opt);
+  const el = $('#toasts').lastElementChild;
+  if (el) el.append(h('button', { class: 'linkbtn', type: 'button', onclick: () => { el.remove(); fn(); } }, label));
+  return tt;
+}
+
+/** 在文件管理器里显示这台电脑上的一个文件（仅本机） */
+function revealLocal(path) {
+  return api('/api/files/reveal', { method: 'POST', body: JSON.stringify({ path }) }).catch(e => toast(e.message, { kind: 'bad' }));
+}
+
+/** 把输入的路径补全成设备上的绝对路径：不以 / 开头的接在 root 后面，~ 指 root */
+function normalizePath(v, root) {
+  let s = String(v || '').trim();
+  if (!s) return null;
+  if (s === '~') s = root; else if (s.startsWith('~/')) s = root + s.slice(1);
+  if (!s.startsWith('/')) s = root + '/' + s;
+  return '/' + s.split('/').filter(Boolean).join('/');
+}
+
+/** 打开应用的数据目录：有这台设备的投屏时切到它的文件面板，否则打开文件管理窗口 */
+async function openAppDir(hst, dev, pkg, anchor) {
+  try {
+    const d = await filesCall(hst, dev, 'appdir', { pkg });
+    const dirs = d.dirs || [];
+    if (!dirs.length) { toast(t('没有找到 {0} 的应用目录', pkg), { kind: 'bad', ms: 4000 }); return; }
+    const go = (dir) => {
+      const v = [...viewers.values()].find(x => x.host.id === hst.id && x.dev.serial === dev.serial);
+      if (v) { v.toggleFiles(true); v.files.go(dir); } else { const fb = filesDialog(hst, dev); if (fb) fb.go(dir); }
+    };
+    if (dirs.length === 1) return go(dirs[0]);
+    menu(anchor || document.body, dirs.map(p => ({ icon: 'folder', label: p, fn: () => go(p) })));
+  } catch (e) { toast(e.message, { kind: 'bad', ms: 5000 }); }
+}
 
 /** 带进度的上传；失败时抛出服务端返回的错误信息 */
 function xhrUpload(url, file, onProgress) {
@@ -184,6 +246,7 @@ class FileBrowser {
     this.parent = null; this.entries = []; this.space = null;
     this.cache = new Map();          // 目录内容缓存：返回已看过的目录时立即显示，后台再刷新
     this.history = [];               // 后退
+    this.fwd = [];                   // 前进
     this.sort = pref.get('files_sort', 'name');  // name / time / size
     this.showHidden = pref.get('files_hidden', '0') === '1';
     this.view = pref.get('files_view', 'list');  // list / grid
@@ -208,13 +271,15 @@ class FileBrowser {
   build() {
     const c = this.opts.compact;
     this.backBtn = ib('arrowLeft', t('后退'), () => this.back());
+    this.forwardBtn = ib('arrowRight', t('前进'), () => this.forward());
     this.upBtn = ib('arrowUp', t('上一级'), () => { if (this.parent) this.go(this.parent); });
-    this.crumbs = h('div', { class: 'fb-crumbs' });
+    this.crumbs = h('div', { class: 'fb-crumbs', title: t('按 Ctrl+L 输入路径'), ondblclick: () => this.editPath() });
     this.filter = h('input', { class: 'input fb-filter', type: 'search', placeholder: t('筛选'), spellcheck: 'false', oninput: () => this.render() });
     this.picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { const f = [...this.picker.files]; this.picker.value = ''; if (f.length) this.upload(f); } });
     this.list = h('div', { class: 'fb-list', tabindex: '0' });
     this.status = h('div', { class: 'fb-status' });
     this.viewBtn = ib(this.view === 'grid' ? 'logs' : 'grid', this.view === 'grid' ? t('列表视图') : t('缩略图视图'), () => this.toggleView());
+    this.appBtn = this.harmony ? null : ib('target', t('当前应用'), () => this.locateApp());
     const sortMenu = (e) => menu(e.currentTarget, [
       ...[['name', t('按名称')], ['time', t('按修改时间')], ['size', t('按大小')]].map(([k, l]) => ({ icon: this.sort === k ? 'check' : 'blank', label: l, fn: () => { this.sort = k; pref.set('files_sort', k); this.render(); } })),
       '-',
@@ -224,17 +289,17 @@ class FileBrowser {
     const placesMenu = (e) => menu(e.currentTarget, places.map(([p, l]) => ({ icon: 'folder', label: t(l), fn: () => this.go(p) })));
     this.head = h('div', { class: 'fb-head' },
       c ? h('span', { class: 'ltitle' }, t('文件')) : null,
-      this.backBtn, this.upBtn, ib('bookmark', t('常用位置'), placesMenu), this.crumbs,
+      this.backBtn, this.forwardBtn, this.upBtn, ib('bookmark', t('常用位置'), placesMenu), this.crumbs, ib('edit', t('输入路径 (Ctrl+L)'), () => this.editPath()),
       ib('refresh', t('刷新'), () => this.load(this.path, { force: true })),
       c ? ib('x', t('关闭文件面板'), () => this.opts.onClose && this.opts.onClose()) : null);
     this.bar = h('div', { class: 'fb-bar' }, this.filter,
-      ib('sort', t('排序与显示'), sortMenu), this.viewBtn,
+      ib('sort', t('排序与显示'), sortMenu), this.viewBtn, this.appBtn,
       ib('upload', t('上传文件'), () => this.picker.click()),
       this.harmony ? null : ib('folderPlus', t('新建文件夹'), () => this.newFolder()));
     this.dropHint = h('div', { class: 'fb-drop' });
     this.el = h('div', { class: 'fb' + (c ? ' compact' : '') }, this.head, this.bar, this.list, this.status, this.picker, this.dropHint);
 
-    // 键盘：回车打开、Backspace 上一级、Delete 删除、F2 重命名、↑↓ 移动选择
+    // 键盘：回车打开、Backspace 上一级、Delete 删除、F2 重命名、Ctrl+L 输入路径、↑↓ 移动选择
     this.list.addEventListener('keydown', (e) => this.onKey(e));
     // 面板被别的页签盖住、或重新露出来时，上传的行会离开或回到视野
     this.ro = new ResizeObserver(() => uploadSync(this.uq));
@@ -276,11 +341,39 @@ class FileBrowser {
     if (p === this.path) return;
     this.history.push(this.path);
     if (this.history.length > 50) this.history.shift();
+    this.fwd = [];
     this.load(p);
   }
-  back() {
-    const p = this.history.pop();
-    if (p) this.load(p);
+  /** 在历史里走一步：from 里取出目标，把当前位置压进 to */
+  step(from, to) {
+    const p = from.pop();
+    if (!p) return;
+    to.push(this.path);
+    this.load(p);
+  }
+  back() { this.step(this.history, this.fwd); }
+  forward() { this.step(this.fwd, this.history); }
+  /** 面包屑换成路径输入框：回车跳转，Esc 或失焦恢复 */
+  editPath() {
+    if (this.editingPath) return;
+    this.editingPath = true;
+    const input = h('input', { class: 'input fb-path', value: this.path, spellcheck: 'false', autocomplete: 'off', 'aria-label': t('路径') });
+    this.crumbs.replaceChildren(input);
+    input.focus();
+    input.select();
+    let target = null;
+    const done = (go) => {
+      if (!this.editingPath) return;
+      this.editingPath = false;
+      this.renderCrumbs();
+      if (go && target) this.go(target);
+    };
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); target = normalizePath(input.value, this.root); done(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); done(false); }
+    });
+    input.addEventListener('blur', () => done(false));
   }
 
   async load(p, { force = false, keepSel = false } = {}) {
@@ -331,6 +424,7 @@ class FileBrowser {
     return arr;
   }
   renderCrumbs() {
+    if (this.editingPath) return;
     const parts = this.path.split('/').filter(Boolean);
     const out = [];
     let acc = '';
@@ -352,6 +446,7 @@ class FileBrowser {
     this.renderCrumbs();
     this.upBtn.disabled = !this.parent;
     this.backBtn.disabled = !this.history.length;
+    this.forwardBtn.disabled = !this.fwd.length;
     const arr = this.visible();
     this.shown = arr;
     this.list.classList.toggle('grid', this.view === 'grid');
@@ -449,8 +544,10 @@ class FileBrowser {
   items(e) {
     const full = this.full(e), kind = FILE_KIND(e.name, e.dir);
     const multi = this.selected.size > 1 && this.selected.has(e.name);
+    const save = isLocalHost() ? { icon: 'folder', label: t('保存到电脑…'), fn: () => this.saveToComputer(multi ? this.shown.filter(x => this.selected.has(x.name)) : [e], { dir: pref.get('dl_dir', '') }) } : null;
     if (multi) return [
       { icon: 'download', label: t('下载所选（{0} 项）', this.selected.size), fn: () => this.downloadSelected() },
+      save,
       '-',
       { icon: 'trash', label: t('删除所选（{0} 项）', this.selected.size), danger: true, fn: () => this.removeSelected() },
     ];
@@ -459,6 +556,7 @@ class FileBrowser {
         : ['image', 'video', 'audio', 'text'].includes(kind) ? { icon: 'max', label: t('预览'), fn: () => this.open(e) } : null,
       kind === 'apk' ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
       e.dir ? null : { icon: 'download', label: t('下载到电脑'), fn: () => this.download(e) },
+      save,
       '-',
       this.harmony ? null : { icon: 'edit', label: t('重命名…'), fn: () => this.rename(e) },
       { icon: 'copy', label: t('复制路径'), fn: () => copyText(full) },
@@ -529,6 +627,7 @@ class FileBrowser {
     }
   }
   onKey(ev) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'l') { ev.preventDefault(); this.editPath(); return; }
     const arr = this.shown || [];
     if (!arr.length) return;
     const cur = arr.findIndex(e => e.name === this.anchor);
@@ -576,9 +675,16 @@ class FileBrowser {
     let idx = files.findIndex(x => x.name === e.name);
     const box = h('div', { class: 'fb-pv-body' });
     const title = h('span', { class: 'fb-pv-name' });
+    const editBtn = ib('edit', t('编辑'), () => edit());
+    const saveBtn = ib('check', t('保存 (Ctrl+S)'), () => save());
+    const cancelBtn = ib('x', t('取消编辑'), () => show(cur, kind));
+    // 当前显示的条目、读到的文本和读到的修改时间；编辑期间禁止自动刷新
+    let cur = e, text = '', mtime = 0, size = e.size, editing = false;
     const show = async (item, k) => {
       const f = this.full(item);
+      cur = item; editing = false;
       title.textContent = item.name + ' · ' + fmtSize(item.size);
+      editBtn.hidden = saveBtn.hidden = cancelBtn.hidden = true;
       box.replaceChildren(h('span', { class: 'spin' }));
       if (k === 'image') {
         const img = h('img', { class: 'fb-pv-img', alt: item.name });
@@ -592,22 +698,67 @@ class FileBrowser {
       } else {
         try {
           const r = await fetch(this.previewUrl(f));
-          const txt = await r.text();
-          box.replaceChildren(h('pre', { class: 'fb-pv-text' }, txt + (item.size > 512 * 1024 ? '\n\n' + t('…（只显示前 512 KB）') : '')));
+          const bytes = new Uint8Array(await r.arrayBuffer());
+          // 严格按 UTF-8 解码：解不出来的文件（GBK 等）只读，编辑会把原编码破坏掉
+          let utf8 = true;
+          try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { utf8 = false; text = new TextDecoder().decode(bytes); }
+          mtime = item.mtime; size = item.size;
+          // 512 KB 以内、不含 NUL 的 UTF-8 文本可以编辑
+          editBtn.hidden = !utf8 || bytes.includes(0) || item.size > 512 * 1024;
+          editBtn.title = !utf8 ? t('仅支持 UTF-8 编辑') : t('编辑');
+          const notes = [item.size > 512 * 1024 ? t('…（只显示前 512 KB）') : null, !utf8 ? t('仅支持 UTF-8 编辑') : null].filter(Boolean);
+          box.replaceChildren(h('pre', { class: 'fb-pv-text' }, text + (notes.length ? '\n\n' + notes.join('\n') : '')));
         } catch (err) { box.replaceChildren(h('div', { class: 'fb-empty' }, err.message)); }
       }
+    };
+    const edit = () => {
+      if (editBtn.hidden || editing) return;
+      editing = true;
+      editBtn.hidden = true; saveBtn.hidden = cancelBtn.hidden = false;
+      const ta = h('textarea', { class: 'fb-pv-text fb-pv-edit', value: text, spellcheck: 'false', 'aria-label': t('编辑') + ' ' + cur.name });
+      box.replaceChildren(ta);
+      ta.focus();
+    };
+    const save = async () => {
+      if (!editing) return;
+      const ta = box.querySelector('textarea');
+      const content = ta.value;
+      saveBtn.disabled = true;
+      try {
+        // 服务端按打开时的修改时间和大小核对设备上的文件：被其他程序改过或已删除就返回冲突，不覆盖；允许把文件清空
+        const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.hst.id });
+        const r = await api('/api/files/text?' + qs, { method: 'POST', body: JSON.stringify({ path: this.full(cur), text: content, expect_mtime: mtime, expect_size: size }) });
+        toast(t('已保存'), { kind: 'ok' });
+        const after = await this.call('list', { path: this.path }).catch(() => null);
+        const latest = after && (after.items || []).find(x => x.name === cur.name);
+        Object.assign(cur, latest || r || {});
+        text = content; mtime = cur.mtime; size = cur.size;
+        this.load(this.path, { force: true, keepSel: true });
+        editing = false;
+        editBtn.hidden = false; saveBtn.hidden = cancelBtn.hidden = true;
+        box.replaceChildren(h('pre', { class: 'fb-pv-text' }, text));
+      } catch (err) {
+        // 冲突：设备上的文件已经变了，保留编辑内容，由用户决定
+        toast(err.status === 409 ? err.message : t('保存失败：') + err.message, { kind: 'bad', ms: err.status === 409 ? 7000 : 5000 });
+      }
+      saveBtn.disabled = false;
     };
     const nav = (d) => { if (kind !== 'image' || files.length < 2) return; idx = (idx + d + files.length) % files.length; show(files[idx], 'image'); };
     const dlg = dialog({
       title: '', cls: 'fb-preview',
-      body: [h('div', { class: 'fb-pv-bar' }, title,
+      body: [h('div', { class: 'fb-pv-bar' }, title, editBtn, cancelBtn, saveBtn,
         kind === 'image' && files.length > 1 ? ib('chevLeft', t('上一张'), () => nav(-1)) : null,
         kind === 'image' && files.length > 1 ? h('span', { class: 'fb-pv-next' }, ib('chevLeft', t('下一张'), () => nav(1))) : null,
-        ib('download', t('下载到电脑'), () => this.download(kind === 'image' ? files[idx] : e)),
+        ib('download', t('下载到电脑'), () => this.download(kind === 'image' ? files[idx] : cur)),
+        isLocalHost() ? ib('folder', t('保存到电脑…'), () => this.saveToComputer([kind === 'image' ? files[idx] : cur])) : null,
         ib('x', t('关闭'), () => dlg.close())), box],
       actions: [],
     });
-    dlg.addEventListener('keydown', (ev) => { if (ev.key === 'ArrowLeft') nav(-1); if (ev.key === 'ArrowRight') nav(1); });
+    dlg.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowLeft') nav(-1);
+      if (ev.key === 'ArrowRight') nav(1);
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') { ev.preventDefault(); save(); }
+    });
     show(e, kind);
   }
 
@@ -618,30 +769,132 @@ class FileBrowser {
     this.list.scrollTop = 0;
     addUploads(this.uq, files, this.path);
   }
-  async download(e) {
-    const full = this.full(e);
-    const tt = toast(t('正在下载 {0}…', e.name), { sticky: true });
-    try {
-      const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.hst.id, path: full });
-      const r = await fetch(withToken('/api/files/download?' + qs));
-      if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
-        throw new Error(j.error || ('HTTP ' + r.status));
-      }
-      const blob = await r.blob();
-      const a = h('a', { href: URL.createObjectURL(blob), download: e.name });
-      document.body.append(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-      tt.set(t('已下载 {0}', e.name), 'ok');
-      tt.close(3000);
-    } catch (err) { tt.set(t('下载失败：') + err.message, 'bad'); tt.close(6000); }
+  downloadUrl(full) {
+    return withToken('/api/files/download?' + new URLSearchParams({ serial: this.dev.serial, peer: this.hst.id, path: full }));
   }
+  /** 先弹“另存为”（需要用户的点击还在有效期内），再把响应体写进选中的文件 */
+  async saveAs(e) {
+    const hdl = await window.showSaveFilePicker({ suggestedName: e.name });
+    const resp = await fetch(this.downloadUrl(this.full(e)));
+    if (!resp.ok) {
+      const j = await resp.json().catch(() => ({}));
+      throw new Error(j.error || ('HTTP ' + resp.status));
+    }
+    await resp.body.pipeTo(hdl.writable);
+  }
+  /** 下载一个文件，按“下载保存位置”的设置落盘；返回是否成功 */
+  async download(e) {
+    const mode = dlMode();
+    if (mode === 'folder') return this.saveToComputer([e], { dir: pref.get('dl_dir', '') });
+    if (mode === 'ask' && window.showSaveFilePicker) return this.pickAndSave([e]);
+    return this.browserDownload([e]);
+  }
+  /** 每次选择位置：多个文件时先选一个文件夹，全部保存进去 */
+  async pickAndSave(arr) {
+    const tt = toast(t('正在下载 {0}…', arr.length > 1 ? t('{0} 个文件', arr.length) : arr[0].name), { sticky: true });
+    try {
+      if (arr.length > 1) {
+        const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+        let ok = 0;
+        for (const e of arr) {
+          try { const r = await fetch(this.downloadUrl(this.full(e))); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || ('HTTP ' + r.status)); await (await dir.getFileHandle(e.name, { create: true })).createWritable().then(w => r.body.pipeTo(w)); ok++; }
+          catch (err) { if (err.name === 'AbortError') throw err; toast(t('下载 {0} 失败：', e.name) + err.message, { kind: 'bad', ms: 5000 }); }
+        }
+        tt.set(ok ? t('已保存 {0} 个文件', ok) : t('没有保存文件'), ok ? 'ok' : 'bad'); tt.close(3000);
+        return ok > 0;
+      }
+      await this.saveAs(arr[0]);
+      tt.set(t('已保存 {0}', arr[0].name), 'ok'); tt.close(3000);
+      return true;
+    } catch (err) {
+      tt.close();
+      if (err.name === 'AbortError') return false;
+      // 选择位置的对话框打不开（浏览器不支持或没有用户手势）：退回浏览器的下载目录
+      if (err instanceof TypeError || err.name === 'SecurityError' || err.name === 'NotAllowedError') return this.browserDownload(arr);
+      toast(t('下载失败：') + err.message, { kind: 'bad', ms: 6000 });
+      return false;
+    }
+  }
+  /** 用浏览器下载：落到浏览器的下载目录；多个文件只提示一次 */
+  async browserDownload(arr) {
+    const multi = arr.length > 1;
+    const tt = toast(t('正在下载 {0}…', multi ? t('{0} 个文件', arr.length) : arr[0].name), { sticky: true });
+    let ok = 0;
+    try {
+      for (const e of arr) {
+        const r = await fetch(this.downloadUrl(this.full(e)));
+        if (!r.ok) {
+          const j = await r.json().catch(() => ({}));
+          throw new Error(j.error || ('HTTP ' + r.status));
+        }
+        const blob = await r.blob();
+        const a = h('a', { href: URL.createObjectURL(blob), download: e.name });
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+        ok++;
+      }
+      tt.set(ok ? (multi ? t('已开始下载 {0} 个文件（浏览器的下载目录）', ok) : t('已开始下载 {0}（浏览器的下载目录）', arr[0].name)) : t('没有下载文件'), ok ? 'ok' : 'bad');
+      tt.close(ok ? 3500 : 6000);
+    } catch (err) { tt.set(t('下载失败：') + err.message, 'bad'); tt.close(6000); }
+    return ok > 0;
+  }
+  /** 保存到这台电脑上的文件夹（仅本机）：DroidBridge 直接从设备取回，文件夹会整个取回；没有指定文件夹时先问一次 */
+  async saveToComputer(entries, opts = {}) {
+    if (!isLocalHost()) return this.browserDownload(entries);
+    // 远程电脑上的设备只能取回文件：文件夹要进去多选
+    const dirs = entries.filter(e => e.dir);
+    if (dirs.length && this.hst.id !== 'local') {
+      toast(t('远程设备暂不支持整个文件夹保存，请进入文件夹后多选文件'), { kind: 'bad', ms: 6000 });
+      entries = entries.filter(e => !e.dir);
+      if (!entries.length) return false;
+    }
+    let dir = opts.dir || pref.get('dl_dir', '');
+    if (!dir) {
+      dir = await pickFolderDialog(t('保存到文件夹'), '');
+      if (!dir) return false;
+      if (dlMode() === 'folder') pref.set('dl_dir', dir);
+    }
+    const tt = toast(t('正在保存 {0}…', entries.length > 1 ? t('{0} 个文件', entries.length) : entries[0].name), { sticky: true });
+    try {
+      const r = await api('/api/files/save?peer=' + encodeURIComponent(this.hst.id), { method: 'POST', body: JSON.stringify({ serial: this.dev.serial, paths: entries.map(e => this.full(e)), dir }) });
+      const failed = r.failed || [];
+      if (failed.length) toast(t('{0} 个文件保存失败：', failed.length) + failed[0].error, { kind: 'bad', ms: 6000 });
+      if (!(r.saved || []).length) { tt.close(); return false; }
+      tt.set(t('已保存到 {0}', r.dir), 'ok');
+      const el = $('#toasts').lastElementChild;
+      if (el) el.append(h('button', { class: 'linkbtn', type: 'button', onclick: () => { el.remove(); revealLocal(r.saved[0]); } }, t('打开所在文件夹')));
+      tt.close(6000);
+      return failed.length === 0;
+    } catch (err) { tt.set(t('保存失败：') + err.message, 'bad'); tt.close(6000); return false; }
+  }
+  /** 下载选中的文件（文件夹只能在“保存到电脑”时整个取回） */
   async downloadSelected() {
-    const arr = (this.shown || []).filter(e => this.selected.has(e.name) && !e.dir);
-    if (!arr.length) { toast(t('文件夹不能直接下载，请进入后选择文件')); return; }
-    for (const e of arr) await this.download(e);
+    const all = (this.shown || []).filter(e => this.selected.has(e.name));
+    const files = all.filter(e => !e.dir);
+    if (!all.length) return;
+    let mode = dlMode();
+    if (!files.length) { toast(mode === 'folder' ? t('请用“保存到电脑…”取回整个文件夹') : t('文件夹不能直接下载，请进入后选择文件')); return; }
+    if (mode === 'folder') return this.saveToComputer(all, { dir: pref.get('dl_dir', '') });
+    if (files.length < all.length) toast(t('文件夹不能直接下载，已跳过 {0} 个', all.length - files.length));
+    // 多个文件：浏览器支持逐个写盘时先选一个文件夹，按真实的成功 / 失败数报告
+    if (mode === 'ask' && window.showSaveFilePicker) return this.pickAndSave(files);
+    return this.browserDownload(files);
+  }
+  /** 定位到当前前台应用的目录：先问前台应用的包名，再看它在 Android/data、obb、media 下有哪些目录 */
+  async locateApp() {
+    const tt = toast(t('正在查找当前应用…'), { sticky: true });
+    try {
+      const r = await api('/api/apps/foreground?peer=' + encodeURIComponent(this.hst.id), { method: 'POST', body: JSON.stringify({ serial: this.dev.serial }) });
+      if (!r.pkg) { tt.set(t('没有识别到前台应用'), 'bad'); tt.close(4000); return; }
+      const d = await this.call('appdir', { pkg: r.pkg });
+      tt.close();
+      const dirs = d.dirs || [];
+      if (!dirs.length) { toast(t('没有找到 {0} 的应用目录', r.pkg), { kind: 'bad', ms: 4000 }); return; }
+      if (dirs.length === 1) return this.go(dirs[0]);
+      menu(this.appBtn, dirs.map(p => ({ icon: 'folder', label: p, fn: () => this.go(p) })));
+    } catch (e) { tt.set(e.message, 'bad'); tt.close(5000); }
   }
   async rename(e) {
     const to = await promptDialog(t('重命名'), e.name, { value: e.name });
@@ -699,7 +952,7 @@ class FileBrowser {
   }
 }
 
-/** 单独的文件管理窗口 */
+/** 单独的文件管理窗口；返回里面的 FileBrowser */
 function filesDialog(hst, dev) {
   const fb = new FileBrowser(hst, dev);
   const dlg = dialog({ title: t('文件管理') + ' · ' + (dev.model || dev.serial), cls: 'files', body: [fb.el], actions: [] });
@@ -708,4 +961,5 @@ function filesDialog(hst, dev) {
   const head = dlg.querySelector('.dlg-h');
   if (head) head.append(ib('x', t('关闭'), () => dlg.close()));
   setTimeout(() => fb.list.focus({ preventScroll: true }), 50);
+  return fb;
 }

@@ -437,12 +437,13 @@ async fn read_device_msgs(mirror: Arc<Mirror>, r: OwnedReadHalf) {
                     return;
                 }
                 let s = String::from_utf8_lossy(&buf).into_owned();
-                mirror.send_clipboard(s);
+                mirror.on_device_clipboard(s);
             }
             1 => {
                 // ack clipboard: sequence u64
-                if r.read_u64().await.is_err() {
-                    return;
+                match r.read_u64().await {
+                    Ok(seq) => mirror.on_device_ack(seq),
+                    Err(_) => return,
                 }
             }
             2 => {

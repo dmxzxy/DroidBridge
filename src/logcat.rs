@@ -1110,6 +1110,12 @@ async fn pidof(tool: &Tool, serial: &str, pkg: &str) -> Vec<u32> {
     }
 }
 
+/** 当前前台应用的包名（给文件管理定位应用目录用）；识别不到时返回 None */
+pub async fn foreground_pkg(st: &AppState, serial: &str) -> Option<String> {
+    let tool = Tool::for_device(st, serial).await;
+    foreground(&tool, serial).await
+}
+
 async fn foreground(tool: &Tool, serial: &str) -> Option<String> {
     if let Tool::Hdc(_) = tool {
         return foreground_harmony(&tool.shell(serial, "aa dump -a").await.ok()?);

@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -372,6 +372,24 @@ struct MirrorState {
     display_last: Option<adb::DisplayState>,
     /// 控制权
     arb: Arbiter,
+    /// 等待输入的文字：安卓上粘贴会覆盖手机剪贴板，所以先保存、输完再恢复
+    typing: VecDeque<(Typer, String)>,
+    /// 有任务正在处理 typing（事务进行中，直到恢复完成为止）
+    typing_busy: bool,
+    /// 本次事务保存下来的手机剪贴板；内层 None 表示读不到（照常输入并提示）；恢复后清空
+    clip_saved: Option<Option<String>>,
+    /// 读取超时后，到这个时刻为止设备发来的剪贴板都当作迟到的那条回复丢弃
+    clip_mute_until: Instant,
+    /// 等待设备回复剪贴板内容的等待者
+    clip_waiter: Option<oneshot::Sender<String>>,
+    /// 等待设备确认剪贴板已写入的序号和等待者
+    ack_waiter: Option<(u64, oneshot::Sender<()>)>,
+    /// 剪贴板写入序号（设备按它确认）
+    clip_seq: u64,
+    /// 读不到手机剪贴板的提示只发一次
+    clip_notice_sent: bool,
+    /// 输入文字期间写进设备剪贴板的内容（文字本身和恢复的原内容）及写入时刻：设备把它们回传时不转发给观看者
+    clip_written: Vec<(String, Instant)>,
 }
 
 impl MirrorState {
@@ -507,6 +525,22 @@ enum SendResult {
     NoSession,
 }
 
+/// 输入文字的发起者：观看者（要走控制权仲裁）或插件（直接写入控制通道）
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Typer {
+    Viewer(String),
+    Plugin,
+}
+
+/// 设备端剪贴板：只发给当前控制者，没有则发给最近一次的控制者
+fn send_clipboard(st: &mut MirrorState, s: String) {
+    let target = st.arb.controller().filter(|c| *c != AI).or_else(|| st.arb.last()).map(str::to_string);
+    let Some(id) = target else { return };
+    if let Some(v) = st.viewers.iter().find(|v| v.id == id) {
+        let _ = v.tx.try_send(text(json!({"type":"clipboard","text":s})));
+    }
+}
+
 impl Mirror {
     fn new(serial: &str, opts: StreamOpts) -> Self {
         Self {
@@ -528,6 +562,15 @@ impl Mirror {
                 display_at: None,
                 display_last: None,
                 arb: Arbiter::default(),
+                typing: VecDeque::new(),
+                typing_busy: false,
+                clip_saved: None,
+                clip_mute_until: Instant::now(),
+                clip_waiter: None,
+                ack_waiter: None,
+                clip_seq: 0,
+                clip_notice_sent: false,
+                clip_written: Vec::new(),
             }),
             task: Mutex::new(None),
         }
@@ -558,7 +601,7 @@ impl Mirror {
     }
 
     /// 插件侧直接向已运行的画面来源注入指令（自动按当前视频尺寸缩放坐标，不抢占人工仲裁锁）
-    pub fn inject_ctl(&self, ctl: &control::Ctl) -> bool {
+    pub fn inject_ctl(self: &Arc<Self>, ctl: &control::Ctl) -> bool {
         let (tx, session, source) = {
             let st = self.st.lock().unwrap();
             if !st.running {
@@ -578,7 +621,29 @@ impl Mirror {
         if source.validate(&scaled).is_err() {
             return false;
         }
+        drop(source);
+        // 粘贴类的输入会覆盖手机剪贴板：和观看者一样走保存 / 恢复事务
+        let paste_text = match &scaled {
+            control::Ctl::Text { text } => Some(text.clone()),
+            control::Ctl::Clipboard { text, paste: true, .. } => Some(text.clone()),
+            _ => None,
+        };
+        if let Some(text) = paste_text {
+            if self.via_clipboard(&scaled) {
+                return self.queue_paste(Typer::Plugin, text, crate::i18n::is_en());
+            }
+        }
         tx.send(Cmd::Ctl(scaled)).is_ok()
+    }
+
+    /// 这条指令在这台设备上是否要经过剪贴板（安卓）；鸿蒙直接输入
+    fn via_clipboard(&self, ctl: &control::Ctl) -> bool {
+        let st = self.st.lock().unwrap();
+        match st.source.as_ref() {
+            Some(source) => source.validate(ctl).is_ok() && source.kind() == "android",
+            // 会话没有运行时按安卓的规则
+            None => true,
+        }
     }
 
     /// 广播一条消息（队列满时丢弃）
@@ -675,18 +740,217 @@ impl Mirror {
         }
     }
 
-    /// 设备端剪贴板：只发给当前控制者，没有则发给最近一次的控制者
-    pub(crate) fn send_clipboard(&self, s: String) {
+    /// 设备发来的剪贴板内容：
+    /// - 有人正在等（输入文字前读取）就交给它；
+    /// - 输入文字期间设备会把我们写进去的内容回传，不同步到电脑；
+    /// - 读取超时后设备迟到的回复没有序号可区分，事务期间和结束后 2 秒内的这类回复一律丢弃，免得覆盖电脑剪贴板。
+    pub(crate) fn on_device_clipboard(&self, s: String) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(tx) = st.clip_waiter.take() {
+            let _ = tx.send(s);
+            return;
+        }
+        let now = Instant::now();
+        st.clip_written.retain(|(_, t)| now.duration_since(*t) < Duration::from_secs(3));
+        if let Some(i) = st.clip_written.iter().position(|(w, _)| *w == s) {
+            st.clip_written.remove(i);
+            return;
+        }
+        if st.typing_busy || now < st.clip_mute_until {
+            return;
+        }
+        send_clipboard(&mut st, s);
+    }
+
+    /// 设备确认剪贴板已写入（粘贴已完成）
+    pub(crate) fn on_device_ack(&self, seq: u64) {
+        let mut st = self.st.lock().unwrap();
+        if st.ack_waiter.as_ref().is_some_and(|(s, _)| *s == seq) {
+            if let Some((_, tx)) = st.ack_waiter.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// 读取设备当前的剪贴板（经会话的控制通道）；设备不回复时为 None，并把之后的迟到回复丢弃一段时间
+    async fn read_clipboard(&self) -> Option<String> {
+        let (tx, rx) = oneshot::channel();
+        let ctl = {
+            let mut st = self.st.lock().unwrap();
+            if st.clip_waiter.is_some() {
+                return None;
+            }
+            st.clip_waiter = Some(tx);
+            st.ctl.clone()
+        };
+        if ctl?.send(Cmd::Ctl(control::Ctl::GetClipboard)).is_err() {
+            self.st.lock().unwrap().clip_waiter = None;
+            return None;
+        }
+        match tokio::time::timeout(Duration::from_millis(1500), rx).await {
+            Ok(Ok(s)) => Some(s),
+            r => {
+                let mut st = self.st.lock().unwrap();
+                if r.is_err() {
+                    // 超时：清掉等待者；设备迟到的回复在一段时间内丢弃
+                    st.clip_waiter = None;
+                    st.clip_mute_until = Instant::now() + Duration::from_secs(2);
+                }
+                None
+            }
+        }
+    }
+
+    /// 把文字写进设备剪贴板（paste 时同时粘贴到当前输入框），等设备确认。
+    /// 返回是否已送入控制通道，以及设备是否确认（没有确认时粘贴可能没有完成）
+    async fn set_clipboard(&self, who: &Typer, text: String, paste: bool) -> (SendResult, bool) {
+        let (tx, rx) = oneshot::channel();
+        let (seq, ctl) = {
+            let mut st = self.st.lock().unwrap();
+            st.clip_seq += 1;
+            let seq = st.clip_seq;
+            st.ack_waiter = Some((seq, tx));
+            st.clip_written.push((text.clone(), Instant::now()));
+            (seq, st.ctl.clone())
+        };
+        let msg = control::Ctl::Clipboard { text, paste, seq };
+        // 插件直接写控制通道（和 inject_ctl 一致，不参与人工仲裁）
+        let r = match who {
+            Typer::Viewer(vid) => self.send_control(vid, &msg, Instant::now()),
+            Typer::Plugin => ctl.map(|c| c.send(Cmd::Ctl(msg.clone())).is_ok()).map_or(SendResult::NoSession, |ok| if ok { SendResult::Sent { changed: false } } else { SendResult::NoSession }),
+        };
+        let sent = matches!(r, SendResult::Sent { .. });
+        let confirmed = sent && matches!(tokio::time::timeout(Duration::from_millis(1500), rx).await, Ok(Ok(())));
+        if !confirmed {
+            let mut st = self.st.lock().unwrap();
+            if st.ack_waiter.as_ref().is_some_and(|(s, _)| *s == seq) {
+                st.ack_waiter = None;
+            }
+        }
+        (r, confirmed)
+    }
+
+    /// 把一次需要粘贴的输入排进事务队列；没有事务在进行时启动一个。返回是否已接受
+    fn queue_paste(self: &Arc<Self>, who: Typer, text: String, en: bool) -> bool {
+        let start = {
+            let mut st = self.st.lock().unwrap();
+            if st.ctl.is_none() {
+                return false;
+            }
+            st.typing.push_back((who, text));
+            !std::mem::replace(&mut st.typing_busy, true)
+        };
+        if start {
+            tokio::spawn(self.clone().run_typing(en));
+        }
+        true
+    }
+
+    /// “输入文字”事务（同一会话同一时间只有一个）：先保存手机剪贴板，再依次粘贴队列里的文字，
+    /// 停顿 300 ms 没有新文字后恢复原内容。期间新的输入只排队；别人的输入拿不到控制权时不粘贴并提示；
+    /// 恢复由发起事务的观看者身份完成；恢复失败时提示一次。读不到剪贴板时照常输入并提示一次。
+    async fn run_typing(self: Arc<Self>, en: bool) {
+        crate::i18n::REQUEST_EN.scope(en, async move {
+            let owner = self.st.lock().unwrap().typing.front().map(|(w, _)| w.clone()).unwrap_or(Typer::Plugin);
+            let saved = self.read_clipboard().await;
+            {
+                let mut st = self.st.lock().unwrap();
+                st.clip_saved = Some(saved.clone());
+            }
+            let mut restore_failed = false;
+            loop {
+                let next = { self.st.lock().unwrap().typing.pop_front() };
+                let Some((who, text)) = next else { break };
+                let (r, confirmed) = self.set_clipboard(&who, text, true).await;
+                match (&r, &who) {
+                    (SendResult::Sent { changed: true }, Typer::Viewer(_)) => self.broadcast_viewers(),
+                    (SendResult::Busy, Typer::Viewer(vid)) => {
+                        // 别人正在操作：这段文字不粘贴，提示后再试
+                        self.notify_busy(vid);
+                        continue;
+                    }
+                    _ => {}
+                }
+                if matches!(r, SendResult::NoSession) {
+                    break;
+                }
+                let _ = confirmed;
+                // 输入法连续提交的文字共用同一份保存：停顿 300 ms 没有新的才恢复
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while self.st.lock().unwrap().typing.is_empty() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            let (saved, ctl) = {
+                let mut st = self.st.lock().unwrap();
+                (st.clip_saved.take(), st.ctl.clone())
+            };
+            // 保存的内容已经被会话结束时的清理拿去恢复：这里不用再做什么
+            let Some(saved) = saved else {
+                let mut st = self.st.lock().unwrap();
+                st.typing_busy = false;
+                return;
+            };
+            let restore = match saved {
+                Some(orig) if ctl.is_some() => {
+                    let (_, confirmed) = self.set_clipboard(&owner, orig, false).await;
+                    confirmed
+                }
+                Some(_) => false,
+                None => {
+                    // 读不到时退回为直接输入；提示只发一次，免得反复打扰
+                    let sent = std::mem::replace(&mut self.st.lock().unwrap().clip_notice_sent, true);
+                    if !sent {
+                        let msg = tr!("无法读取手机剪贴板，输入的文字会替换手机上的剪贴板内容", "The device clipboard could not be read, so typed text will replace its contents");
+                        self.broadcast(&text(json!({"type":"notice","msg":msg})));
+                    }
+                    true
+                }
+            };
+            if !restore {
+                restore_failed = true;
+            }
+            {
+                let mut st = self.st.lock().unwrap();
+                st.typing_busy = false;
+            }
+            if restore_failed {
+                let msg = tr!("没能恢复手机剪贴板，手机上现在留下的可能是刚输入的文字", "The device clipboard could not be restored; it may still contain the text just typed");
+                tracing::warn!("clipboard restore failed for {}", self.serial);
+                match &owner {
+                    Typer::Viewer(vid) => self.send_notice(vid, &msg),
+                    Typer::Plugin => self.broadcast(&text(json!({"type":"notice","msg":msg}))),
+                }
+            }
+        })
+        .await
+    }
+
+    /// 会话结束或重启时：事务还没恢复的剪贴板尽力写回去（不等确认），做不到就记录并提示观看者
+    fn session_over_clipboard(&self) {
+        let (saved, ctl, viewers) = {
+            let mut st = self.st.lock().unwrap();
+            st.typing.clear();
+            st.clip_waiter = None;
+            st.ack_waiter = None;
+            (st.clip_saved.take(), st.ctl.clone(), st.viewers.iter().map(|v| v.tx.clone()).collect::<Vec<_>>())
+        };
+        let Some(saved) = saved.flatten() else { return };
+        let sent = ctl.map(|c| c.send(Cmd::Ctl(control::Ctl::Clipboard { text: saved, paste: false, seq: 0 })).is_ok()).unwrap_or(false);
+        if !sent {
+            tracing::warn!("session over before the device clipboard could be restored ({})", self.serial);
+            let msg = tr!("连接已断开，没能恢复手机剪贴板，手机上留下的可能是刚输入的文字", "The connection closed before the device clipboard could be restored; it may still contain the text just typed");
+            for tx in viewers {
+                let _ = tx.try_send(text(json!({"type":"notice","msg":msg})));
+            }
+        }
+    }
+
+    /// 给某个观看者发一条提示
+    fn send_notice(&self, vid: &str, msg: &str) {
         let st = self.st.lock().unwrap();
-        let target = st
-            .arb
-            .controller()
-            .filter(|c| *c != AI)
-            .or_else(|| st.arb.last())
-            .map(str::to_string);
-        let Some(id) = target else { return };
-        if let Some(v) = st.viewers.iter().find(|v| v.id == id) {
-            let _ = v.tx.try_send(text(json!({"type":"clipboard","text":s})));
+        if let Some(v) = st.viewers.iter().find(|v| v.id == vid) {
+            let _ = v.tx.try_send(text(json!({"type":"notice","msg":msg})));
         }
     }
 
@@ -780,14 +1044,14 @@ impl Mirror {
     }
 
     /// 观看者发来的文本消息（控制指令）；成功送入控制通道时返回解析后的指令供插件监听
-    fn handle_text(&self, vid: &str, s: &str) -> Option<control::Ctl> {
+    fn handle_text(self: &Arc<Self>, vid: &str, s: &str) -> Option<control::Ctl> {
         let ctl: control::Ctl = match serde_json::from_str(s) {
             Ok(c) => c,
             Err(e) => {
                 self.send_log(vid, &tr!("无效控制指令：{e}", "Invalid control message: {e}"));
                 return None;
             }
-        };
+ };
         // reset_video 不需要控制权（任何观看者都可以发，按会话限速）
         let needs_control = !matches!(&ctl, control::Ctl::Cmd { name } if name == "reset_video");
         if !needs_control {
@@ -806,6 +1070,18 @@ impl Mirror {
         if let Some(e) = unsupported {
             self.send_log(vid, &e);
             return None;
+        }
+        // 安卓上输入文字要经过手机剪贴板（文字指令、粘贴指令都在内）：排进事务，在后台保存 / 恢复剪贴板；鸿蒙直接输入
+        let paste_text = match &ctl {
+            control::Ctl::Text { text } => Some(text.clone()),
+            control::Ctl::Clipboard { text, paste: true, .. } => Some(text.clone()),
+            _ => None,
+        };
+        if let Some(text) = paste_text {
+            if self.via_clipboard(&ctl) {
+                self.queue_paste(Typer::Viewer(vid.to_string()), text, crate::i18n::is_en());
+                return Some(ctl);
+            }
         }
         match self.send_control(vid, &ctl, Instant::now()) {
             SendResult::Sent { changed } => {
@@ -1032,6 +1308,7 @@ impl Mirror {
             }
             let _ = t.handle.await;
         }
+        self.session_over_clipboard();
         let mut st = self.st.lock().unwrap();
         st.running = false;
         st.ctl = None;
@@ -1065,6 +1342,11 @@ impl Mirror {
             st.running = true;
             st.ctl = Some(ctl_tx);
             st.source = Some(source.clone());
+            st.clip_notice_sent = false;
+            st.typing.clear();
+            st.clip_saved = None;
+            st.clip_waiter = None;
+            st.ack_waiter = None;
             st.meta = None;
             st.session = None;
             st.config = None;
@@ -1106,6 +1388,9 @@ impl Mirror {
             st.generation += 1;
             st.ctl = None;
             st.source = None;
+            drop(st);
+            self.session_over_clipboard();
+            let mut st = self.st.lock().unwrap();
             st.meta = None;
             st.session = None;
             st.config = None;
@@ -1529,6 +1814,244 @@ mod tests {
         st.arb.release();
         assert_eq!(st.viewers_msg("v1")["controller"], Value::Null);
         assert_eq!(st.viewers_msg("v1")["controller_name"], Value::Null);
+    }
+
+    /// 模拟设备端：收到读取请求回复剪贴板内容（reply=false 时不回复），收到写入后确认序号；收到的指令记在 log 里
+    fn fake_device(m: Arc<Mirror>, mut rx: mpsc::UnboundedReceiver<Cmd>, reply: bool, log: Arc<Mutex<Vec<String>>>) {
+        tokio::spawn(async move {
+            while let Some(Cmd::Ctl(c)) = rx.recv().await {
+                log.lock().unwrap().push(serde_json::to_string(&c).unwrap());
+                match &c {
+                    control::Ctl::GetClipboard => {
+                        if reply {
+                            m.on_device_clipboard("orig".into());
+                        }
+                    }
+                    control::Ctl::Clipboard { seq, .. } => m.on_device_ack(*seq),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            out.push(m.to_text().unwrap().to_string());
+        }
+        out
+    }
+
+    async fn wait_log(len: usize, log: &Arc<Mutex<Vec<String>>>) -> bool {
+        for _ in 0..200 {
+            if log.lock().unwrap().len() >= len {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn typing_keeps_device_clipboard() {
+        let m = Arc::new(Mirror::new("abc", opts()));
+        let (v, mut rx) = viewer("v1", "小王", false);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        {
+            let mut st = m.st.lock().unwrap();
+            st.ctl = Some(ctl_tx);
+            st.viewers.push(v);
+        }
+        // 设备会把写入的剪贴板回传：输入期间不转发给观看者
+        fake_device(m.clone(), ctl_rx, true, log.clone());
+        let typed = m.handle_text("v1", r#"{"t":"text","text":"你好"}"#).map(|c| serde_json::to_string(&c).unwrap());
+        assert_eq!(typed, Some(r#"{"t":"text","text":"你好"}"#.to_string()), "插件仍收到文字输入事件");
+        assert!(wait_log(3, &log).await);
+        let l = log.lock().unwrap().clone();
+        assert_eq!(l[0], r#"{"t":"get_clipboard"}"#, "输入前先读取手机剪贴板");
+        assert_eq!(l[1], r#"{"t":"clipboard","text":"你好","paste":true,"seq":1}"#, "粘贴文字");
+        assert_eq!(l[2], r#"{"t":"clipboard","text":"orig","paste":false,"seq":2}"#, "输完恢复原内容");
+        assert!(drain(&mut rx).iter().all(|m| !m.contains("clipboard")), "输入期间设备回传的剪贴板不发给观看者");
+
+        // 输入法连续提交的文字共用同一份保存：只读一次、只恢复一次
+        log.lock().unwrap().clear();
+        m.handle_text("v1", r#"{"t":"text","text":"你"}"#);
+        m.handle_text("v1", r#"{"t":"text","text":"好"}"#);
+        assert!(wait_log(4, &log).await);
+        let l = log.lock().unwrap().clone();
+        assert_eq!(l.iter().filter(|l| l.contains("get_clipboard")).count(), 1);
+        assert_eq!(l.iter().filter(|l| l.contains("\"paste\":false")).count(), 1);
+        assert_eq!(l.iter().filter(|l| l.contains("\"paste\":true")).count(), 2);
+
+        // 读不到手机剪贴板（设备不回复）：照常输入，不恢复；提示只发一次（中英文各验一次）
+        m.st.lock().unwrap().ctl = None;
+        let zh = unreadable_clipboard_notices(false).await;
+        assert_eq!(zh.iter().filter(|n| n.contains("会替换手机上的剪贴板内容")).count(), 1, "{:?}", zh);
+        let en = unreadable_clipboard_notices(true).await;
+        assert_eq!(en.iter().filter(|n| n.contains("will replace its contents")).count(), 1, "{:?}", en);
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// 简单的假设备：记录收到的指令；按设置回复读取请求和确认，不回传
+    fn plain_device(m: Arc<Mirror>, mut rx: mpsc::UnboundedReceiver<Cmd>, log: Arc<Mutex<Vec<String>>>, reply_get: bool, ack: bool) {
+        tokio::spawn(async move {
+            while let Some(Cmd::Ctl(c)) = rx.recv().await {
+                log.lock().unwrap().push(serde_json::to_string(&c).unwrap());
+                match &c {
+                    control::Ctl::GetClipboard if reply_get => m.on_device_clipboard("orig".into()),
+                    control::Ctl::Clipboard { seq, .. } if ack => m.on_device_ack(*seq),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    async fn setup(log: Arc<Mutex<Vec<String>>>, viewers: &[&str], reply_get: bool, ack: bool) -> (Arc<Mirror>, Vec<mpsc::Receiver<Message>>) {
+        let m = Arc::new(Mirror::new("abc", opts()));
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let mut rxs = Vec::new();
+        {
+            let mut st = m.st.lock().unwrap();
+            st.ctl = Some(ctl_tx);
+            for id in viewers {
+                let (v, rx) = viewer(id, id, false);
+                st.viewers.push(v);
+                rxs.push(rx);
+            }
+        }
+        plain_device(m.clone(), ctl_rx, log, reply_get, ack);
+        (m, rxs)
+    }
+
+    /// 等待 log 里出现满足条件的条目
+    async fn wait_msg_in(log: &Arc<Mutex<Vec<String>>>, within: Duration, f: impl Fn(&str) -> bool) {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let snap = log.lock().unwrap().clone();
+            if snap.iter().any(|l| f(l)) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "等待设备指令超时：{snap:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 等观看者收到满足条件的消息，返回期间收到的全部消息
+    async fn wait_msg(rx: &mut mpsc::Receiver<Message>, within: Duration, f: impl Fn(&str) -> bool) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut got = Vec::new();
+        loop {
+            got.extend(drain(rx));
+            if got.iter().any(|m| f(m)) {
+                return got;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "等待观看者消息超时：{got:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_busy_ack_timeout_late_reply_and_session_over() {
+        // ---- 1. 控制权：A 的事务进行中，B 的文字拿不到控制权 → 不粘贴，B 收到 busy；恢复由 A 完成
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (m, mut rxs) = setup(log.clone(), &["a", "b"], true, true).await;
+        let mut ra = rxs.remove(0);
+        let mut rb = rxs.remove(0);
+        m.handle_text("a", r#"{"t":"touch","action":0,"id":-2,"x":1,"y":1,"w":10,"h":10}"#);
+        drain(&mut ra);
+        m.handle_text("a", r#"{"t":"text","text":"A1"}"#);
+        wait_msg_in(&log, TIMEOUT, |l| l.contains("A1")).await;
+        m.handle_text("b", r#"{"t":"text","text":"B1"}"#);
+        let got = wait_msg(&mut rb, TIMEOUT, |m| m.contains("busy")).await;
+        assert!(got.iter().any(|m| m.contains("\"by\":\"a\"")), "{got:?}");
+        wait_msg_in(&log, TIMEOUT, |l| l.contains("\"paste\":false")).await;
+        assert!(!log.lock().unwrap().iter().any(|l| l.contains("B1")), "拿不到控制权的文字不粘贴：{:?}", log.lock().unwrap());
+        // A 松开并停手 3 秒后，B 再输入：B 自己成为控制者，照常粘贴并恢复
+        m.handle_text("a", r#"{"t":"touch","action":1,"id":-2,"x":1,"y":1,"w":10,"h":10}"#);
+        drain(&mut ra);
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let before = log.lock().unwrap().len();
+        m.handle_text("b", r#"{"t":"text","text":"B2"}"#);
+        wait_msg_in(&log, TIMEOUT, |l| l.contains("B2") && log.lock().unwrap().iter().position(|x| x == l) >= Some(before)).await;
+        m.st.lock().unwrap().ctl = None;
+
+        // ---- 2. 设备不确认写入：照常输入、照常恢复；恢复没有被确认 → 提示一次“没能恢复”
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (m, mut rxs) = setup(log.clone(), &["a"], true, false).await;
+        let mut ra = rxs.remove(0);
+        m.handle_text("a", r#"{"t":"text","text":"hi"}"#);
+        wait_msg_in(&log, TIMEOUT, |l| l.contains("\"paste\":false")).await;
+        let got = wait_msg(&mut ra, TIMEOUT, |m| m.contains("notice")).await;
+        let n = got.iter().filter(|m| m.contains("没能恢复手机剪贴板")).count();
+        assert_eq!(n, 1, "{got:?}");
+        assert!(got.iter().all(|m| !m.contains("已同步")), "{got:?}");
+        m.st.lock().unwrap().ctl = None;
+
+        // ---- 3. 读取超时后设备才回复：不当成手机同步，不转发给观看者；2 秒后恢复正常
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (m, mut rxs) = setup(log.clone(), &["a"], false, true).await;
+        let mut ra = rxs.remove(0);
+        m.handle_text("a", r#"{"t":"text","text":"x"}"#);
+        let got = wait_msg(&mut ra, TIMEOUT, |m| m.contains("notice")).await;
+        assert!(got.iter().any(|m| m.contains("无法读取手机剪贴板")), "{got:?}");
+        m.on_device_clipboard("late-reply".into());
+        assert!(drain(&mut ra).is_empty(), "迟到的读取回复不转发");
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        m.on_device_clipboard("copied-later".into());
+        let got = drain(&mut ra);
+        assert!(got.iter().any(|m| m.contains("copied-later")), "{got:?}");
+        m.st.lock().unwrap().ctl = None;
+
+        // ---- 4. 事务进行中会话结束：尽力把保存的内容写回（不等确认）；控制通道已经没了就提示观看者
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (m, mut rxs) = setup(log.clone(), &["a"], true, false).await;
+        let mut ra = rxs.remove(0);
+        m.handle_text("a", r#"{"t":"text","text":"x"}"#);
+        wait_msg_in(&log, TIMEOUT, |l| l.contains("\"paste\":true")).await;
+        m.session_over_clipboard();
+        wait_msg_in(&log, TIMEOUT, |l| l.contains("\"seq\":0") && l.contains("orig")).await;
+        let got = drain(&mut ra);
+        assert!(got.iter().all(|m| !m.contains("notice")), "控制通道还在时不提示：{got:?}");
+        // 控制通道没了：提示
+        // 控制通道没了：提示
+        m.st.lock().unwrap().ctl = None;
+        m.st.lock().unwrap().clip_saved = Some(Some("orig".into()));
+        m.session_over_clipboard();
+        let got = drain(&mut ra);
+        assert!(got.iter().any(|m| m.contains("连接已断开，没能恢复手机剪贴板")), "{got:?}");
+    }
+
+    /// 设备不回复剪贴板读取：连续输入三段，照常粘贴，提示只来一次
+    async fn unreadable_clipboard_notices(en: bool) -> Vec<String> {
+        let m = Arc::new(Mirror::new("abc", opts()));
+        let (v, mut rx) = viewer("v1", "小王", false);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        {
+            let mut st = m.st.lock().unwrap();
+            st.ctl = Some(ctl_tx);
+            st.viewers.push(v);
+        }
+        fake_device(m.clone(), ctl_rx, false, log.clone());
+        for text in ["a", "b", "c"] {
+            crate::i18n::REQUEST_EN.sync_scope(en, || m.handle_text("v1", &format!(r#"{{"t":"text","text":"{text}"}}"#)));
+            assert!(wait_log(2, &log).await, "读取请求和粘贴都要发给设备");
+            log.lock().unwrap().clear();
+            // 等这一段结束（停顿 300 ms 后才会去恢复 / 提示）
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+        let mut notices = Vec::new();
+        for _ in 0..100 {
+            notices.extend(drain(&mut rx));
+            if !notices.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        m.st.lock().unwrap().ctl = None;
+        notices
     }
 
     #[test]

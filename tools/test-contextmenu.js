@@ -12,10 +12,11 @@ let html = fs.readFileSync('web/index.html', 'utf8');
 html = html.replace('<meta charset="utf-8">', () => `<meta charset="utf-8">\n<script>\n${fs.readFileSync('tools/demo/mock.js', 'utf8')}\n</script>`);
 html = html.replace('<link rel="stylesheet" href="app.css">', () => `<style>\n${fs.readFileSync('web/app.css', 'utf8')}\n</style>`);
 html = html.replace(/<script src="js\/([A-Za-z0-9_-]+)\.js"><\/script>/g, (m, n) => `<script>\n${fs.readFileSync('web/js/' + n + '.js', 'utf8')}\n</script>`);
-const page = path.join(os.tmpdir(), 'db-ctx.html');
-fs.writeFileSync(page, html);
+// 临时页面和浏览器配置目录由 ui-test-tmp 管理：退出时（包括失败、被中断）一定删除，启动时清掉上次遗留的
+const tmp = require('./ui-test-tmp');
 const srv = require('http').createServer((q, r) => { r.setHeader('content-type', 'text/html; charset=utf-8'); r.end(fs.readFileSync(page)); }).listen(8892);
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'db-ctx-'));
+const profile = path.join(tmp.dir('db-ctx'), 'profile');
+const page = tmp.file('db-ctx.html', html);
 const browser = process.env.BROWSER || [
   '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -23,14 +24,14 @@ const browser = process.env.BROWSER || [
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
 ].find(f => fs.existsSync(f));
 if (!browser) { console.error('未找到 Chrome / Edge / Chromium，可用 BROWSER 环境变量指定'); process.exit(2); }
-const p = spawn(browser, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=9342', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank']);
+const p = spawn(browser, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=9342', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank'], { windowsHide: true });
 let fails = 0;
 const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  ' + d : '')); if (!ok) fails++; };
 (async () => {
   let tabs;
   // 浏览器冷启动可能较慢（CI 上可能超过 10 秒），最多等 60 秒
   for (let i = 0; i < 240; i++) { try { tabs = await (await fetch('http://127.0.0.1:9342/json')).json(); if (tabs && tabs.some(t => t.type === 'page')) break; } catch {} await sleep(250); }
-  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); p.kill(); process.exit(3); }
+  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); await tmp.finish(3, () => srv.close()); }
   const ws = new WebSocket(tabs.find(t => t.type === 'page').webSocketDebuggerUrl);
   await new Promise(r => ws.onopen = r);
   let id = 0; const pend = new Map(); const errs = [];
@@ -181,12 +182,32 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  '
   for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('dialog.apps .app')`)); i++) await sleep(250);
   await rclick(...Object.values(JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector('dialog.apps .app').getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 }; })())`))));
   items = await menuItems();
-  check('应用列表：启动/置顶/强制停止/…/复制包名', items.startsWith('启动/置顶/强制停止') && items.endsWith('复制包名'), items);
+  check('应用列表：启动/置顶/强制停止/…/打开数据目录/复制包名', items.startsWith('启动/置顶/强制停止') && items.endsWith('打开数据目录/复制包名'), items);
+  check('应用列表显示版本号', (await ev(`[...document.querySelectorAll('dialog.apps .app')].map(a => a.innerText.replace(/\\s+/g, ' ')).find(x => x.includes('Example Game'))`)).includes('2.4.1'));
+  // 只显示运行中的应用（不分用户 / 系统应用）：按 class / title 定位，文案中英文都认
+  const runningBtn = () => `[...document.querySelectorAll('dialog.apps .apps-bar .ib')].find(b => ['只显示运行中', 'Running only'].includes(b.title))`;
+  await ev(`(${runningBtn()}).click(); 1`);
+  await sleep(200);
+  check('只显示运行中', (await ev(`(() => { const rows = [...document.querySelectorAll('dialog.apps .app')]; return rows.length + '/' + rows.every(r => r.querySelector('.run')) + '/' + rows.map(r => r.querySelector('b span').textContent).includes('设置'); })()`)) === '4/true/true');
+  await ev(`(${runningBtn()}).click(); 1`);
+  await sleep(200);
+  check('再点一次回到当前类别的应用', (await ev(`document.querySelectorAll('dialog.apps .app').length`)) === 10);
+  // 打开数据目录：这台设备有投屏时切到它的文件面板并定位；有多个目录时先列出来
+  await ev(`closeMenu(); openViewer(hosts.get('local'), __DEV.local[0]); 1`);
+  await sleep(300);
+  await rclick(...Object.values(JSON.parse(await ev(`JSON.stringify((() => { const r = [...document.querySelectorAll('dialog.apps .app')].find(a => a.innerText.includes('Example Game')).getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 }; })())`))));
+  await ev(`[...document.querySelectorAll('.menu button')].find(b => ['打开数据目录', 'Open app folder'].includes(b.textContent)).click(); 1`);
+  for (let i = 0; i < 20 && !(await ev('window.__appdirs && window.__appdirs.length')); i++) await sleep(150);
+  check('打开数据目录：多个目录时列出来', (await menuItems()) === '/sdcard/Android/data/com.example.game//sdcard/Android/obb/com.example.game', await menuItems());
+  await ev(`[...document.querySelectorAll('.menu button')][0].click(); 1`);
+  for (let i = 0; i < 20 && (await ev(`viewers.get('local|R5CT20ABCDE').files.crumbs.innerText.replace(/\\s+/g, '')`)) !== '存储›Android›data›com.example.game'; i++) await sleep(200);
+  check('打开数据目录：切到投屏的文件面板并定位', (await ev(`(() => { const v = viewers.get('local|R5CT20ABCDE'); return JSON.stringify([!!v, v && v.filesWrap.hidden, v && v.activeDock, v && v.files && v.files.path, v && v.files && v.files.el.querySelector('.fb-crumbs').innerText.replace(/\\s+/g, '')]); })()`)) === JSON.stringify([true, false, 'files', '/sdcard/Android/data/com.example.game', '存储›Android›data›com.example.game']), await ev(`(() => { const v = viewers.get('local|R5CT20ABCDE'); return JSON.stringify([!!v, v && v.filesWrap.hidden, v && v.activeDock, v && v.files && v.files.path]); })()`));
+  await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); closeMenu(); viewers.get('local|R5CT20ABCDE').close(); localStorage.setItem('db_files_path_R5CT20ABCDE', '/sdcard'); 1`);
   await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); closeMenu(); filesDialog(hosts.get('local'), __DEV.local[0]); 1`);
   for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('dialog.files .fb-row:not(.dir)')`)); i++) await sleep(200);
   await rclick(...Object.values(JSON.parse(await ev(`JSON.stringify((() => { const r = [...document.querySelectorAll('dialog.files .fb-row')].find(x => !x.classList.contains('dir')).getBoundingClientRect(); return { x: r.left + 80, y: r.top + r.height / 2 }; })())`))));
   items = await menuItems();
-  check('文件：预览/下载/重命名/复制路径/删除', items === '预览/下载到电脑/重命名…/复制路径/删除…', items);
+  check('文件：预览/下载/保存到电脑/重命名/复制路径/删除', items === '预览/下载到电脑/保存到电脑…/重命名…/复制路径/删除…', items);
   await ev(`closeMenu(); 1`);
   await rclick(...Object.values(JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector('dialog.files .fb-row.dir').getBoundingClientRect(); return { x: r.left + 80, y: r.top + r.height / 2 }; })())`))));
   items = await menuItems();
@@ -196,8 +217,53 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  '
   for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('.gal-card')`)); i++) await sleep(250);
   items = await rmenu('.gal-card', 0.5, true);
   // 本机打开时可以把文件复制到系统剪贴板（远程浏览器只在 HTTPS 下能复制截图）
-  check('相册：查看/复制/下载/…/删除', items.startsWith('查看/复制/下载') && items.endsWith('删除…'), items);
-  await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); closeMenu(); 1`);
+  check('相册：查看/选择/复制/下载/…/删除', items.startsWith('查看/选择/复制/下载') && items.endsWith('删除…'), items);
+  await ev(`closeMenu(); 1`);
+  // 多选：Ctrl+点击、Shift 范围、勾选框；有选中项时单击是切换选择，Esc 取消选择
+  const cards = () => ev(`[...document.querySelectorAll('.gal-card')].map(c => c.classList.contains('sel') ? 1 : 0).join('')`);
+  const selBar = () => ev(`JSON.stringify([document.querySelector('dialog.gallery .gal-sel').hidden, document.querySelector('dialog.gallery .gal-sel').textContent, ...[...document.querySelectorAll('dialog.gallery .gal-bar .btn')].filter(b => ['复制', 'Copy', '下载', 'Download', '删除', 'Delete'].includes(b.textContent)).map(b => b.hidden)])`);
+  await ev(`(() => { const c = document.querySelectorAll('.gal-card'); c[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); c[2].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })); return 1; })()`);
+  check('Ctrl+点击、Shift 点击多选，工具条显示已选数量', (await cards()) === '1110' && (await selBar()) === '[false,"已选 3 项",false,false,false]', (await cards()) + ' ' + (await selBar()));
+  await ev(`document.querySelectorAll('.gal-card')[3].click(); 1`);
+  check('有选中项时单击切换选择', (await cards()) === '1111');
+  items = await rmenu('.gal-card.sel', 0.5, true);
+  check('右键选中的多项：批量复制 / 下载 / 删除', items === '复制所选（4 项）/下载所选（4 项）/删除所选（4 项）', items);
+  await ev(`document.querySelector('dialog.gallery').dispatchEvent(new Event('cancel', { cancelable: true })); 1`);
+  check('Esc 取消全部选择', (await cards()) === '0000' && (await ev(`document.querySelector('dialog.gallery .gal-sel').hidden`)) === true);
+  await ev(`document.querySelectorAll('.gal-card .gal-check')[1].click(); 1`);
+  check('卡片上的勾选框也能选', (await cards()) === '0100' && (await selBar()) === '[false,"已选 1 项",false,false,false]');
+  await ev(`document.querySelectorAll('.gal-card')[1].click(); document.querySelectorAll('.gal-card')[1].click(); 1`);
+  check('再点一次取消选择；没有选中项时单击是预览', (await cards()) === '0000' && (await ev(`!!document.querySelector('.gal-prev')`)) === true);
+  // 预览里按 Delete：删除当前并跳到下一张，预览不关闭（确认框在无头浏览器里关不掉，用记录调用的假确认框）
+  await ev(`window.__confirms = []; confirmDialog = (title) => { window.__confirms.push(title); return Promise.resolve(true); }; window.__mediaDeleted = []; 1`);
+  const pvName = () => ev(`document.querySelector('.gal-prev .phead .pname').textContent`);
+  const before = await pvName();
+  await ev(`document.querySelector('dialog.gallery').dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true })); 1`);
+  await sleep(400);
+  check('预览里按 Delete：确认后删除当前并显示下一张', (await ev(`JSON.stringify([window.__mediaDeleted, window.__confirms])`)) === JSON.stringify([[before], ['删除']]) && (await pvName()) !== before && (await ev(`!!document.querySelector('.gal-prev')`)) === true && (await ev(`document.querySelectorAll('.gal-card').length`)) === 3, before + ' → ' + (await pvName()));
+  await ev(`document.querySelector('dialog.gallery').dispatchEvent(new Event('cancel', { cancelable: true })); 1`);
+  // 批量删除
+  await ev(`(() => { const c = document.querySelectorAll('.gal-card'); c[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); c[1].click(); return 1; })()`);
+  await rmenu('.gal-card.sel', 0.5, true);
+  await ev(`window.__mediaDeleted = []; [...document.querySelectorAll('.menu button')].find(b => b.textContent === '删除所选（2 项）').click(); 1`);
+  await sleep(600);
+  check('批量删除所选', (await ev(`document.querySelectorAll('.gal-card').length`)) === 1, await ev(`document.querySelectorAll('.gal-card').length + '/' + document.querySelector('dialog.gallery .gal-sel').hidden`));
+  await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); closeMenu(); confirmDialog = window.__origConfirm || confirmDialog; 1`);
+  // 英文界面：同样的操作按英文文案也能找到
+  await send('Page.navigate', { url: 'http://127.0.0.1:8892/?s=desk&lang=en' });
+  await waitReady();
+  await ev(`appsDialog(hosts.get('local'), __DEV.local[0]); 1`);
+  for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('dialog.apps .app')`)); i++) await sleep(250);
+  await ev(`(${runningBtn()}).click(); 1`);
+  await sleep(200);
+  check('English: Running only filter', (await ev(`(() => { const rows = [...document.querySelectorAll('dialog.apps .app')]; return rows.length + '/' + rows.every(r => r.querySelector('.run')); })()`)) === '4/true');
+  await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); openGallery(); 1`);
+  for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('.gal-card')`)); i++) await sleep(250);
+  await ev(`document.querySelectorAll('.gal-card')[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); 1`);
+  check('English: selection bar', (await selBar()) === '[false,"1 selected",false,false,false]', await selBar());
+  await ev(`document.querySelectorAll('dialog[open]').forEach(d => d.close()); 1`);
+  await send('Page.navigate', { url: 'http://127.0.0.1:8892/?s=desk&lang=zh' });
+  await waitReady();
   // 点菜单项真的执行：设备行“复制序列号”
   await rmenu('.dev.na');
   await ev(`[...document.querySelectorAll('.menu button')].find(b => b.textContent === '复制序列号').click(); 1`);
@@ -286,5 +352,5 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  '
 
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
-  ws.close(); p.kill(); srv.close(); process.exit(fails ? 1 : 0);
-})().catch(e => { console.error(e); p.kill(); process.exit(1); });
+  await tmp.finish(fails ? 1 : 0, () => { ws.close(); srv.close(); });
+})().catch(e => { console.error(e); return tmp.finish(1, () => srv.close()); });

@@ -154,6 +154,7 @@ main{flex:1;min-width:0;min-height:calc(100vh - var(--sb-h));padding:12px 16px 1
 .vhead .rec{color:var(--bad);font-size:12px;font-weight:600;flex:none;display:flex;align-items:center;gap:4px}
 .vhead .rec[hidden]{display:none}
 .vhead .rec::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--bad);flex:none}
+.vhead .rec.paused::before{background:var(--warn);animation:none}
 /* 观看者标记：标题栏里的眼睛 + 人数（只有自己时隐藏） */
 .vhead .vwatch{display:inline-flex;align-items:center;gap:3px;flex:none;height:20px;padding:0 6px;border-radius:10px;background:var(--hover);color:var(--sub);font-size:11px;line-height:20px;font-variant-numeric:tabular-nums}
 .vhead .vwatch[hidden]{display:none}
@@ -365,6 +366,7 @@ dialog.files .dlg-f{display:none}
 .fb.compact .fb-head .ltitle{margin-right:6px}
 .fb-crumbs{flex:1;min-width:0;display:flex;align-items:center;gap:1px;overflow-x:auto;scrollbar-width:none;white-space:nowrap;margin:0 4px}
 .fb-crumbs::-webkit-scrollbar{display:none}
+.fb-crumbs .fb-path{flex:1;min-width:0;height:28px;font:12px Consolas,"SF Mono",monospace}
 .fb-crumb{border:0;background:none;color:var(--sub);font-size:12px;padding:3px 5px;border-radius:4px;flex:none}
 .fb-crumb:hover{background:var(--hover);color:var(--text)}
 .fb-crumb.cur{color:var(--text);font-weight:600}
@@ -430,11 +432,13 @@ dialog.fb-preview .dlg-b{flex:1;min-height:0;padding:0;display:flex;flex-directi
 .fb-pv-body{flex:1;min-height:0;display:grid;place-items:center;background:var(--bg);overflow:auto}
 .fb-pv-img,.fb-pv-media{max-width:100%;max-height:100%;object-fit:contain;display:block}
 .fb-pv-text{margin:0;align-self:stretch;justify-self:stretch;padding:12px 16px;font:12px/1.55 Consolas,"SF Mono",monospace;white-space:pre-wrap;word-break:break-all;color:var(--text)}
+textarea.fb-pv-edit{resize:none;border:0;outline:1px solid var(--accent);background:var(--raised);tab-size:4}
 dialog.apps{width:min(600px,calc(100vw - 32px))}
 .apps-bar{display:flex;gap:8px;align-items:center}
 .apps-bar .input{flex:1;min-width:0;height:32px}
 .apps-bar .seg{flex:none}
 .apps-bar .seg button{padding:0 10px}
+.apps-bar .ib.on{color:var(--accent)}
 .apps-list{height:min(52vh,460px);overflow:auto;margin:0 -8px;padding:0 8px}
 .app{display:flex;align-items:center;gap:10px;min-height:46px;padding:4px 4px 4px 8px;border-radius:6px}
 .app:hover{background:var(--hover)}
@@ -536,6 +540,12 @@ dialog.gallery .dlg-d{flex:none}
 .gal-card .thumb{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:#000}
 .gal-card .vid-flag{position:absolute;top:8px;right:8px;display:flex;align-items:center;gap:4px;color:#fff;background:rgba(0,0,0,.55);border-radius:10px;padding:2px 8px;font-size:11px}
 .gal-card .vid-flag svg{width:12px;height:12px}
+.gal-card .gal-check{position:absolute;top:6px;left:6px;width:16px;height:16px;margin:0;z-index:1;accent-color:var(--accent);cursor:pointer;opacity:0}
+.gal-card:hover .gal-check,.gal-card.sel .gal-check,.gal-card:focus-within .gal-check{opacity:1}
+@media (hover:none){.gal-card .gal-check{opacity:1}}
+.gal-card.sel{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:-2px}
+.gal-bar .gal-sel{color:var(--sub);font-size:12px;font-weight:600;flex:none}
+.gal-bar .gal-sel[hidden]{display:none}
 .gal-card .meta{padding:6px 8px;font-size:11px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .gal-card .meta .dev{font-weight:600;color:var(--text)}
 .gal-card .meta .time{color:var(--faint)}

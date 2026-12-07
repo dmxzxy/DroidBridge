@@ -13,8 +13,8 @@ let html = fs.readFileSync('web/index.html', 'utf8');
 html = html.replace('<meta charset="utf-8">', () => `<meta charset="utf-8">\n<script>\n${fs.readFileSync('tools/demo/mock.js', 'utf8')}\n</script>`);
 html = html.replace('<link rel="stylesheet" href="app.css">', () => `<style>\n${fs.readFileSync('web/app.css', 'utf8')}\n</style>`);
 html = html.replace(/<script src="js\/([A-Za-z0-9_-]+)\.js"><\/script>/g, (m, n) => `<script>\n${fs.readFileSync('web/js/' + n + '.js', 'utf8')}\n</script>`);
-const page = path.join(os.tmpdir(), 'db-viewers-test.html');
-fs.writeFileSync(page, html);
+// 临时页面和浏览器配置目录由 ui-test-tmp 管理：退出时（包括失败、被中断）一定删除，启动时清掉上次遗留的
+const tmp = require('./ui-test-tmp');
 const srv = require('http').createServer((q, r) => { r.setHeader('content-type', 'text/html; charset=utf-8'); r.end(fs.readFileSync(page)); }).listen(8895);
 const browser = process.env.BROWSER || [
   '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
@@ -23,9 +23,10 @@ const browser = process.env.BROWSER || [
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
 ].find(f => fs.existsSync(f));
 if (!browser) { console.error('未找到 Chrome / Edge / Chromium，可用 BROWSER 环境变量指定'); process.exit(2); }
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'db-viewers-'));
+const profile = path.join(tmp.dir('db-viewers'), 'profile');
+const page = tmp.file('db-viewers-test.html', html);
 // 调试端口交给浏览器自己挑空闲的（写在新用户目录的 DevToolsActivePort 里）：固定端口可能被本机别的程序占着，比如 GitLab Runner 的 9345
-const p = spawn(browser, ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank']);
+const p = spawn(browser, ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank'], { windowsHide: true });
 let fails = 0;
 const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + label + (detail ? '  ' + detail : '')); if (!ok) fails++; };
 (async () => {
@@ -36,7 +37,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
     if (tabs && tabs.some(t => t.type === 'page')) break;
     await sleep(250);
   }
-  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); p.kill(); process.exit(3); }
+  if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); await tmp.finish(3, () => srv.close()); }
   const ws = new WebSocket(tabs.find(t => t.type === 'page').webSocketDebuggerUrl);
   await new Promise(r => ws.onopen = r);
   let id = 0; const pend = new Map(); const errs = [];
@@ -295,7 +296,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
       return of(url, opts);
     };
     const v = { harmony: true, host: { id: '' }, dev: { serial: 'HOS1' }, dropEl: document.createElement('div'), dropTxt: document.createElement('span'), dropIco: document.createElement('span') };
-    v.dropShow = Viewer.prototype.dropShow;
+    v.dropShow = Viewer.prototype.dropShow; v.dropDir = Viewer.prototype.dropDir;
     const tick = setInterval(() => { if (texts[texts.length - 1] !== v.dropTxt.textContent) texts.push(v.dropTxt.textContent); }, 40);
     await Viewer.prototype.sendFiles.call(v, [new File(['apk'], 'demo.apk')]);
     await new Promise(r => setTimeout(r, 900));
@@ -311,7 +312,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
       return of(url, opts);
     };
     const v = { harmony: true, host: { id: '' }, dev: { serial: 'HOS1' }, dropEl: document.createElement('div'), dropTxt: document.createElement('span'), dropIco: document.createElement('span') };
-    v.dropShow = Viewer.prototype.dropShow;
+    v.dropShow = Viewer.prototype.dropShow; v.dropDir = Viewer.prototype.dropDir;
     await Viewer.prototype.sendFiles.call(v, [new File(['apk'], 'demo.apk')]);
     window.fetch = of;
     return JSON.stringify([v.dropTxt.textContent, v.dropEl.className]);
@@ -326,16 +327,81 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   const hbad = JSON.parse(await harmonyInstall(false));
   check('鸿蒙安装出错：原样显示原因和下一步', /可能已锁定|may be locked/.test(hbad.texts[hbad.texts.length - 1]) && hbad.state.includes('bad'), JSON.stringify(hbad));
 
-  // N. 每台设备的画面设置：存在服务端（设备所在的电脑），单独设置覆盖全局默认，清除后回到默认；
-  //    菜单显示当前生效值和来源；中继上限；鸿蒙不显示分辨率；没有权限 / 旧版本时退回为只存在浏览器里；迁移旧的本地设置
   const q = (expr) => ev(`(() => { const v = [...viewers.values()][0]; ${expr} })()`);
-  const params = () => q(`const u = new URL(v.wsUrl()); return JSON.stringify({ size: u.searchParams.get('max_size'), rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps') });`);
   const loadPage = async (query) => {
     await send('Page.navigate', { url: 'http://127.0.0.1:8895/?s=mview&' + query });
     await sleep(500);
     for (let i = 0; i < 40; i++) { if ((await ev(`typeof viewers === 'object' && viewers.size > 0 && [...viewers.values()][0].gotFrame && [...hosts.values()].every(h => h.devq !== undefined)`)) === true) break; await sleep(250); }
   };
-  const saveDialog = async (useDefault, values) => {
+   // M. 录屏：暂停 / 继续（暂停的时间不计入时长），录屏帧率来自设置；拖到画面上的文件传到文件面板的当前目录
+  await ev(`(() => { window.__recStates = []; window.MediaRecorder = class { constructor() { this.state = 'inactive'; } start() { this.state = 'recording'; window.__recStates.push('start'); } pause() { this.state = 'paused'; window.__recStates.push('pause'); } resume() { this.state = 'recording'; window.__recStates.push('resume'); } stop() { this.state = 'inactive'; setTimeout(() => this.onstop && this.onstop(), 0); } }; MediaRecorder.isTypeSupported = () => true; const v = [...viewers.values()][0]; const o = v.canvas.captureStream.bind(v.canvas); v.canvas.captureStream = (fps) => { window.__csFps = fps; return o(fps); }; return 1; })()`);
+  await ev(`[...viewers.values()][0].startRecord(); 1`);
+  await sleep(300);
+  const rec0 = JSON.parse(await ev(`(() => { const v = [...viewers.values()][0]; return JSON.stringify([v.recording, v.recPauseBtn.hidden, v.recPauseBtn.title, v.recBtn.title, window.__csFps, localStorage.getItem('db_rec_fps')]); })()`));
+  check('开始录屏：出现暂停按钮，默认 30 帧', JSON.stringify(rec0) === JSON.stringify([true, false, '暂停录屏', '停止录屏', 30, null]), JSON.stringify(rec0));
+  await ev(`[...viewers.values()][0].toggleRecPause(); 1`);
+  const rec1 = JSON.parse(await ev(`(() => { const v = [...viewers.values()][0]; return JSON.stringify([v.recPaused, v.recorder.state, v.recEl.classList.contains('paused'), v.recPauseBtn.title, [...document.querySelectorAll('#toasts .toast')].map(e => e.textContent).pop()]); })()`));
+  check('暂停录屏', JSON.stringify(rec1) === JSON.stringify([true, 'paused', true, '继续录屏', '已暂停录屏']), JSON.stringify(rec1));
+  await ev(`[...viewers.values()][0].toggleRecPause(); 1`);
+  const rec2 = JSON.parse(await ev(`(() => { const v = [...viewers.values()][0]; return JSON.stringify([v.recPaused, v.recorder.state, v.recEl.classList.contains('paused'), v.recPauseBtn.title, [...document.querySelectorAll('#toasts .toast')].map(e => e.textContent).pop()]); })()`));
+  check('继续录屏', JSON.stringify(rec2) === JSON.stringify([false, 'recording', false, '暂停录屏', '继续录屏']), JSON.stringify(rec2));
+  await ev(`[...viewers.values()][0].stopRecord(); 1`);
+  for (let i = 0; i < 20 && (await ev(`[...viewers.values()][0].recFinishing`)); i++) await sleep(100);
+  check('停止录屏后暂停按钮隐藏', (await ev(`(() => { const v = [...viewers.values()][0]; return JSON.stringify([v.recording, v.recPauseBtn.hidden, window.__recFinish]); })()`)) === '[false,true,1]');
+  await ev(`localStorage.setItem('db_rec_fps', '60'); [...viewers.values()][0].startRecord(); 1`);
+  await sleep(200);
+  check('设置里的录屏帧率生效', (await ev(`window.__csFps`)) === 60);
+  await ev(`[...viewers.values()][0].stopRecord(); localStorage.removeItem('db_rec_fps'); 1`);
+  // 拖到画面上的文件：文件面板打开过就传到它当前的目录，否则是下载目录；鸿蒙设备只有“文档”目录
+  const dv = () => ev(`(() => { const v = [...viewers.values()][0]; return JSON.stringify([v.dropDir(), v.dropHint()]); })()`);
+  check('没有打开文件面板：传到下载目录', (await dv()) === JSON.stringify(['/sdcard/Download', '松开以安装 APK 或传到 /sdcard/Download']), await dv());
+  await ev(`[...viewers.values()][0].toggleFiles(true); 1`);
+  await sleep(400);
+  await ev(`[...viewers.values()][0].files.go('/sdcard/DCIM'); 1`);
+  await sleep(400);
+  check('文件面板打开过：传到面板当前的目录', (await dv()) === JSON.stringify(['/sdcard/DCIM', '松开以安装 APK 或传到 /sdcard/DCIM']), await dv());
+  await ev(`window.__pushed = null; [...viewers.values()][0].sendFiles([{ name: 'a.txt' }]); 1`);
+  await sleep(400);
+  check('上传请求带上了目标目录', (await ev(`JSON.stringify(window.__pushed)`)) === JSON.stringify([{ name: 'a.txt', dir: '/sdcard/DCIM' }]), await ev(`JSON.stringify(window.__pushed)`));
+  await ev(`[...viewers.values()][0].toggleFiles(false); [...viewers.values()][0].harmony = true; 1`);
+  check('鸿蒙设备：只传到“文档”，提示里不带目录', (await dv()) === JSON.stringify(['', '松开以安装 APK 或传到手机']), await dv());
+  await ev(`[...viewers.values()][0].harmony = false; 1`);
+  // 手机剪贴板同步到电脑：默认不提示；设置里开了“剪贴板同步时提示”才提示
+  const clipToasts = () => ev(`JSON.stringify([...document.querySelectorAll('#toasts .toast')].map(e => e.textContent))`);
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); localStorage.removeItem('db_clipnote'); [...viewers.values()][0].onText({ type: 'clipboard', text: 'from phone' }); 1`);
+  await sleep(300);
+  check('剪贴板同步：默认不弹提示', (await clipToasts()) === '[]', await clipToasts());
+  await ev(`Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} }, configurable: true }); localStorage.setItem('db_clipnote', '1'); [...viewers.values()][0].onText({ type: 'clipboard', text: 'from phone' }); 1`);
+  await sleep(300);
+  check('剪贴板同步：设置打开后提示', (await clipToasts()) === '["已同步手机剪贴板"]', await clipToasts());
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); localStorage.removeItem('db_clipnote'); settingsDialog('general'); 1`);
+  await sleep(300);
+  check('设置里有默认关闭的“剪贴板同步时提示”', (await ev(`(() => { const d = [...document.querySelectorAll('dialog[open]')].pop(); const r = [...d.querySelectorAll('.set-r')].find(r => r.querySelector('.k') && r.querySelector('.k').textContent === '剪贴板同步时提示'); return !!r && !r.querySelector('input').checked; })()`)) === true);
+  await ev(`[...document.querySelectorAll('dialog[open]')].pop().close(); 1`);
+  // 英文
+  await loadPage('lang=en');
+  await ev(`(() => { window.MediaRecorder = class { constructor() { this.state = 'inactive'; } start() { this.state = 'recording'; } pause() { this.state = 'paused'; } resume() { this.state = 'recording'; } stop() { this.state = 'inactive'; setTimeout(() => this.onstop && this.onstop(), 0); } }; MediaRecorder.isTypeSupported = () => true; return 1; })()`);
+  await ev(`[...viewers.values()][0].startRecord(); 1`);
+  await sleep(300);
+  await ev(`[...viewers.values()][0].toggleRecPause(); 1`);
+  await sleep(200);
+  const enRec = JSON.parse(await ev(`(() => { const v = [...viewers.values()][0]; return JSON.stringify([v.recPauseBtn.title, v.recBtn.title, v.dropHint()]); })()`));
+  check('English: recording and drop hint', JSON.stringify(enRec) === JSON.stringify(["Resume recording", "Stop recording", "Release to install the APK or copy to /sdcard/Download"]), JSON.stringify(enRec));
+  await ev(`document.querySelectorAll('#toasts .toast').forEach(e => e.remove()); [...viewers.values()][0].onText({ type: 'clipboard', text: 'x' }); 1`);
+  await sleep(300);
+  check('English: clipboard sync is silent by default', (await ev(`document.querySelectorAll('#toasts .toast').length`)) === 0);
+  await ev(`Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} }, configurable: true }); localStorage.setItem('db_clipnote', '1'); [...viewers.values()][0].onText({ type: 'clipboard', text: 'x' }); 1`);
+  await sleep(300);
+  check('English: sync notice when enabled', (await ev(`document.querySelector('#toasts .toast') && document.querySelector('#toasts .toast').textContent`)) === 'Device clipboard copied');
+  await ev(`localStorage.removeItem('db_clipnote'); 1`);
+  await ev(`[...viewers.values()][0].toggleRecPause(); [...viewers.values()][0].stopRecord(); 1`);
+  await sleep(300);
+  await loadPage('lang=zh');
+
+  // N. 每台设备的画面设置：存在服务端（设备所在的电脑），单独设置覆盖全局默认，清除后回到默认；
+  //    菜单显示当前生效值和来源；中继上限；鸿蒙不显示分辨率；没有权限 / 旧版本时退回为只存在浏览器里；迁移旧的本地设置
+  const params = () => q(`const u = new URL(v.wsUrl()); return JSON.stringify({ size: u.searchParams.get('max_size'), rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps') });`);
+ const saveDialog = async (useDefault, values) => {
     await q(`v.qualityDialog(); 1`); await sleep(200);
     await ev(`(() => { const d = [...document.querySelectorAll('dialog')].pop(); if (${useDefault} !== d.querySelector('.check input').checked) d.querySelector('.check input').click(); const s = d.querySelectorAll('select'); ${values || ''} d.querySelector('button[type=submit]').click(); return 1; })()`);
     await sleep(400);
@@ -409,5 +475,5 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
 
   console.log(errs.length ? 'page errors: ' + errs.join(' | ') : 'page errors: none');
   console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
-  ws.close(); p.kill(); srv.close(); process.exit(fails ? 1 : 0);
-})().catch(e => { console.error(e); p.kill(); process.exit(1); });
+  await tmp.finish(fails ? 1 : 0, () => { ws.close(); srv.close(); });
+})().catch(e => { console.error(e); return tmp.finish(1, () => srv.close()); });

@@ -204,6 +204,12 @@ struct DeviceInner {
     key_out: tokio::sync::Mutex<Option<mpsc::UnboundedSender<()>>>,
     /// 当前会话的控制通道写端（测试可以直接给浏览器发消息，如剪贴板）
     ctl_out: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
+    /// 设备当前的剪贴板
+    clipboard: std::sync::Mutex<String>,
+    /// 收到读取请求时是否回复（false 模拟系统不允许读取）
+    reply_get: std::sync::atomic::AtomicBool,
+    /// 剪贴板被写入后是否像开了自动同步那样回传给电脑
+    echo_on_set: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -224,6 +230,9 @@ impl Device {
                 notify: Notify::new(),
                 key_out: tokio::sync::Mutex::new(None),
                 ctl_out: tokio::sync::Mutex::new(None),
+                clipboard: std::sync::Mutex::new(String::new()),
+                reply_get: std::sync::atomic::AtomicBool::new(true),
+                echo_on_set: std::sync::atomic::AtomicBool::new(true),
             }),
         };
         let inner = dev.inner.clone();
@@ -297,12 +306,27 @@ impl Device {
 
     /// 设备端剪贴板消息（type 0 + len u32 BE + utf8）
     async fn send_clipboard(&self, text: &str) {
-        let mut guard = self.inner.ctl_out.lock().await;
-        let w = guard.as_mut().expect("假设备还没有控制通道");
         let mut buf = vec![0u8];
         buf.extend_from_slice(&(text.len() as u32).to_be_bytes());
         buf.extend_from_slice(text.as_bytes());
-        w.write_all(&buf).await.expect("写剪贴板失败");
+        self.write_device_msg(&buf).await;
+    }
+
+    async fn write_device_msg(&self, buf: &[u8]) {
+        let mut guard = self.inner.ctl_out.lock().await;
+        let w = guard.as_mut().expect("假设备还没有控制通道");
+        w.write_all(buf).await.expect("写设备消息失败");
+    }
+
+    /// 设置设备剪贴板并按 scrcpy 的做法确认（type 1 + seq u64）；开了自动同步时再回传内容
+    async fn set_clipboard(&self, text: &str, seq: u64) {
+        *self.inner.clipboard.lock().unwrap() = text.to_string();
+        let mut ack = vec![1u8];
+        ack.extend_from_slice(&seq.to_be_bytes());
+        self.write_device_msg(&ack).await;
+        if self.inner.echo_on_set.load(std::sync::atomic::Ordering::SeqCst) {
+            self.send_clipboard(text).await;
+        }
     }
 }
 
@@ -432,6 +456,24 @@ async fn control_task(mut r: OwnedReadHalf, inner: Arc<DeviceInner>) {
             return;
         }
         let Some(msg) = read_ctl(&mut r, t[0]).await else { return };
+        // 读取剪贴板：回复当前内容；写入剪贴板：记录内容、确认序号、按设置回传
+        if t[0] == 8 {
+            if inner.reply_get.load(std::sync::atomic::Ordering::SeqCst) {
+                let text = inner.clipboard.lock().unwrap().clone();
+                let mut buf = vec![0u8];
+                buf.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                buf.extend_from_slice(text.as_bytes());
+                let mut guard = inner.ctl_out.lock().await;
+                if let Some(w) = guard.as_mut() {
+                    let _ = w.write_all(&buf).await;
+                }
+            }
+        } else if t[0] == 9 && msg.len() >= 14 {
+            let seq = u64::from_be_bytes(msg[1..9].try_into().unwrap());
+            let text = String::from_utf8_lossy(&msg[14..]).into_owned();
+            let dev = Device { port: 0, inner: inner.clone() };
+            dev.set_clipboard(&text, seq).await;
+        }
         if t[0] == 17 {
             let tx = inner.key_out.lock().await.clone();
             if let Some(tx) = tx {
@@ -482,7 +524,9 @@ async fn read_ctl(r: &mut OwnedReadHalf, t: u8) -> Option<Vec<u8>> {
         3 => read_n(r, &mut msg, 20).await,                              // scroll（共 21 字节）
         4 | 10 => read_n(r, &mut msg, 1).await,                          // back / power
         5 | 6 | 7 | 11 | 15 | 17 => true,                                // 单字节命令
-        9 => read_n(r, &mut msg, 13).await && read_u32_tail(r, &mut msg).await, // clipboard
+        8 => read_n(r, &mut msg, 1).await,                              // get clipboard
+        // seq u64 + paste u8，然后是 u32 长度前缀 + 内容
+        9 => read_n(r, &mut msg, 9).await && read_u32_tail(r, &mut msg).await,
         16 => read_u8_tail(r, &mut msg).await,                           // start app
         _ => false,
     };
@@ -716,6 +760,52 @@ async fn shared_mirror_end_to_end() {
     assert_eq!(json_of(&clip).unwrap()["text"], "hello-clipboard");
     expect_never_msg(&mut b3, "clipboard（B 不是控制者）", Duration::from_millis(700), |m| is_type(m, "clipboard")).await;
 
+    // ---------------------------------------------------------------- i2
+    // 输入文字：先读取并保存手机剪贴板，写入文字并粘贴，再恢复原内容；设备回传的内容不同步到电脑
+    *dev.inner.clipboard.lock().unwrap() = "手机上的原内容".to_string();
+    let before = dev.snapshot().len();
+    send(&mut a3, json!({"t": "text", "text": "你好"})).await;
+    let msgs = dev.wait_ctl("保存 → 粘贴 → 恢复", TIMEOUT, |msgs| {
+        let after = &msgs[before..];
+        after.iter().any(|m| m[0] == 9 && m[9] == 0 && m[14..] == *"手机上的原内容".as_bytes())
+    }).await;
+    let after = &msgs[before..];
+    let clip_writes: Vec<(u8, String)> = after.iter().filter(|m| m[0] == 9).map(|m| (m[9], String::from_utf8_lossy(&m[14..]).into_owned())).collect();
+    assert_eq!(after[0][0], 8, "输入前先读取手机剪贴板：{after:?}");
+    assert_eq!(clip_writes, vec![(1, "你好".to_string()), (0, "手机上的原内容".to_string())], "先粘贴文字，再恢复原内容");
+    assert_eq!(*dev.inner.clipboard.lock().unwrap(), "手机上的原内容");
+    // 显式粘贴（界面上的"粘贴电脑剪贴板"、非 ASCII 文字的输入都走这条指令）同样保存 / 恢复
+    let before = dev.snapshot().len();
+    send(&mut a3, json!({"t": "clipboard", "text": "粘贴的内容", "paste": true})).await;
+    let msgs = dev.wait_ctl("显式粘贴的恢复", TIMEOUT, |msgs| msgs[before..].iter().any(|m| m[0] == 9 && m[9] == 0)).await;
+    let seq: Vec<(u8, String)> = msgs[before..].iter().filter(|m| m[0] == 9).map(|m| (m[9], String::from_utf8_lossy(&m[14..]).into_owned())).collect();
+    assert_eq!(seq, vec![(1, "粘贴的内容".to_string()), (0, "手机上的原内容".to_string())]);
+    // 只设置剪贴板、不粘贴（界面上没有这个入口，插件可能用）：照旧直接写入，不恢复
+    let before = dev.snapshot().len();
+    send(&mut a3, json!({"t": "clipboard", "text": "只设置", "paste": false})).await;
+    dev.wait_ctl("只设置剪贴板", TIMEOUT, |msgs| msgs[before..].iter().any(|m| m[0] == 9 && m[14..] == *"只设置".as_bytes())).await;
+    assert!(!dev.snapshot()[before..].iter().any(|m| m[0] == 8), "不粘贴的写入不读取、不恢复");
+    // 这次写入设备会回传并同步给控制者（它是用户有意设置的剪贴板），收下这条消息免得影响后面的断言
+    recv_all_until(&mut a3, "回传的剪贴板", TIMEOUT, |msgs| msgs.last().is_some_and(|m| is_type(m, "clipboard"))).await;
+    *dev.inner.clipboard.lock().unwrap() = "手机上的原内容".to_string();
+    expect_never_msg(&mut a3, "输入期间回传的剪贴板", Duration::from_millis(500), |m| is_type(m, "clipboard")).await;
+    // 设备上真的复制了东西：照常同步给控制者
+    dev.send_clipboard("copied-on-phone").await;
+    let clip = recv_until(&mut a3, "手机上复制的剪贴板", |m| is_type(m, "clipboard")).await;
+    assert_eq!(json_of(&clip).unwrap()["text"], "copied-on-phone");
+    // 读不到手机剪贴板（系统不允许）：照常输入，不恢复，只提示一次
+    dev.inner.reply_get.store(false, std::sync::atomic::Ordering::SeqCst);
+    let before = dev.snapshot().len();
+    for text in ["a", "b"] {
+        send(&mut a3, json!({"t": "text", "text": text})).await;
+    }
+    let msgs = dev.wait_ctl("两次直接输入", TIMEOUT, |msgs| msgs[before..].iter().filter(|m| m[0] == 9 && m[9] == 1).count() == 2).await;
+    assert!(!msgs[before..].iter().any(|m| m[0] == 9 && m[9] == 0), "没有保存内容就不恢复：{msgs:?}");
+    let notice = recv_until(&mut a3, "读不到剪贴板的提示", |m| is_type(m, "notice")).await;
+    let notice_text = json_of(&notice).unwrap()["msg"].as_str().unwrap().to_string();
+    assert!(notice_text.contains("会替换手机上的剪贴板内容") || notice_text.contains("will replace its contents"), "{notice_text}");
+    expect_never_msg(&mut a3, "更多的提示", Duration::from_millis(800), |m| is_type(m, "notice")).await;
+
     // ---------------------------------------------------------------- j
     // 设备端日志里的错误行（带 ERROR / WARN / Exception）作为 {"type":"log","msg":…} 推给观看者，普通日志不推
     drop(b3);
@@ -724,7 +814,8 @@ async fn shared_mirror_end_to_end() {
     unsafe {
         std::env::set_var("FAKE_ADB_SAY", "something went wrong");
     }
-    let mut a4 = connect(port, "vidA", "Alice", "").await;
+    // 新会话（提示次数重新计）：英文界面的观看者得到英文提示
+    let mut a4 = connect(port, "vidA", "Alice", "&lang=en").await;
     let got = recv_all_until(&mut a4, "设备日志", SLOW, |msgs| msgs.iter().any(|m| is_type(m, "log"))).await;
     // 普通日志比错误日志先输出；再等一会儿确认没有别的日志消息
     expect_never_msg(&mut a4, "更多的日志消息", Duration::from_millis(300), |m| is_type(m, "log")).await;
@@ -732,6 +823,11 @@ async fn shared_mirror_end_to_end() {
     assert_eq!(logs.len(), 1, "只应该推送给观看者错误的那一行：{got:?}");
     assert_eq!(logs[0]["msg"], "ERROR: something went wrong");
     assert!(got.iter().all(|m| m.is_binary() || json_of(m).is_some()), "文本消息都必须是 JSON：{got:?}");
+    let before = dev.snapshot().len();
+    send(&mut a4, json!({"t": "text", "text": "x"})).await;
+    let _msgs = dev.wait_ctl("英文会话里的输入", TIMEOUT, |msgs| msgs[before..].iter().any(|m| m[0] == 9 && m[9] == 1)).await;
+    let notice = recv_until(&mut a4, "英文提示", |m| is_type(m, "notice")).await;
+    assert!(json_of(&notice).unwrap()["msg"].as_str().unwrap().contains("will replace its contents"), "{notice:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
