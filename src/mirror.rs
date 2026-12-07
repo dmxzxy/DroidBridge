@@ -341,6 +341,19 @@ struct Viewer {
     done: Arc<tokio::sync::Notify>,
 }
 
+/// 手机剪贴板缓存：会话启动时预读一次，平时由 clipboard_autosync 推送更新，
+/// 避免每次中文输入法上屏前都要等一次 GetClipboard 往返（空剪贴板还会白等超时）
+#[derive(Debug, Clone, Default)]
+enum ClipCache {
+    /// 尚未从设备读过
+    #[default]
+    Unknown,
+    /// 已知设备剪贴板内容
+    Known(String),
+    /// 首次读取超时/读不到（剪贴板为空或系统限制）；之后若设备主动推来剪贴板会自动转为 Known
+    Unavailable,
+}
+
 /// 会话共享状态（锁内只做同步操作）
 struct MirrorState {
     /// 会话代数：过期会话的清理会被忽略
@@ -388,6 +401,8 @@ struct MirrorState {
     clip_seq: u64,
     /// 读不到手机剪贴板的提示只发一次
     clip_notice_sent: bool,
+    /// 手机剪贴板缓存（由会话启动预读 + clipboard_autosync 维护，打字粘贴时零前置延迟）
+    clip_cache: ClipCache,
     /// 输入文字期间写进设备剪贴板的内容（文字本身和恢复的原内容）及写入时刻：设备把它们回传时不转发给观看者
     clip_written: Vec<(String, Instant)>,
 }
@@ -570,6 +585,7 @@ impl Mirror {
                 ack_waiter: None,
                 clip_seq: 0,
                 clip_notice_sent: false,
+                clip_cache: ClipCache::Unknown,
                 clip_written: Vec::new(),
             }),
             task: Mutex::new(None),
@@ -622,16 +638,15 @@ impl Mirror {
             return false;
         }
         drop(source);
-        // 粘贴类的输入会覆盖手机剪贴板：和观看者一样走保存 / 恢复事务
-        let paste_text = match &scaled {
-            control::Ctl::Text { text } => Some(text.clone()),
-            control::Ctl::Clipboard { text, paste: true, .. } => Some(text.clone()),
-            _ => None,
-        };
-        if let Some(text) = paste_text {
+        // 粘贴会覆盖手机剪贴板：和观看者一样走保存 / 恢复事务；
+        // Ctl::Text（ASCII 按键）直接走 scrcpy 原生注入，不碰剪贴板，也支持密码框和锁屏
+        if let control::Ctl::Clipboard { text, paste: true, .. } = &scaled {
             if self.via_clipboard(&scaled) {
-                return self.queue_paste(Typer::Plugin, text, crate::i18n::is_en());
+                return self.queue_paste(Typer::Plugin, text.clone(), crate::i18n::is_en());
             }
+        }
+        if let control::Ctl::Clipboard { text, paste: false, .. } = &scaled {
+            self.st.lock().unwrap().clip_cache = ClipCache::Known(text.clone());
         }
         tx.send(Cmd::Ctl(scaled)).is_ok()
     }
@@ -759,6 +774,7 @@ impl Mirror {
         if st.typing_busy || now < st.clip_mute_until {
             return;
         }
+        st.clip_cache = ClipCache::Known(s.clone());
         send_clipboard(&mut st, s);
     }
 
@@ -787,7 +803,8 @@ impl Mirror {
             self.st.lock().unwrap().clip_waiter = None;
             return None;
         }
-        match tokio::time::timeout(Duration::from_millis(1500), rx).await {
+        // 手机剪贴板为空或系统限制读取时 scrcpy-server 不会回复：超时要短，免得每次打中文/粘贴都卡住
+        match tokio::time::timeout(Duration::from_millis(300), rx).await {
             Ok(Ok(s)) => Some(s),
             r => {
                 let mut st = self.st.lock().unwrap();
@@ -846,13 +863,43 @@ impl Mirror {
         true
     }
 
-    /// “输入文字”事务（同一会话同一时间只有一个）：先保存手机剪贴板，再依次粘贴队列里的文字，
-    /// 停顿 300 ms 没有新文字后恢复原内容。期间新的输入只排队；别人的输入拿不到控制权时不粘贴并提示；
-    /// 恢复由发起事务的观看者身份完成；恢复失败时提示一次。读不到剪贴板时照常输入并提示一次。
+    /// 会话启动后在后台预读一次手机剪贴板，后续靠 clipboard_autosync 维护缓存
+    async fn prefetch_clipboard(self: Arc<Self>, generation: u64) {
+        let got = self.read_clipboard().await;
+        let mut st = self.st.lock().unwrap();
+        if st.generation != generation || !st.running {
+            return;
+        }
+        if matches!(st.clip_cache, ClipCache::Unknown) {
+            st.clip_cache = match got {
+                Some(s) => ClipCache::Known(s),
+                None => ClipCache::Unavailable,
+            };
+        }
+    }
+
+    /// “输入文字”事务（同一会话同一时间只有一个）：直接用缓存的手机剪贴板内容（仅首次未知时读一次），
+    /// 立刻粘贴队列里的文字，停顿 300 ms 没有新文字后恢复原内容。期间新的输入只排队；
+    /// 别人的输入拿不到控制权时不粘贴并提示；恢复由发起事务的观看者身份完成；恢复失败时提示一次。
     async fn run_typing(self: Arc<Self>, en: bool) {
         crate::i18n::REQUEST_EN.scope(en, async move {
             let owner = self.st.lock().unwrap().typing.front().map(|(w, _)| w.clone()).unwrap_or(Typer::Plugin);
-            let saved = self.read_clipboard().await;
+            let cached = { self.st.lock().unwrap().clip_cache.clone() };
+            let saved = match cached {
+                ClipCache::Known(s) => Some(s),
+                ClipCache::Unavailable => None,
+                ClipCache::Unknown => {
+                    let got = self.read_clipboard().await;
+                    let mut st = self.st.lock().unwrap();
+                    if matches!(st.clip_cache, ClipCache::Unknown) && st.clip_waiter.is_none() {
+                        st.clip_cache = match &got {
+                            Some(s) => ClipCache::Known(s.clone()),
+                            None => ClipCache::Unavailable,
+                        };
+                    }
+                    got
+                }
+            };
             {
                 let mut st = self.st.lock().unwrap();
                 st.clip_saved = Some(saved.clone());
@@ -1071,17 +1118,16 @@ impl Mirror {
             self.send_log(vid, &e);
             return None;
         }
-        // 安卓上输入文字要经过手机剪贴板（文字指令、粘贴指令都在内）：排进事务，在后台保存 / 恢复剪贴板；鸿蒙直接输入
-        let paste_text = match &ctl {
-            control::Ctl::Text { text } => Some(text.clone()),
-            control::Ctl::Clipboard { text, paste: true, .. } => Some(text.clone()),
-            _ => None,
-        };
-        if let Some(text) = paste_text {
+        // 粘贴（中文/emoji 输入、Ctrl+V）会覆盖手机剪贴板：排进事务，在后台保存 / 恢复剪贴板；
+        // Ctl::Text（ASCII 按键）直接走 scrcpy 原生注入，不碰剪贴板、不卡顿，也支持密码框和锁屏
+        if let control::Ctl::Clipboard { text, paste: true, .. } = &ctl {
             if self.via_clipboard(&ctl) {
-                self.queue_paste(Typer::Viewer(vid.to_string()), text, crate::i18n::is_en());
+                self.queue_paste(Typer::Viewer(vid.to_string()), text.clone(), crate::i18n::is_en());
                 return Some(ctl);
             }
+        }
+        if let control::Ctl::Clipboard { text, paste: false, .. } = &ctl {
+            self.st.lock().unwrap().clip_cache = ClipCache::Known(text.clone());
         }
         match self.send_control(vid, &ctl, Instant::now()) {
             SendResult::Sent { changed } => {
@@ -1343,6 +1389,7 @@ impl Mirror {
             st.ctl = Some(ctl_tx);
             st.source = Some(source.clone());
             st.clip_notice_sent = false;
+            st.clip_cache = ClipCache::Unknown;
             st.typing.clear();
             st.clip_saved = None;
             st.clip_waiter = None;
@@ -1357,6 +1404,7 @@ impl Mirror {
             st.arb = Arbiter::default();
             st.generation
         };
+        let is_android = source.kind() == "android";
         let handle = tokio::spawn(session_task(self.clone(), state.clone(), source, opts.clone(), generation, ctl_rx, stop_rx, ready_tx));
         *self.task.lock().unwrap() = Some(SessionTask { handle, stop: Some(stop_tx) });
         let ready = match tokio::time::timeout(Duration::from_secs(120), ready_rx).await {
@@ -1366,7 +1414,12 @@ impl Mirror {
             Err(_) => Err(timed_out),
         };
         match ready {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if is_android {
+                    tokio::spawn(self.clone().prefetch_clipboard(generation));
+                }
+                Ok(())
+            }
             Err(e) => {
                 self.abort_session().await;
                 self.fail_locked(state, generation, e.clone()).await;
@@ -1870,8 +1923,16 @@ mod tests {
         }
         // 设备会把写入的剪贴板回传：输入期间不转发给观看者
         fake_device(m.clone(), ctl_rx, true, log.clone());
-        let typed = m.handle_text("v1", r#"{"t":"text","text":"你好"}"#).map(|c| serde_json::to_string(&c).unwrap());
-        assert_eq!(typed, Some(r#"{"t":"text","text":"你好"}"#.to_string()), "插件仍收到文字输入事件");
+        // ASCII 文字（Ctl::Text）直接走原生注入，不碰剪贴板（速度快、密码框和锁屏可用）
+        let ascii = m.handle_text("v1", r#"{"t":"text","text":"abc123!"}"#).map(|c| serde_json::to_string(&c).unwrap());
+        assert_eq!(ascii, Some(r#"{"t":"text","text":"abc123!"}"#.to_string()));
+        assert!(wait_log(1, &log).await);
+        assert_eq!(log.lock().unwrap().clone(), vec![r#"{"t":"text","text":"abc123!"}"#]);
+        log.lock().unwrap().clear();
+
+        // 粘贴（中文/emoji/Ctrl+V）走剪贴板保存 / 恢复；输入期间设备回传的剪贴板不发给观看者
+        let typed = m.handle_text("v1", r#"{"t":"clipboard","text":"你好","paste":true}"#).map(|c| serde_json::to_string(&c).unwrap());
+        assert_eq!(typed, Some(r#"{"t":"clipboard","text":"你好","paste":true,"seq":0}"#.to_string()), "插件仍收到粘贴事件");
         assert!(wait_log(3, &log).await);
         let l = log.lock().unwrap().clone();
         assert_eq!(l[0], r#"{"t":"get_clipboard"}"#, "输入前先读取手机剪贴板");
@@ -1879,13 +1940,13 @@ mod tests {
         assert_eq!(l[2], r#"{"t":"clipboard","text":"orig","paste":false,"seq":2}"#, "输完恢复原内容");
         assert!(drain(&mut rx).iter().all(|m| !m.contains("clipboard")), "输入期间设备回传的剪贴板不发给观看者");
 
-        // 输入法连续提交的文字共用同一份保存：只读一次、只恢复一次
+        // 再次输入时直接复用缓存的剪贴板：不再发 get_clipboard（零前置延迟），连续提交只恢复一次
         log.lock().unwrap().clear();
-        m.handle_text("v1", r#"{"t":"text","text":"你"}"#);
-        m.handle_text("v1", r#"{"t":"text","text":"好"}"#);
-        assert!(wait_log(4, &log).await);
+        m.handle_text("v1", r#"{"t":"clipboard","text":"你","paste":true}"#);
+        m.handle_text("v1", r#"{"t":"clipboard","text":"好","paste":true}"#);
+        assert!(wait_log(3, &log).await);
         let l = log.lock().unwrap().clone();
-        assert_eq!(l.iter().filter(|l| l.contains("get_clipboard")).count(), 1);
+        assert_eq!(l.iter().filter(|l| l.contains("get_clipboard")).count(), 0);
         assert_eq!(l.iter().filter(|l| l.contains("\"paste\":false")).count(), 1);
         assert_eq!(l.iter().filter(|l| l.contains("\"paste\":true")).count(), 2);
 
@@ -1966,9 +2027,9 @@ mod tests {
         let mut rb = rxs.remove(0);
         m.handle_text("a", r#"{"t":"touch","action":0,"id":-2,"x":1,"y":1,"w":10,"h":10}"#);
         drain(&mut ra);
-        m.handle_text("a", r#"{"t":"text","text":"A1"}"#);
+        m.handle_text("a", r#"{"t":"clipboard","text":"A1","paste":true}"#);
         wait_msg_in(&log, TIMEOUT, |l| l.contains("A1")).await;
-        m.handle_text("b", r#"{"t":"text","text":"B1"}"#);
+        m.handle_text("b", r#"{"t":"clipboard","text":"B1","paste":true}"#);
         let got = wait_msg(&mut rb, TIMEOUT, |m| m.contains("busy")).await;
         assert!(got.iter().any(|m| m.contains("\"by\":\"a\"")), "{got:?}");
         wait_msg_in(&log, TIMEOUT, |l| l.contains("\"paste\":false")).await;
@@ -1978,7 +2039,7 @@ mod tests {
         drain(&mut ra);
         tokio::time::sleep(Duration::from_millis(3500)).await;
         let before = log.lock().unwrap().len();
-        m.handle_text("b", r#"{"t":"text","text":"B2"}"#);
+        m.handle_text("b", r#"{"t":"clipboard","text":"B2","paste":true}"#);
         wait_msg_in(&log, TIMEOUT, |l| l.contains("B2") && log.lock().unwrap().iter().position(|x| x == l) >= Some(before)).await;
         m.st.lock().unwrap().ctl = None;
 
@@ -1986,7 +2047,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (m, mut rxs) = setup(log.clone(), &["a"], true, false).await;
         let mut ra = rxs.remove(0);
-        m.handle_text("a", r#"{"t":"text","text":"hi"}"#);
+        m.handle_text("a", r#"{"t":"clipboard","text":"hi","paste":true}"#);
         wait_msg_in(&log, TIMEOUT, |l| l.contains("\"paste\":false")).await;
         let got = wait_msg(&mut ra, TIMEOUT, |m| m.contains("notice")).await;
         let n = got.iter().filter(|m| either(m, "没能恢复手机剪贴板", "could not be restored")).count();
@@ -1998,7 +2059,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (m, mut rxs) = setup(log.clone(), &["a"], false, true).await;
         let mut ra = rxs.remove(0);
-        m.handle_text("a", r#"{"t":"text","text":"x"}"#);
+        m.handle_text("a", r#"{"t":"clipboard","text":"x","paste":true}"#);
         let got = wait_msg(&mut ra, TIMEOUT, |m| m.contains("notice")).await;
         assert!(got.iter().any(|m| either(m, "无法读取手机剪贴板", "could not be read")), "{got:?}");
         m.on_device_clipboard("late-reply".into());
@@ -2013,7 +2074,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (m, mut rxs) = setup(log.clone(), &["a"], true, false).await;
         let mut ra = rxs.remove(0);
-        m.handle_text("a", r#"{"t":"text","text":"x"}"#);
+        m.handle_text("a", r#"{"t":"clipboard","text":"x","paste":true}"#);
         wait_msg_in(&log, TIMEOUT, |l| l.contains("\"paste\":true")).await;
         m.session_over_clipboard();
         wait_msg_in(&log, TIMEOUT, |l| l.contains("\"seq\":0") && l.contains("orig")).await;
@@ -2040,9 +2101,11 @@ mod tests {
             st.viewers.push(v);
         }
         fake_device(m.clone(), ctl_rx, false, log.clone());
-        for text in ["a", "b", "c"] {
-            crate::i18n::REQUEST_EN.sync_scope(en, || m.handle_text("v1", &format!(r#"{{"t":"text","text":"{text}"}}"#)));
-            assert!(wait_log(2, &log).await, "读取请求和粘贴都要发给设备");
+        for (i, text) in ["a", "b", "c"].into_iter().enumerate() {
+            crate::i18n::REQUEST_EN.sync_scope(en, || m.handle_text("v1", &format!(r#"{{"t":"clipboard","text":"{text}","paste":true}}"#)));
+            // 仅首次未知时发一次 get_clipboard；记为 Unavailable 后直接粘贴，不再重复等超时
+            let want = if i == 0 { 2 } else { 1 };
+            assert!(wait_log(want, &log).await, "第 {i} 段粘贴应发给设备");
             log.lock().unwrap().clear();
             // 等这一段结束（停顿 300 ms 后才会去恢复 / 提示）
             tokio::time::sleep(Duration::from_millis(450)).await;

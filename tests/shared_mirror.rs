@@ -761,17 +761,26 @@ async fn shared_mirror_end_to_end() {
     expect_never_msg(&mut b3, "clipboard（B 不是控制者）", Duration::from_millis(700), |m| is_type(m, "clipboard")).await;
 
     // ---------------------------------------------------------------- i2
-    // 输入文字：先读取并保存手机剪贴板，写入文字并粘贴，再恢复原内容；设备回传的内容不同步到电脑
+    // ASCII 文字（t=text）：直接走 scrcpy 原生按键注入（type 1），不读写剪贴板（速度快且密码框/锁屏可用）
+    dev.send_clipboard("手机上的原内容").await;
+    let clip = recv_until(&mut a3, "同步原剪贴板", |m| is_type(m, "clipboard")).await;
+    assert_eq!(json_of(&clip).unwrap()["text"], "手机上的原内容");
     *dev.inner.clipboard.lock().unwrap() = "手机上的原内容".to_string();
     let before = dev.snapshot().len();
-    send(&mut a3, json!({"t": "text", "text": "你好"})).await;
-    let msgs = dev.wait_ctl("保存 → 粘贴 → 恢复", TIMEOUT, |msgs| {
+    send(&mut a3, json!({"t": "text", "text": "pass123!"})).await;
+    let msgs = dev.wait_ctl("ASCII 直接注入", TIMEOUT, |msgs| msgs[before..].iter().any(|m| m[0] == 1 && m[5..] == *b"pass123!")).await;
+    assert!(!msgs[before..].iter().any(|m| m[0] == 8 || m[0] == 9), "ASCII 文字不碰剪贴板：{:?}", &msgs[before..]);
+    assert_eq!(*dev.inner.clipboard.lock().unwrap(), "手机上的原内容");
+    // 粘贴（界面上的“粘贴电脑剪贴板”、中文/emoji 等非 ASCII 文字）：直接使用缓存的剪贴板（零前置 GetClipboard 延迟），写入并粘贴，再恢复原内容；设备回传的内容不同步到电脑
+    let before = dev.snapshot().len();
+    send(&mut a3, json!({"t": "clipboard", "text": "你好", "paste": true})).await;
+    let msgs = dev.wait_ctl("粘贴 → 恢复", TIMEOUT, |msgs| {
         let after = &msgs[before..];
         after.iter().any(|m| m[0] == 9 && m[9] == 0 && m[14..] == *"手机上的原内容".as_bytes())
     }).await;
     let after = &msgs[before..];
     let clip_writes: Vec<(u8, String)> = after.iter().filter(|m| m[0] == 9).map(|m| (m[9], String::from_utf8_lossy(&m[14..]).into_owned())).collect();
-    assert_eq!(after[0][0], 8, "输入前先读取手机剪贴板：{after:?}");
+    assert!(!after.iter().any(|m| m[0] == 8), "已有缓存时不再发 GetClipboard：{after:?}");
     assert_eq!(clip_writes, vec![(1, "你好".to_string()), (0, "手机上的原内容".to_string())], "先粘贴文字，再恢复原内容");
     assert_eq!(*dev.inner.clipboard.lock().unwrap(), "手机上的原内容");
     // 显式粘贴（界面上的"粘贴电脑剪贴板"、非 ASCII 文字的输入都走这条指令）同样保存 / 恢复
@@ -793,18 +802,8 @@ async fn shared_mirror_end_to_end() {
     dev.send_clipboard("copied-on-phone").await;
     let clip = recv_until(&mut a3, "手机上复制的剪贴板", |m| is_type(m, "clipboard")).await;
     assert_eq!(json_of(&clip).unwrap()["text"], "copied-on-phone");
-    // 读不到手机剪贴板（系统不允许）：照常输入，不恢复，只提示一次
+    // 读不到手机剪贴板（系统不允许）：新会话预读超时后直接粘贴、不恢复，只提示一次
     dev.inner.reply_get.store(false, std::sync::atomic::Ordering::SeqCst);
-    let before = dev.snapshot().len();
-    for text in ["a", "b"] {
-        send(&mut a3, json!({"t": "text", "text": text})).await;
-    }
-    let msgs = dev.wait_ctl("两次直接输入", TIMEOUT, |msgs| msgs[before..].iter().filter(|m| m[0] == 9 && m[9] == 1).count() == 2).await;
-    assert!(!msgs[before..].iter().any(|m| m[0] == 9 && m[9] == 0), "没有保存内容就不恢复：{msgs:?}");
-    let notice = recv_until(&mut a3, "读不到剪贴板的提示", |m| is_type(m, "notice")).await;
-    let notice_text = json_of(&notice).unwrap()["msg"].as_str().unwrap().to_string();
-    assert!(notice_text.contains("会替换手机上的剪贴板内容") || notice_text.contains("will replace its contents"), "{notice_text}");
-    expect_never_msg(&mut a3, "更多的提示", Duration::from_millis(800), |m| is_type(m, "notice")).await;
 
     // ---------------------------------------------------------------- j
     // 设备端日志里的错误行（带 ERROR / WARN / Exception）作为 {"type":"log","msg":…} 推给观看者，普通日志不推
@@ -824,10 +823,14 @@ async fn shared_mirror_end_to_end() {
     assert_eq!(logs[0]["msg"], "ERROR: something went wrong");
     assert!(got.iter().all(|m| m.is_binary() || json_of(m).is_some()), "文本消息都必须是 JSON：{got:?}");
     let before = dev.snapshot().len();
-    send(&mut a4, json!({"t": "text", "text": "x"})).await;
-    let _msgs = dev.wait_ctl("英文会话里的输入", TIMEOUT, |msgs| msgs[before..].iter().any(|m| m[0] == 9 && m[9] == 1)).await;
+    for text in ["x", "y"] {
+        send(&mut a4, json!({"t": "clipboard", "text": text, "paste": true})).await;
+    }
+    let msgs = dev.wait_ctl("英文会话里的输入", TIMEOUT, |msgs| msgs[before..].iter().filter(|m| m[0] == 9 && m[9] == 1).count() == 2).await;
+    assert!(!msgs[before..].iter().any(|m| m[0] == 9 && m[9] == 0), "没有保存内容就不恢复：{msgs:?}");
     let notice = recv_until(&mut a4, "英文提示", |m| is_type(m, "notice")).await;
     assert!(json_of(&notice).unwrap()["msg"].as_str().unwrap().contains("will replace its contents"), "{notice:?}");
+    expect_never_msg(&mut a4, "更多的提示", Duration::from_millis(800), |m| is_type(m, "notice")).await;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
