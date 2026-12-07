@@ -333,7 +333,7 @@ pub struct Tailcat {
 }
 
 impl Tailcat {
-    /// 查找 tailcat：环境变量 DROIDBRIDGE_TAILCAT → 程序目录下的 tailcat/ → 程序目录 → PATH
+    /// 查找 tailcat：环境变量 DROIDBRIDGE_TAILCAT → 程序目录下的 tailcat/（含 macOS .app Resources） → 程序目录 → PATH
     pub fn find() -> Self {
         let exe_name = if cfg!(windows) { "tailcat.exe" } else { "tailcat" };
         let mut candidates = Vec::new();
@@ -343,10 +343,18 @@ impl Tailcat {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("tailcat").join(exe_name));
+                // macOS 应用包：Contents/MacOS/程序 → Contents/Resources/tailcat
+                candidates.push(dir.join("../Resources/tailcat").join(exe_name));
                 candidates.push(dir.join(exe_name));
             }
         }
-        candidates.push(PathBuf::from(exe_name));
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                if !dir.as_os_str().is_empty() {
+                    candidates.push(dir.join(exe_name));
+                }
+            }
+        }
         Self { exe: candidates.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(exe_name)) }
     }
 
@@ -485,38 +493,50 @@ impl Link for Tailcat {
         })
     }
 
-    /// `tailcat forward --key=new <address> 0:<port>`：本地端口为 0 时由系统分配，监听后把端口写到 stderr
+    /// `tailcat forward --verbose <address> <port>:<remote_port>`：
+    /// 不指定 --key，这样已生成 `client-default` 密钥时会自动使用（配合对方的 `--allow`），否则使用临时密钥；
+    /// 本地端口为 0 时由系统分配，监听后把端口写到 stderr；`prefer_port` 非 0 且绑定失败时退回 0 重新分配
     fn forward(&self, address: String, remote_port: u16, prefer_port: u16) -> BoxFut<'_, Result<Forwarded, String>> {
         Box::pin(async move {
             self.check()?;
             if !valid_address(&address) {
                 return Err(tr!("跨网络地址格式不正确", "Invalid cross-network address"));
             }
-            let mut c = self.command();
-            // 输出里的路径信息（直连 / 中继）只有 --verbose 才有
-            c.args(["forward", "--key=new", "--verbose"]);
-            c.arg(address.trim()).arg(format!("{prefer_port}:{remote_port}"));
-            let path = Arc::new(Mutex::new(LinkPath::Unknown));
-            let watch_path = path.clone();
-            let (proc, port) = Proc::start(c, |line, stdout| {
-                if stdout {
-                    return None;
+            let addr = address.trim().to_string();
+            let start_once = |local_pref: u16| {
+                let mut c = self.command();
+                // 输出里的路径信息（直连 / 中继）只有 --verbose 才有
+                c.args(["forward", "--verbose"]);
+                c.arg(&addr).arg(format!("{local_pref}:{remote_port}"));
+                let path = Arc::new(Mutex::new(LinkPath::Unknown));
+                let watch_path = path.clone();
+                async move {
+                    let (proc, port) = Proc::start(c, |line, stdout| {
+                        if stdout {
+                            return None;
+                        }
+                        let rest = line.trim().strip_prefix("# forwarding ")?;
+                        let host = rest.split_whitespace().next()?;
+                        let port = host.rsplit_once(':')?.1.parse::<u16>().ok()?;
+                        Some(port.to_string())
+                    }, move |line| {
+                        if let Some(p) = tailcat_path(line) {
+                            *watch_path.lock().unwrap() = p;
+                        }
+                    })
+                    .await?;
+                    let local_port = port.parse().unwrap_or(0);
+                    if local_port == 0 {
+                        return Err(tr!("tailcat 没有报告本地端口", "tailcat did not report a local port"));
+                    }
+                    Ok(Forwarded { local_port, proc, path })
                 }
-                let rest = line.trim().strip_prefix("# forwarding ")?;
-                let host = rest.split_whitespace().next()?;
-                let port = host.rsplit_once(':')?.1.parse::<u16>().ok()?;
-                Some(port.to_string())
-            }, move |line| {
-                if let Some(p) = tailcat_path(line) {
-                    *watch_path.lock().unwrap() = p;
-                }
-            })
-            .await?;
-            let local_port = port.parse().unwrap_or(0);
-            if local_port == 0 {
-                return Err(tr!("tailcat 没有报告本地端口", "tailcat did not report a local port"));
+            };
+            match start_once(prefer_port).await {
+                Ok(fwd) => Ok(fwd),
+                Err(_) if prefer_port != 0 => start_once(0).await,
+                Err(e) => Err(e),
             }
-            Ok(Forwarded { local_port, proc, path })
         })
     }
 }
@@ -1117,6 +1137,23 @@ mod tests {
         // 进程退出后界面能看到断开
         let ok = wait_until(|| st2.links.forwards.try_lock().map_or(false, |m| m.get(&id).is_some_and(|f| f.state == State::Failed))).await;
         assert!(ok, "forward 进程退出后状态应为失败");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 添加失败（例如对方不是 DroidBridge）：回滚已写入的远程电脑记录，并停止 forward 进程
+    #[tokio::test]
+    async fn save_link_peer_rolls_back_on_failure() {
+        let base = tmp("rollback");
+        // 起一个返回非 DroidBridge JSON 的假 HTTP 服务，避免等 4 次超时
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route("/api/info", axum::routing::get(|| async { axum::Json(serde_json::json!({"app": "other"})) }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let st = fake_state(&base.join("local"), &format!("forward_port={port}\n"));
+        let err = crate::save_link_peer(&st, None, "tcFAKE_REMOTE_ADDRESS_00000000000000000000000000000000000000", "Bad PC", None).await.unwrap_err();
+        assert!(err.contains("DroidBridge"), "{err}");
+        assert!(st.peers.list_all().await.is_empty(), "失败后不应残留远程电脑记录");
+        assert!(st.links.forwards.lock().await.is_empty(), "失败后不应残留 forward 进程");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

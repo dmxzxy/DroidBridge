@@ -23,10 +23,23 @@ cargo run -q --release --example icons -- "$TMP/icons"
 TCV=$(sed 's/^v//' third_party/tailcat-version.txt)
 TC="$TMP/tailcat"
 if command -v go >/dev/null 2>&1; then
-  echo "Building tailcat v$TCV from source…"
+  echo "Building tailcat v$TCV from source (universal)…"
   mkdir -p "$TC"
-  CGO_ENABLED=0 GOBIN="$TC" go install -tags "$(sed -n s/^tagged=//p third_party/tailcat-gotags.txt)" -ldflags "-s -w" "github.com/tailscale/tailcat/cmd/tailcat@v$TCV"
-  cp "$(go env GOMODCACHE)/github.com/tailscale/tailcat@v$TCV/LICENSE" "$TC/LICENSE"
+  TC_TAGS=$(sed -n s/^tagged=//p third_party/tailcat-gotags.txt)
+  TC_MODCACHE=$(go env GOMODCACHE)
+  for arch in arm64 amd64; do
+    mkdir -p "$TMP/tc-$arch"
+    # 跨架构编译时 Go 不允许设置 GOBIN，改用 GOPATH 输出到 bin/ 或 bin/darwin_<arch>/
+    CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" GOPATH="$TMP/tc-$arch" GOMODCACHE="$TC_MODCACHE" GOBIN="" \
+      go install -tags "$TC_TAGS" -ldflags "-s -w" "github.com/tailscale/tailcat/cmd/tailcat@v$TCV"
+    if [ -f "$TMP/tc-$arch/bin/darwin_$arch/tailcat" ]; then
+      mv "$TMP/tc-$arch/bin/darwin_$arch/tailcat" "$TMP/tc-$arch/tailcat"
+    else
+      mv "$TMP/tc-$arch/bin/tailcat" "$TMP/tc-$arch/tailcat"
+    fi
+  done
+  lipo -create -output "$TC/tailcat" "$TMP/tc-arm64/tailcat" "$TMP/tc-amd64/tailcat"
+  cp "$TC_MODCACHE/github.com/tailscale/tailcat@v$TCV/LICENSE" "$TC/LICENSE"
 elif command -v tailcat >/dev/null 2>&1; then
   echo "WARNING: Go not found; using the Homebrew tailcat" >&2
   mkdir -p "$TC" && cp "$(python3 -c 'import os,shutil; print(os.path.realpath(shutil.which("tailcat")))')" "$TC/tailcat"

@@ -933,6 +933,7 @@ chmod +x "$B"
 mkdir -p "$D/bin"
 cp "$B" "$D/bin/droidbridge.new"; mv -f "$D/bin/droidbridge.new" "$D/bin/droidbridge"
 if [ -d "$T/$DB_DIR/platform-tools" ]; then rm -rf "$D/platform-tools"; mv "$T/$DB_DIR/platform-tools" "$D/platform-tools"; fi
+if [ -d "$T/$DB_DIR/tailcat" ]; then rm -rf "$D/bin/tailcat"; mv "$T/$DB_DIR/tailcat" "$D/bin/tailcat"; fi
 rm -rf "$T"
 echo "installed $DB_ASSET"
 "#;

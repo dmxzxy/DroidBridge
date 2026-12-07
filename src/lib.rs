@@ -949,9 +949,35 @@ pub async fn save_link_peer(st: &AppState, id: Option<String>, address: &str, na
         peer.link = Some(address.to_string());
         st.peers.update(peer).await?;
     }
-    let port = st.links.start_forward(st, &id, address).await?;
+    async fn rollback(st: &AppState, id: &str, old: Option<peers::Peer>) {
+        st.links.remove_forward(id).await;
+        match old {
+            None => {
+                let _ = st.peers.remove(id).await;
+            }
+            Some(prev) => {
+                let _ = st.peers.update(prev.clone()).await;
+                if let Some(prev_link) = prev.link.as_deref() {
+                    let _ = st.links.start_forward(st, id, prev_link).await;
+                }
+            }
+        }
+    }
+    let port = match st.links.start_forward(st, &id, address).await {
+        Ok(p) => p,
+        Err(e) => {
+            rollback(st, &id, old).await;
+            return Err(e);
+        }
+    };
     let addr = format!("127.0.0.1:{port}");
-    let mut peer = st.peers.get(&id).await.ok_or_else(|| tr!("远程电脑不存在", "Remote computer not found"))?;
+    let mut peer = match st.peers.get(&id).await {
+        Some(p) => p,
+        None => {
+            rollback(st, &id, old).await;
+            return Err(tr!("远程电脑不存在", "Remote computer not found"));
+        }
+    };
     peer.name = if name.trim().is_empty() { peer.name.clone() } else { name.trim().to_string() };
     peer.addr = addr.clone();
     peer.token = token.clone().filter(|t| !t.is_empty()).or_else(|| peer.token.clone());
@@ -964,15 +990,23 @@ pub async fn save_link_peer(st: &AppState, id: Option<String>, address: &str, na
                 break;
             }
             Err(e) if attempt == 3 => {
+                rollback(st, &id, old).await;
                 return Err(tr!("无法通过跨网络地址访问对方：{e}", "Cannot reach the other side through the cross-network address: {e}"));
             }
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(1500)).await,
         }
     }
     if info.get("app").and_then(|v| v.as_str()) != Some("droidbridge") {
+        rollback(st, &id, old).await;
         return Err(tr!("对方不是 DroidBridge", "The other side is not DroidBridge"));
     }
-    let (code, _) = peers::forward(&peer, "GET", "/api/devices", b"", std::time::Duration::from_secs(10)).await?;
+    let (code, _) = match peers::forward(&peer, "GET", "/api/devices", b"", std::time::Duration::from_secs(10)).await {
+        Ok(r) => r,
+        Err(e) => {
+            rollback(st, &id, old).await;
+            return Err(e);
+        }
+    };
     if peer.name.is_empty() {
         peer.name = info.get("name").and_then(|v| v.as_str()).unwrap_or(&peer.addr).to_string();
     }

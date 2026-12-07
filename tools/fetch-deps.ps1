@@ -32,7 +32,7 @@ if (Test-Path (Join-Path $tc 'tailcat.exe')) {
   $version = (Get-Content (Join-Path $tp 'tailcat-version.txt') -Raw).Trim()
   $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'arm64' } else { 'amd64' }
   $asset = "tailcat_$($version.TrimStart('v'))_windows_$arch.zip"
-  $expected = ((Get-Content (Join-Path $tp 'tailcat.sha256')) | Where-Object { $_ -match " $asset\$" }) -split ' '
+  $expected = ((Get-Content (Join-Path $tp 'tailcat.sha256')) | Where-Object { $_.EndsWith(" $asset") }) -split ' '
   if (-not $expected) { throw "tailcat.sha256 里没有 $asset 的校验值" }
   Write-Host "下载 tailcat $version…"
   $zip = Join-Path $env:TEMP $asset
