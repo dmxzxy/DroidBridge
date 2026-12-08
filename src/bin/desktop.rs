@@ -87,13 +87,21 @@ fn main() {
 static APP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// 等 Chrome 把窗口建出来，去掉系统标题栏（保留可缩放边框），记下句柄。
+///
+/// **持续看守**：Chrome 在窗口初始化/激活/最大化之后可能把 WS_CAPTION 加回来，
+/// 只剥一次不够，所以这里一直循环（300ms 一次，代价可以忽略）。
+///
+/// 两种找法：
+/// 1. 按子进程 pid —— 正常情况，窗口就是这个进程画的；
+/// 2. 按标题 + 窗口类名兜底 —— 同一份 `--user-data-dir` 已有 Chrome 在跑时，
+///    新窗口由**已有的**进程创建，pid 就不再是我们的子进程了。
 #[cfg(windows)]
 fn adopt_window(pid: u32) {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
+    unsafe extern "system" fn cb_pid(h: HWND, l: LPARAM) -> i32 {
         unsafe {
             let ctx = &mut *(l as *mut (u32, Option<HWND>));
             let mut wpid = 0u32;
@@ -106,26 +114,59 @@ fn adopt_window(pid: u32) {
         }
     }
 
-    for _ in 0..120 {
+    unsafe extern "system" fn cb_title(h: HWND, l: LPARAM) -> i32 {
+        unsafe {
+            let ctx = &mut *(l as *mut Option<HWND>);
+            if IsWindowVisible(h) == 0 || GetWindowTextLengthW(h) <= 0 {
+                return 1;
+            }
+            let mut cls = [0u16; 64];
+            let cgot = GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32);
+            let class = String::from_utf16_lossy(&cls[..cgot.max(0) as usize]);
+            // 只认 Chromium 的窗口类，避免把资源管理器等同样叫 DroidBridge 的窗口当成目标
+            if class != "Chrome_WidgetWin_1" && class != "Chrome_WidgetWin_0" {
+                return 1;
+            }
+            let n = GetWindowTextLengthW(h) as usize;
+            let mut buf = vec![0u16; n + 2];
+            let got = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+            if got <= 0 {
+                return 1;
+            }
+            if String::from_utf16_lossy(&buf[..got as usize]).to_ascii_lowercase().starts_with("droidbridge") {
+                *ctx = Some(h);
+                return 0;
+            }
+            1
+        }
+    }
+
+    loop {
         let mut ctx: (u32, Option<HWND>) = (pid, None);
-        unsafe { EnumWindows(Some(cb), &mut ctx as *mut _ as LPARAM) };
-        if let Some(h) = ctx.1 {
-            unsafe {
-                // 只去掉标题栏，保留 WS_THICKFRAME —— 这样系统仍然处理边缘缩放，
-                // 网页只需要补上边那条（见 titlebar.js 的 tb-edge）
-                let style = GetWindowLongW(h, GWL_STYLE) as u32;
-                if style & WS_CAPTION != 0 {
+        unsafe { EnumWindows(Some(cb_pid), &mut ctx as *mut _ as LPARAM) };
+        let mut found = ctx.1;
+        if found.is_none() {
+            let mut t: Option<HWND> = None;
+            unsafe { EnumWindows(Some(cb_title), &mut t as *mut _ as LPARAM) };
+            found = t;
+        }
+        if let Some(h) = found {
+            let style = unsafe { GetWindowLongW(h, GWL_STYLE) as u32 };
+            if style & WS_CAPTION != 0 {
+                unsafe {
+                    // 只去掉标题栏，保留 WS_THICKFRAME —— 这样系统仍然处理边缘缩放，
+                    // 网页只需要补上边那条（见 titlebar.js 的 tb-edge）
                     SetWindowLongW(h, GWL_STYLE, (style & !WS_CAPTION) as i32);
                     SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
                 }
+                tracing::info!("chrome title bar removed: {h:?}");
             }
-            APP_HWND.store(h as isize, Ordering::Relaxed);
-            tracing::info!("chrome window adopted: {h:?}");
-            return;
+            if APP_HWND.swap(h as isize, Ordering::Relaxed) != h as isize {
+                tracing::info!("chrome window adopted: {h:?}");
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(300));
     }
-    tracing::warn!("chrome window not found; keeping the system title bar");
 }
 
 /// 窗口控制（网页的标题栏通过 /api/app/window 调进来）
