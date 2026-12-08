@@ -1,0 +1,55 @@
+name: Sync Release Notes
+
+# 推送 docs/releases/v*.md 到 main 时，自动把对应 GitHub Release（含草稿）的标题与说明同步为规范格式
+on:
+  push:
+    branches: ['main']
+    paths: ['docs/releases/v*.md']
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Update matching GitHub Release title and body
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'docs/releases/v*.md' || true)
+          if [ -z "$files" ]; then
+            echo "No release notes changed"
+            exit 0
+          fi
+          releases=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/releases?per_page=30")
+          for f in $files; do
+            tag=$(basename "$f" .md)
+            ver="${tag#v}"
+            title="DroidBridge $ver"
+            id=$(echo "$releases" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .id' | head -n 1)
+            if [ -z "$id" ] || [ "$id" = "null" ]; then
+              echo "No GitHub Release found for $tag; skipping $f"
+              continue
+            fi
+            echo "Updating release $id ($tag) -> title='$title' from $f"
+            payload=$(jq -n --arg name "$title" --arg tag "$tag" --rawfile body "$f" \
+              '{name: $name, tag_name: $tag, body: $body}')
+            resp=$(curl -fsSL -X PATCH \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/releases/$id" \
+              -d "$payload")
+            got_tag=$(echo "$resp" | jq -r '.tag_name')
+            got_name=$(echo "$resp" | jq -r '.name')
+            echo "Updated: id=$id tag_name=$got_tag name=$got_name"
+            [ "$got_tag" = "$tag" ] || { echo "ERROR: tag_name mismatch ($got_tag != $tag)" >&2; exit 1; }
+          done
