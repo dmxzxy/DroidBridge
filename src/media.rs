@@ -595,8 +595,10 @@ fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(dib)
 }
 
-/// Windows：写 CF_HDROP（和资源管理器里“复制”文件一样，兼容飞书/微信）；
-/// 当复制单张 PNG 截图时同时写入 CF_DIB 和 PNG，使 Excel/Word/画图等应用也能直接粘贴图片。
+/// Windows：单张 PNG 截图直接写入图片数据（CF_DIB + PNG），不附带 CF_HDROP，
+/// 避免 Excel / WPS 等表格软件优先识别 CF_HDROP 而把截图粘贴成一串文件路径；
+/// 微信 / 飞书 / Word / 画图 / 浏览器等均可直接粘贴 CF_DIB / PNG 图片。
+/// 录屏文件或多选文件时仍写 CF_HDROP（和资源管理器里“复制”文件一样）。
 #[cfg(windows)]
 fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{
@@ -610,16 +612,16 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     const DROPEFFECT_COPY: u32 = 1;
 
     // 在占用剪贴板前先读取并解码单张 PNG，避免长时间锁住系统剪贴板
-    let image_data: Option<(Vec<u8>, Option<Vec<u8>>)> = match paths {
+    let image_data: Option<(Vec<u8>, Vec<u8>)> = match paths {
         [p] if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) => {
             match std::fs::read(p) {
-                Ok(png) => {
-                    let dib = png_to_dib(&png);
-                    if dib.is_none() {
+                Ok(png) => match png_to_dib(&png) {
+                    Some(dib) => Some((png, dib)),
+                    None => {
                         tracing::warn!("clipboard: failed to decode PNG to DIB: {}", p.display());
+                        None
                     }
-                    Some((png, dib))
-                }
+                },
                 Err(e) => {
                     tracing::warn!("clipboard: failed to read PNG {}: {e}", p.display());
                     None
@@ -628,6 +630,72 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
         }
         _ => None,
     };
+
+    let fail = |what: &str| {
+        let e = std::io::Error::last_os_error();
+        tr!("无法复制到剪贴板（{what}）：{e}", "Cannot copy to clipboard ({what}): {e}")
+    };
+
+    unsafe fn set_bytes(fmt: u32, label: &str, data: &[u8]) -> bool {
+        if fmt == 0 {
+            tracing::warn!("clipboard: failed to register format {label}: {}", std::io::Error::last_os_error());
+            return false;
+        }
+        if data.is_empty() {
+            return false;
+        }
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            if h.is_null() {
+                tracing::warn!("clipboard: GlobalAlloc failed for {label}: {}", std::io::Error::last_os_error());
+                return false;
+            }
+            let ptr = GlobalLock(h) as *mut u8;
+            if ptr.is_null() {
+                tracing::warn!("clipboard: GlobalLock failed for {label}: {}", std::io::Error::last_os_error());
+                GlobalFree(h);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            GlobalUnlock(h);
+            if SetClipboardData(fmt, h).is_null() {
+                tracing::warn!("clipboard: SetClipboardData failed for {label}: {}", std::io::Error::last_os_error());
+                GlobalFree(h);
+                return false;
+            }
+            true
+        }
+    }
+
+    unsafe fn open_clipboard_retry() -> bool {
+        // 剪贴板可能正被别的程序占用，稍等重试
+        for _ in 0..20 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
+    // 单张 PNG 截图：仅写入图片数据（CF_DIB + PNG），不写 CF_HDROP
+    if let Some((png, dib)) = &image_data {
+        unsafe {
+            if !open_clipboard_retry() {
+                return Err(fail("OpenClipboard"));
+            }
+            EmptyClipboard();
+            let dib_ok = set_bytes(CF_DIB, "CF_DIB", dib);
+            let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+            let png_fmt = RegisterClipboardFormatW(png_name.as_ptr());
+            let png_ok = set_bytes(png_fmt, "PNG", png);
+            CloseClipboard();
+            if !dib_ok && !png_ok {
+                return Err(fail("SetClipboardData"));
+            }
+        }
+        return Ok(());
+    }
 
     // canonicalize 在 Windows 上返回 \\?\ 前缀，粘贴目标不一定认
     let plain = |p: &FsPath| {
@@ -646,39 +714,6 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
         wide.push(0);
     }
     wide.push(0);
-    let fail = |what: &str| {
-        let e = std::io::Error::last_os_error();
-        tr!("无法复制到剪贴板（{what}）：{e}", "Cannot copy to clipboard ({what}): {e}")
-    };
-
-    unsafe fn set_bytes(fmt: u32, label: &str, data: &[u8]) {
-        if fmt == 0 {
-            tracing::warn!("clipboard: failed to register format {label}: {}", std::io::Error::last_os_error());
-            return;
-        }
-        if data.is_empty() {
-            return;
-        }
-        unsafe {
-            let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
-            if h.is_null() {
-                tracing::warn!("clipboard: GlobalAlloc failed for {label}: {}", std::io::Error::last_os_error());
-                return;
-            }
-            let ptr = GlobalLock(h) as *mut u8;
-            if ptr.is_null() {
-                tracing::warn!("clipboard: GlobalLock failed for {label}: {}", std::io::Error::last_os_error());
-                GlobalFree(h);
-                return;
-            }
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-            GlobalUnlock(h);
-            if SetClipboardData(fmt, h).is_null() {
-                tracing::warn!("clipboard: SetClipboardData failed for {label}: {}", std::io::Error::last_os_error());
-                GlobalFree(h);
-            }
-        }
-    }
 
     unsafe {
         let head = std::mem::size_of::<DROPFILES>();
@@ -698,16 +733,7 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
         std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(head), wide.len() * 2);
         GlobalUnlock(h);
 
-        // 剪贴板可能正被别的程序占用，稍等重试
-        let mut opened = false;
-        for _ in 0..20 {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        if !opened {
+        if !open_clipboard_retry() {
             GlobalFree(h);
             return Err(fail("OpenClipboard"));
         }
@@ -722,16 +748,6 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
         let name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
         let fmt = RegisterClipboardFormatW(name.as_ptr());
         set_bytes(fmt, "Preferred DropEffect", &DROPEFFECT_COPY.to_le_bytes());
-
-        // 单张 PNG 截图同时写入 CF_DIB 和 PNG，兼容 Excel / Word / 画图等
-        if let Some((png, dib)) = &image_data {
-            if let Some(dib) = dib {
-                set_bytes(CF_DIB, "CF_DIB", dib);
-            }
-            let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
-            let png_fmt = RegisterClipboardFormatW(png_name.as_ptr());
-            set_bytes(png_fmt, "PNG", png);
-        }
         CloseClipboard();
     }
     Ok(())
@@ -744,41 +760,56 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let (mut cmd, input) = {
         let mut c = Command::new("osascript");
-        // 单张 PNG 时同时附加 public.png，兼容 macOS 版 Excel / Keynote / Pages 粘贴图片
+        // 单张 PNG 仅写入图片数据（public.png），避免 Excel 等表格软件因同时存在 file-url 而粘贴成文件路径
         c.args([
             "-l",
             "JavaScript",
             "-e",
-            "function run(a){ObjC.import('AppKit');var pb=$.NSPasteboard.generalPasteboard;pb.clearContents;pb.writeObjects(a.map(function(x){return $.NSURL.fileURLWithPath(x)}));if(a.length===1&&/\\.png$/i.test(a[0])){var d=$.NSData.dataWithContentsOfFile(a[0]);if(d){pb.addTypesOwner(['public.png'],$());pb.setDataForType(d,'public.png');}}}",
+            "function run(a){ObjC.import('AppKit');var pb=$.NSPasteboard.generalPasteboard;pb.clearContents;if(a.length===1&&/\\.png$/i.test(a[0])){var d=$.NSData.dataWithContentsOfFile(a[0]);if(d){pb.setDataForType(d,'public.png');return;}}pb.writeObjects(a.map(function(x){return $.NSURL.fileURLWithPath(x)}));}",
         ]);
         for p in paths {
             c.arg(p.to_string_lossy().to_string());
         }
-        (c, None::<String>)
+        (c, None::<Vec<u8>>)
     };
     #[cfg(not(target_os = "macos"))]
     let (mut cmd, input) = {
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let single_png = match paths {
+            [p] if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) => {
+                std::fs::read(p).ok()
+            }
+            _ => None,
+        };
         let mut c = if wayland { Command::new("wl-copy") } else { Command::new("xclip") };
-        if wayland {
-            c.args(["--type", "text/uri-list"]);
+        if let Some(png) = single_png {
+            if wayland {
+                c.args(["--type", "image/png"]);
+            } else {
+                c.args(["-selection", "clipboard", "-t", "image/png", "-i"]);
+            }
+            (c, Some(png))
         } else {
-            c.args(["-selection", "clipboard", "-t", "text/uri-list", "-i"]);
+            if wayland {
+                c.args(["--type", "text/uri-list"]);
+            } else {
+                c.args(["-selection", "clipboard", "-t", "text/uri-list", "-i"]);
+            }
+            let list = paths
+                .iter()
+                .map(|p| format!("file://{}\r\n", crate::util::url_encode(&p.to_string_lossy()).replace("%2F", "/")))
+                .collect::<String>();
+            (c, Some(list.into_bytes()))
         }
-        let list = paths
-            .iter()
-            .map(|p| format!("file://{}\r\n", crate::util::url_encode(&p.to_string_lossy()).replace("%2F", "/")))
-            .collect::<String>();
-        (c, Some(list))
     };
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd
         .spawn()
         .map_err(|e| tr!("无法复制到剪贴板：{e}", "Cannot copy to clipboard: {e}"))?;
-    if let (Some(text), Some(mut si)) = (input, child.stdin.take()) {
+    if let (Some(bytes), Some(mut si)) = (input, child.stdin.take()) {
         use std::io::Write;
-        let _ = si.write_all(text.as_bytes());
+        let _ = si.write_all(&bytes);
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() {
