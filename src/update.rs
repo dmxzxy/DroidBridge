@@ -312,8 +312,8 @@ fn write_windows_script(target: &std::path::Path, archive: &std::path::Path, wor
          if exist \"%DB_DEST%\\%DB_EXE%\" goto wait\r\n\
          if exist \"%DB_TMP%\" rmdir /s /q \"%DB_TMP%\"\r\n\
          powershell -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath $env:DB_ZIP -DestinationPath $env:DB_TMP -Force\"\r\n\
-         xcopy \"%DB_TMP%\\*\" \"%DB_DEST%\\\" /E /Y /I /Q >nul\r\n\
-         if exist \"%DB_TMP%\\tailcat\\\" if not exist \"%DB_DEST%\\tailcat\\\" echo The update to %DB_VER% could not copy the tailcat folder into %DB_DEST% (blocked by security software, or in use?) > \"%DB_DEST%\\data\\update\\tailcat-missing.txt\"\r\n\
+         xcopy \"%DB_TMP%\\*\" \"%DB_DEST%\\\" /E /Y /I /Q /C >nul 2>&1\r\n\
+         if exist \"%DB_TMP%\\tailcat\\tailcat.exe\" if not exist \"%DB_DEST%\\tailcat\\tailcat.exe\" echo The update to %DB_VER% could not copy tailcat.exe into %DB_DEST% (blocked by security software, or in use?) > \"%DB_DEST%\\data\\update\\tailcat-missing.txt\"\r\n\
          if exist \"%DB_DEST%\\%DB_EXE%\" (del \"%DB_DEST%\\%DB_EXE%.old\" >nul 2>&1) else ren \"%DB_DEST%\\%DB_EXE%.old\" \"%DB_EXE%\" >nul 2>&1\r\n\
          if exist \"%DB_DEST%\\%DB_EXE%\" start \"\" \"%DB_DEST%\\%DB_EXE%\" %DB_ARGS%\r\n\
          (goto) 2>nul & rmdir /s /q \"%DB_WORK%\" >nul 2>&1\r\n"
@@ -423,11 +423,48 @@ mod tests {
         assert_eq!(envs.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["DB_DEST", "DB_ZIP", "DB_TMP", "DB_EXE", "DB_WORK", "DB_ARGS", "DB_VER"]);
         assert_eq!(envs[0].1, dir.to_string_lossy());
         assert!(envs[..5].iter().all(|(_, v)| !v.is_empty()));
-        // 解压出来的 tailcat 没能复制进程序目录时留下标记，启动时记日志
+        // xcopy 必须带 /C：更新期间常驻的 platform-tools\adb.exe 可能仍被锁定，不加 /C 会遇错即停，导致排在后面的 tailcat\ 漏拷
+        assert!(script.contains("/E /Y /I /Q /C"), "{script}");
+        // 解压出来的 tailcat.exe 没能复制进程序目录时留下标记，启动时记日志
         assert!(script.contains("tailcat-missing.txt"), "{script}");
         for var in ["DB_DEST", "DB_ZIP", "DB_TMP", "DB_EXE", "DB_WORK", "DB_VER"] {
             assert!(script.contains(&format!("%{var}%")) || script.contains(&format!("$env:{var}")), "{var} unused");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_xcopy_continues_past_locked_adb_to_copy_tailcat() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("db-upd-xcopy-{:08x}", crate::util::random_scid()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join("platform-tools")).unwrap();
+        std::fs::create_dir_all(src.join("tailcat")).unwrap();
+        std::fs::create_dir_all(dst.join("platform-tools")).unwrap();
+        std::fs::write(src.join("DroidBridge.exe"), b"new-exe").unwrap();
+        std::fs::write(src.join("platform-tools").join("adb.exe"), b"new-adb").unwrap();
+        std::fs::write(src.join("tailcat").join("tailcat.exe"), b"new-tailcat").unwrap();
+        let locked_adb = dst.join("platform-tools").join("adb.exe");
+        std::fs::write(&locked_adb, b"old-adb").unwrap();
+
+        // 模拟正在运行的 adb.exe：禁止其他进程写入（只允许 FILE_SHARE_READ = 1）
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&locked_adb).unwrap();
+        let status = std::process::Command::new("xcopy")
+            .arg(src.join("*"))
+            .arg(format!("{}\\", dst.display()))
+            .args(["/E", "/Y", "/I", "/Q", "/C"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "xcopy /C failed: {status}");
+        assert_eq!(std::fs::read(dst.join("DroidBridge.exe")).unwrap(), b"new-exe");
+        assert_eq!(std::fs::read(dst.join("tailcat").join("tailcat.exe")).unwrap(), b"new-tailcat");
+        assert_eq!(std::fs::read(&locked_adb).unwrap(), b"old-adb");
+
+        drop(_lock);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
