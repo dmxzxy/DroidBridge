@@ -7,7 +7,7 @@
 //! 每次操作会通过 `events` 广播给正在投屏这台设备的窗口（显示“AI 操作中”和点击位置）；
 //! 用户可以暂停某台设备，暂停后只允许读取类操作。
 
-use crate::{adb, apps, control, logcat::valid_pkg, perf, util, AppState};
+use crate::{adb, apps, control, hdc, logcat::valid_pkg, perf, util, AppState};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -181,9 +181,69 @@ async fn run_tool(st: &AppState, s: &str, serial: &str, tool: &str, args: &Value
 // ---------------------------------------------------------------- 读取
 
 async fn screencap(st: &AppState, s: &str) -> Result<image::DynamicImage, String> {
+    if crate::is_harmony(st, s).await {
+        let raw = screencap_harmony_bytes(st, s).await?;
+        return image::load_from_memory(&raw)
+            .map_err(|e| tr!("截图失败（设备可能锁屏或处于安全界面）：{e}", "Screenshot failed (the device may be locked or showing a secure screen): {e}"));
+    }
     let png = adb::run_bytes(&st.cfg.adb, &["-s", s, "exec-out", "screencap", "-p"], Duration::from_secs(20)).await?;
     image::load_from_memory_with_format(&png, image::ImageFormat::Png)
         .map_err(|e| tr!("截图失败（设备可能锁屏或处于安全界面）：{e}", "Screenshot failed (the device may be locked or showing a secure screen): {e}"))
+}
+
+/// 鸿蒙截图：通过 `snapshot_display` 截到设备临时目录再拉回本机
+async fn screencap_harmony_bytes(st: &AppState, s: &str) -> Result<Vec<u8>, String> {
+    let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+    let id = util::random_scid();
+    let dir = st.cfg.data_dir.join("uploads");
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let local = dir.join(format!("hshot-{id:08x}.jpeg"));
+    let local_s = local.to_string_lossy().into_owned();
+    let mut last_err = String::new();
+    for ext in ["jpeg", "png"] {
+        let remote = format!("/data/local/tmp/droidbridge-shot-{id:08x}.{ext}");
+        let snap = hdc::shell(&hdc_path, s, &format!("snapshot_display -f {remote}"), Duration::from_secs(15)).await;
+        if let Err(e) = snap {
+            last_err = e;
+            continue;
+        }
+        let recv = hdc::file_recv(&hdc_path, s, &remote, &local_s, Duration::from_secs(20)).await;
+        let _ = hdc::shell(&hdc_path, s, &format!("rm -f {remote}"), Duration::from_secs(8)).await;
+        match recv {
+            Ok(()) => {
+                let bytes = tokio::fs::read(&local).await.map_err(|e| e.to_string());
+                let _ = tokio::fs::remove_file(&local).await;
+                if let Ok(b) = bytes {
+                    if !b.is_empty() {
+                        return Ok(b);
+                    }
+                }
+                last_err = tr!("截图文件为空", "Screenshot file is empty");
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&local).await;
+                last_err = e;
+            }
+        }
+    }
+    Err(tr!("截图失败（设备可能锁屏或处于安全界面）：{last_err}", "Screenshot failed (the device may be locked or showing a secure screen): {last_err}"))
+}
+
+/// 截屏并返回 PNG 字节（供插件 `dev:screenshot()` 使用）
+pub(crate) async fn screencap_png(st: &AppState, s: &str) -> Result<Vec<u8>, String> {
+    if !crate::is_harmony(st, s).await {
+        return adb::run_bytes(&st.cfg.adb, &["-s", s, "exec-out", "screencap", "-p"], Duration::from_secs(30)).await;
+    }
+    let raw = screencap_harmony_bytes(st, s).await?;
+    // 如果设备已经输出 PNG 直接返回，否则转成 PNG
+    if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(raw);
+    }
+    let img = image::load_from_memory(&raw)
+        .map_err(|e| tr!("截图失败（设备可能锁屏或处于安全界面）：{e}", "Screenshot failed (the device may be locked or showing a secure screen): {e}"))?;
+    let mut png = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(png)
 }
 
 async fn screenshot(st: &AppState, s: &str) -> Result<Vec<Value>, String> {
@@ -287,7 +347,7 @@ fn describe(nodes: &[HashMap<String, String>], k: f64) -> (Vec<String>, Vec<(i32
         }
         let class = g("class").rsplit('.').next().unwrap_or("");
         let (txt, desc) = (g("text").trim(), g("content-desc").trim());
-        let editable = class.contains("EditText");
+        let editable = class.contains("EditText") || class.contains("TextInput") || class.contains("TextArea") || class.contains("Search");
         let click = g("clickable") == "true" || g("long-clickable") == "true";
         let scroll = g("scrollable") == "true";
         if txt.is_empty() && desc.is_empty() && !click && !scroll && !editable {
@@ -325,12 +385,69 @@ fn describe(nodes: &[HashMap<String, String>], k: f64) -> (Vec<String>, Vec<(i32
 }
 
 pub(crate) async fn foreground(st: &AppState, s: &str) -> String {
+    if crate::is_harmony(st, s).await {
+        let Some(hdc_path) = hdc::path() else { return String::new() };
+        let out = hdc::shell(&hdc_path, s, "aa dump -a", Duration::from_secs(15)).await.unwrap_or_default();
+        return crate::logcat::foreground_harmony(&out).unwrap_or_default();
+    }
     let out = adb::run(&st.cfg.adb, &["-s", s, "shell", "dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity'"]).await.unwrap_or_default();
     out.split_whitespace().find(|t| t.contains('/') && t.contains('.')).map(|t| t.trim_matches(|c| c == '{' || c == '}').to_string()).unwrap_or_default()
 }
 
-/// uiautomator dump 出的节点（失败时重试一次）
+/// 解析鸿蒙 `uitest dumpLayout` 的 JSON 树为统一的节点属性列表
+fn parse_harmony_nodes(root: &Value) -> Vec<HashMap<String, String>> {
+    fn walk(node: &Value, out: &mut Vec<HashMap<String, String>>) {
+        if let Some(attrs) = node.get("attributes").and_then(Value::as_object) {
+            let get = |k: &str| attrs.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let mut m = HashMap::new();
+            m.insert("class".into(), get("type"));
+            m.insert("text".into(), get("text"));
+            m.insert("content-desc".into(), get("description"));
+            m.insert("resource-id".into(), get("id"));
+            m.insert("package".into(), get("bundleName"));
+            m.insert("bounds".into(), get("bounds"));
+            m.insert("clickable".into(), get("clickable"));
+            m.insert("long-clickable".into(), get("longClickable"));
+            m.insert("scrollable".into(), get("scrollable"));
+            m.insert("checked".into(), get("checked"));
+            m.insert("selected".into(), get("selected"));
+            m.insert("focused".into(), get("focused"));
+            m.insert("enabled".into(), get("enabled"));
+            out.push(m);
+        }
+        for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
+}
+
+/// uiautomator / uitest dump 出的节点（失败时重试一次）
 async fn dump_ui(st: &AppState, s: &str) -> Result<Vec<HashMap<String, String>>, String> {
+    if crate::is_harmony(st, s).await {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        let file = format!("/data/local/tmp/droidbridge-ui-{:08x}.json", util::random_scid());
+        let cmd = format!("uitest dumpLayout -p {file} >/dev/null 2>&1 && cat {file}; rm -f {file}");
+        for attempt in 0..2 {
+            if let Ok(raw) = hdc::output(&hdc_path, &["-t", s, "shell", &cmd], Duration::from_secs(25)).await {
+                if let Ok(root) = serde_json::from_slice::<Value>(&raw) {
+                    let nodes = parse_harmony_nodes(&root);
+                    if !nodes.is_empty() {
+                        return Ok(nodes);
+                    }
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        }
+        return Err(tr!(
+            "无法读取界面结构（画面一直在变化、游戏或安全界面时常见）。请改用 screenshot。",
+            "Cannot read the UI structure (common with animations, games or secure screens). Use screenshot instead."
+        ));
+    }
     let file = format!("{UI_XML}.{:08x}", util::random_scid());
     let cmd = format!("uiautomator dump --compressed {file} >/dev/null 2>&1; cat {file} 2>/dev/null; rm -f {file}");
     for attempt in 0..2 {
@@ -432,6 +549,10 @@ fn to_device(x: f64, y: f64, (w, h): (u32, u32)) -> (i32, i32) {
 }
 
 async fn input(st: &AppState, s: &str, cmd: &str) -> Result<(), String> {
+    if crate::is_harmony(st, s).await {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        return hdc::shell(&hdc_path, s, cmd, Duration::from_secs(20)).await.map(|_| ());
+    }
     adb::run_timeout(&st.cfg.adb, &["-s", s, "shell", cmd], Duration::from_secs(20)).await.map(|_| ())
 }
 
@@ -450,7 +571,10 @@ async fn tap(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, String> {
     let long = a.get("long").and_then(|v| v.as_bool()).unwrap_or(false);
     let label = if long { tr!("长按 {what}", "Long press {what}") } else { tr!("点击 {what}", "Tap {what}") };
     st.agent.emit(s, json!({"action": "tap", "x": x as f64 / scr.0 as f64, "y": y as f64 / scr.1 as f64, "label": label}));
-    if long {
+    if crate::is_harmony(st, s).await {
+        let cmd = if long { format!("uitest uiInput longClick {x} {y}") } else { format!("uitest uiInput click {x} {y}") };
+        input(st, s, &cmd).await?;
+    } else if long {
         input(st, s, &format!("input swipe {x} {y} {x} {y} 800")).await?;
     } else {
         input(st, s, &format!("input tap {x} {y}")).await?;
@@ -483,7 +607,13 @@ async fn swipe(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, String> 
     let ms = arg_f64(a, "duration_ms").unwrap_or(300.0).clamp(50.0, 5000.0) as u32;
     let label = tr!("滑动", "Swipe");
     st.agent.emit(s, json!({"action": "swipe", "x": x1 / w, "y": y1 / h, "x2": x2 / w, "y2": y2 / h, "label": label}));
-    input(st, s, &format!("input swipe {} {} {} {} {ms}", x1 as i32, y1 as i32, x2 as i32, y2 as i32)).await?;
+    if crate::is_harmony(st, s).await {
+        let dist = (x2 - x1).hypot(y2 - y1).max(1.0);
+        let speed = ((dist / (ms as f64 / 1000.0)).round() as u32).clamp(200, 15000);
+        input(st, s, &format!("uitest uiInput swipe {} {} {} {} {speed}", x1 as i32, y1 as i32, x2 as i32, y2 as i32)).await?;
+    } else {
+        input(st, s, &format!("input swipe {} {} {} {} {ms}", x1 as i32, y1 as i32, x2 as i32, y2 as i32)).await?;
+    }
     Ok(vec![text(tr!("已滑动", "Swiped"))])
 }
 
@@ -508,6 +638,24 @@ async fn press_key(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, Stri
     let key = arg_str(a, "key").ok_or_else(|| tr!("缺少 key", "Missing key"))?.to_ascii_lowercase();
     let label = tr!("按键 {key}", "Key {key}");
     st.agent.emit(s, json!({"action": "key", "label": label}));
+    if crate::is_harmony(st, s).await {
+        match key.as_str() {
+            "wakeup" => input(st, s, "power-shell wakeup").await?,
+            "sleep" => input(st, s, "power-shell suspend").await?,
+            // OpenHarmony KEYCODE_CTRL_LEFT = 2072, KEYCODE_A = 2017
+            "select_all" => input(st, s, "uinput -K -d 2072 -d 2017 -u 2017 -u 2072").await?,
+            _ => {
+                let android = KEYS.iter().find(|(n, _)| *n == key).map(|(_, c)| *c).or_else(|| key.parse().ok()).ok_or_else(|| {
+                    let names: Vec<&str> = KEYS.iter().map(|(n, _)| *n).collect();
+                    let names = names.join(", ");
+                    tr!("未知按键 {key}，可用：{names}，或直接写 Android keycode 数字", "Unknown key {key}; use one of {names}, or an Android keycode number")
+                })?;
+                let oh = crate::harmony::input::key_code(android).ok_or_else(|| tr!("鸿蒙设备不支持按键 {key}", "HarmonyOS devices do not support key {key}"))?;
+                input(st, s, &format!("uinput -K -d {oh} -i 60 -u {oh}")).await?;
+            }
+        }
+        return Ok(vec![text(tr!("已按 {key}", "Pressed {key}"))]);
+    }
     if key == "select_all" {
         input(st, s, "input keycombination 113 29 2>/dev/null || input keyevent --longpress 29").await?;
     } else {
@@ -531,14 +679,23 @@ async fn type_text(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, Stri
     st.agent.emit(s, json!({"action": "type", "label": label}));
     paste_text(st, s, t).await?;
     if a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false) {
-        input(st, s, "input keyevent 66").await?;
+        if crate::is_harmony(st, s).await {
+            input(st, s, "uinput -K -d 2054 -i 60 -u 2054").await?;
+        } else {
+            input(st, s, "input keyevent 66").await?;
+        }
     }
     Ok(vec![text(tr!("已输入（粘贴到当前输入框）", "Typed (pasted into the focused field)"))])
 }
 
 /// 通过一个只有控制通道的 scrcpy-server 会话输入文字（支持中文等任意文字）：
-/// 和界面输入一样先保存手机剪贴板，粘贴后恢复；读不到剪贴板时照常粘贴（手机剪贴板会被替换）
+/// 和界面输入一样先保存手机剪贴板，粘贴后恢复；读不到剪贴板时照常粘贴（手机剪贴板会被替换）。
+/// 鸿蒙设备通过 `uinput -K -t` 直接注入文字。
 pub(crate) async fn paste_text(st: &AppState, s: &str, t: &str) -> Result<(), String> {
+    if crate::is_harmony(st, s).await {
+        let escaped = t.replace('\'', "'\\''");
+        return input(st, s, &format!("uinput -K -t '{escaped}'")).await;
+    }
     let saved = get_clipboard(st, s).await.ok();
     set_clipboard(st, s, t, true).await?;
     if let Some(orig) = saved {
@@ -549,6 +706,13 @@ pub(crate) async fn paste_text(st: &AppState, s: &str, t: &str) -> Result<(), St
 
 /// 设置设备剪贴板（paste 时同时粘贴到当前输入框）
 pub(crate) async fn set_clipboard(st: &AppState, s: &str, t: &str, paste: bool) -> Result<(), String> {
+    if crate::is_harmony(st, s).await {
+        if paste {
+            let escaped = t.replace('\'', "'\\''");
+            return input(st, s, &format!("uinput -K -t '{escaped}'")).await;
+        }
+        return Err(tr!("鸿蒙设备不支持直接设置剪贴板", "Setting the clipboard directly is not supported on HarmonyOS devices"));
+    }
     let t = t.to_string();
     with_control(st, s, |mut ctl| async move {
         send_ctl(&mut ctl, control::Ctl::Clipboard { text: t, paste, seq: 1 }).await?;
@@ -560,6 +724,9 @@ pub(crate) async fn set_clipboard(st: &AppState, s: &str, t: &str, paste: bool) 
 
 /// 读取设备剪贴板
 pub(crate) async fn get_clipboard(st: &AppState, s: &str) -> Result<String, String> {
+    if crate::is_harmony(st, s).await {
+        return Err(tr!("鸿蒙设备不支持读取剪贴板", "Reading the clipboard is not supported on HarmonyOS devices"));
+    }
     with_control(st, s, |mut ctl| async move {
         send_ctl(&mut ctl, control::Ctl::GetClipboard).await?;
         device_msg(&mut ctl, 0).await.ok_or_else(|| tr!("读取设备剪贴板失败", "Cannot read the device clipboard"))
@@ -571,6 +738,21 @@ pub(crate) async fn get_clipboard(st: &AppState, s: &str) -> Result<String, Stri
 pub(crate) async fn device_cmd(st: &AppState, s: &str, name: &str) -> Result<(), String> {
     if !matches!(name, "notif" | "settings" | "collapse" | "rotate") {
         return Err(tr!("未知命令：{name}", "Unknown command: {name}"));
+    }
+    if crate::is_harmony(st, s).await {
+        match name {
+            "notif" | "settings" => {
+                let (w, h) = screen(st, s).await.unwrap_or((1080, 2400));
+                let x = if name == "notif" { w / 4 } else { w * 3 / 4 };
+                let y2 = (h / 2).max(400);
+                input(st, s, &format!("uitest uiInput swipe {x} 10 {x} {y2} 2500")).await?;
+            }
+            "collapse" => {
+                input(st, s, "uinput -K -d 2 -i 60 -u 2").await?;
+            }
+            _ => return Err(tr!("鸿蒙设备不支持旋转屏幕指令", "Rotating the screen is not supported on HarmonyOS devices")),
+        }
+        return Ok(());
     }
     let name = name.to_string();
     with_control(st, s, |mut ctl| async move {
@@ -707,16 +889,41 @@ async fn list_apps(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, Stri
 pub(crate) async fn logcat(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, String> {
     let lines = arg_f64(a, "lines").unwrap_or(200.0).clamp(10.0, 2000.0) as u32;
     let level = arg_str(a, "level").map(|l| l.chars().next().unwrap_or('V').to_ascii_uppercase()).filter(|c| "VDIWEF".contains(*c)).unwrap_or('V');
-    let mut cmd = format!("logcat -d -v threadtime -t {} *:{level}", if arg_str(a, "grep").is_some() { lines * 5 } else { lines });
-    if let Some(pkg) = arg_str(a, "package") {
-        if !valid_pkg(pkg) || pkg.contains(':') {
-            return Err(tr!("包名格式不正确", "Invalid package name"));
+    let out = if crate::is_harmony(st, s).await {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        let mut cmd = "hilog -x".to_string();
+        let levels = match level {
+            'D' => Some("D,I,W,E,F"),
+            'I' => Some("I,W,E,F"),
+            'W' => Some("W,E,F"),
+            'E' => Some("E,F"),
+            'F' => Some("F"),
+            _ => None,
+        };
+        if let Some(lv) = levels {
+            cmd += &format!(" -L {lv}");
         }
-        let pid = adb::run(&st.cfg.adb, &["-s", s, "shell", &format!("pidof {pkg}")]).await.unwrap_or_default();
-        let Some(pid) = pid.split_whitespace().next() else { return Ok(vec![text(tr!("{pkg} 没有在运行", "{pkg} is not running"))]) };
-        cmd += &format!(" --pid={pid}");
-    }
-    let out = adb::run_timeout(&st.cfg.adb, &["-s", s, "shell", &cmd], Duration::from_secs(20)).await?;
+        if let Some(pkg) = arg_str(a, "package") {
+            if !valid_pkg(pkg) || pkg.contains(':') {
+                return Err(tr!("包名格式不正确", "Invalid package name"));
+            }
+            let pid = hdc::shell(&hdc_path, s, &format!("pidof {pkg}"), Duration::from_secs(10)).await.unwrap_or_default();
+            let Some(pid) = pid.split_whitespace().next() else { return Ok(vec![text(tr!("{pkg} 没有在运行", "{pkg} is not running"))]) };
+            cmd += &format!(" -P {pid}");
+        }
+        hdc::shell(&hdc_path, s, &cmd, Duration::from_secs(20)).await?
+    } else {
+        let mut cmd = format!("logcat -d -v threadtime -t {} *:{level}", if arg_str(a, "grep").is_some() { lines * 5 } else { lines });
+        if let Some(pkg) = arg_str(a, "package") {
+            if !valid_pkg(pkg) || pkg.contains(':') {
+                return Err(tr!("包名格式不正确", "Invalid package name"));
+            }
+            let pid = adb::run(&st.cfg.adb, &["-s", s, "shell", &format!("pidof {pkg}")]).await.unwrap_or_default();
+            let Some(pid) = pid.split_whitespace().next() else { return Ok(vec![text(tr!("{pkg} 没有在运行", "{pkg} is not running"))]) };
+            cmd += &format!(" --pid={pid}");
+        }
+        adb::run_timeout(&st.cfg.adb, &["-s", s, "shell", &cmd], Duration::from_secs(20)).await?
+    };
     let grep = arg_str(a, "grep").map(str::to_lowercase);
     let mut v: Vec<&str> = out.lines().filter(|l| grep.as_ref().is_none_or(|g| l.to_lowercase().contains(g))).collect();
     if v.len() > lines as usize {
@@ -790,6 +997,25 @@ fn logcat_args_ok(args: &[&str]) -> bool {
     true
 }
 
+/// hilog 只允许 -x（一次性导出缓冲区），不能清空/写盘/改配置
+fn hilog_args_ok(args: &[&str]) -> bool {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "-x" | "-z" => {}
+            "-L" | "-P" | "-T" | "-D" | "-t" | "-e" | "-v" | "--head" | "--tail" => if it.next().is_none() { return false },
+            a if a.starts_with('-') => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// hidumper 只允许查询，不允许写文件或压缩落盘
+fn hidumper_args_ok(args: &[&str]) -> bool {
+    !args.iter().any(|a| matches!(*a, "--zip" | "-f" | "--file" | "-o"))
+}
+
 /// 只读 shell：只允许纯查询类命令，不允许管道以外的组合、转义与重定向，并剔除可执行子命令或写文件的工具
 fn shell_allowed(cmd: &str) -> bool {
     if cmd.chars().any(|c| (c.is_control() && c != '\t') || [';', '&', '>', '<', '`', '$', '\\'].contains(&c)) {
@@ -802,7 +1028,12 @@ fn shell_allowed(cmd: &str) -> bool {
             [] => false,
             ["dumpsys", rest @ ..] => rest.iter().all(|a| dumpsys_arg_ok(a)),
             ["logcat", "-d", rest @ ..] => logcat_args_ok(rest),
+            ["hilog", "-x", rest @ ..] => hilog_args_ok(rest),
+            ["hidumper", rest @ ..] => hidumper_args_ok(rest),
             ["getprop", ..]
+            | ["param", "get", ..]
+            | ["bm", "dump", ..]
+            | ["aa", "dump", ..]
             | ["ls", ..]
             | ["cat", ..]
             | ["ps", ..]
@@ -837,11 +1068,16 @@ async fn shell(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, String> 
     let cmd = arg_str(a, "command").ok_or_else(|| tr!("缺少 command", "Missing command"))?;
     if !shell_allowed(cmd) {
         return Err(tr!(
-            "只允许只读的查询命令（dumpsys、getprop、pm list、settings get、cat、ls、ps、top 等，可用 | 接 grep/head/tail）。修改设备请用其他工具。",
-            "Only read-only commands are allowed (dumpsys, getprop, pm list, settings get, cat, ls, ps, top, …, optionally piped to grep/head/tail). Use the other tools to change the device."
+            "只允许只读的查询命令（dumpsys、getprop、pm list、settings get、param get、bm dump、aa dump、hidumper、cat、ls、ps、top 等，可用 | 接 grep/head/tail）。修改设备请用其他工具。",
+            "Only read-only commands are allowed (dumpsys, getprop, pm list, settings get, param get, bm dump, aa dump, hidumper, cat, ls, ps, top, …, optionally piped to grep/head/tail). Use the other tools to change the device."
         ));
     }
-    let out = adb::run_timeout(&st.cfg.adb, &["-s", s, "shell", cmd], Duration::from_secs(30)).await.unwrap_or_else(|e| e);
+    let out = if crate::is_harmony(st, s).await {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        hdc::shell(&hdc_path, s, cmd, Duration::from_secs(30)).await.unwrap_or_else(|e| e)
+    } else {
+        adb::run_timeout(&st.cfg.adb, &["-s", s, "shell", cmd], Duration::from_secs(30)).await.unwrap_or_else(|e| e)
+    };
     let mut out = out.trim_end().to_string();
     if out.len() > 60_000 {
         let end = (0..=60_000).rev().find(|i| out.is_char_boundary(*i)).unwrap_or(0);
@@ -943,5 +1179,34 @@ mod tests {
         assert!(!shell_allowed("logcat -d -f /sdcard/x"));
         assert!(!shell_allowed("cat 'unterminated"));
         assert!(!read_only("shell"));
+        // 鸿蒙只读查询命令
+        assert!(shell_allowed("param get const.product.name"));
+        assert!(shell_allowed("bm dump -a | grep com.huawei"));
+        assert!(shell_allowed("aa dump -a"));
+        assert!(shell_allowed("hidumper -s 3302 -a -i"));
+        assert!(shell_allowed("hilog -x -L W,E,F"));
+        assert!(!shell_allowed("param set const.x 1"));
+        assert!(!shell_allowed("bm uninstall -n com.x"));
+        assert!(!shell_allowed("hilog -x -r"));
+        assert!(!shell_allowed("hidumper --zip"));
+    }
+
+    #[test]
+    fn harmony_ui_json() {
+        let root = json!({
+            "attributes": {"type": "root", "bounds": "[0,0][1216,2688]", "bundleName": "com.example.hmos", "clickable": "false", "enabled": "true"},
+            "children": [
+                {"attributes": {"type": "Button", "text": "确定", "id": "ok_btn", "bounds": "[100,1000][500,1120]", "clickable": "true", "enabled": "true"}, "children": []},
+                {"attributes": {"type": "TextInput", "text": "", "description": "搜索", "bounds": "[50,200][1100,300]", "clickable": "true", "focused": "true", "enabled": "true"}, "children": []}
+            ]
+        });
+        let nodes = parse_harmony_nodes(&root);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(screen_of(&nodes), (1216, 2688));
+        let (lines, elems) = describe(&nodes, scale_for(1216, 2688));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("Button") && lines[0].contains("确定") && lines[0].contains("click"), "{}", lines[0]);
+        assert!(lines[1].contains("TextInput") && lines[1].contains("edit") && lines[1].contains("focused"), "{}", lines[1]);
+        assert_eq!(elems[0], (300, 1060, "确定".to_string()));
     }
 }

@@ -330,7 +330,7 @@ class FileBrowser {
       { icon: 'upload', label: t('上传文件…'), fn: () => this.picker.click() },
       this.harmony ? null : { icon: 'folderPlus', label: t('新建文件夹…'), fn: () => this.newFolder() },
       { icon: 'refresh', label: t('刷新'), fn: () => this.load(this.path, { force: true }) },
-      ...(this.harmony ? [] : pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: this.path, isDir: true })),
+      ...pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: this.path, isDir: true }),
       '-',
       { icon: 'copy', label: t('复制当前路径'), fn: () => copyText(this.path) },
     ]);
@@ -554,13 +554,13 @@ class FileBrowser {
     return [
       e.dir ? { icon: 'folder', label: t('打开'), fn: () => this.go(full) }
         : ['image', 'video', 'audio', 'text'].includes(kind) ? { icon: 'max', label: t('预览'), fn: () => this.open(e) } : null,
-      kind === 'apk' ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
+      (kind === 'apk' || (this.harmony && /\.(hap|hsp)$/i.test(e.name))) ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
       e.dir ? null : { icon: 'download', label: t('下载到电脑'), fn: () => this.download(e) },
       save,
       '-',
       this.harmony ? null : { icon: 'edit', label: t('重命名…'), fn: () => this.rename(e) },
       { icon: 'copy', label: t('复制路径'), fn: () => copyText(full) },
-      ...(this.harmony ? [] : pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: full, isDir: !!e.dir })),
+      ...pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: full, isDir: !!e.dir }),
       '-',
       { icon: 'trash', label: t('删除…'), danger: true, fn: () => this.remove([e]) },
     ];
@@ -930,12 +930,14 @@ class FileBrowser {
     } catch (err) { toast(err.message, { kind: 'bad', ms: 5000 }); }
   }
   async installApk(full, e) {
-    // 鸿蒙设备：会在手机上打开这个文件并点完安装，手机要亮屏并解锁
-    const tip = this.harmony ? t('会在手机上打开这个文件并完成安装，手机需要亮屏并解锁。') : t('部分手机会在设备上弹出安装确认。');
+    const isHap = this.harmony && /\.(hap|hsp)$/i.test(e.name);
+    const viaContainer = this.harmony && !isHap;
+    // 鸿蒙设备装 APK 走兼容容器，需要亮屏并解锁；.hap/.hsp 直接通过 hdc install 安装
+    const tip = viaContainer ? t('会在手机上打开这个文件并完成安装，手机需要亮屏并解锁。') : t('部分手机会在设备上弹出安装确认。');
     if (!await confirmDialog(t('安装“{0}”？', e.name), tip, t('安装'))) return;
-    const tt = toast(t((this.harmony ? '正在传输 ' : '正在安装 ') + '{0}…', e.name), { sticky: true });
-    // 鸿蒙设备安装得久，后台会报告进行到哪一步
-    const stage = this.harmony ? await installStage(this.hst.id, this.dev.serial, e.name, text => tt.set(text)) : null;
+    const tt = toast(t((viaContainer ? '正在传输 ' : '正在安装 ') + '{0}…', e.name), { sticky: true });
+    // 鸿蒙设备安装 APK 用时长，后台会报告进行到哪一步
+    const stage = viaContainer ? await installStage(this.hst.id, this.dev.serial, e.name, text => tt.set(text)) : null;
     try {
       const r = await this.call('install', { path: full, ...(stage ? { job: stage.job } : {}) });
       tt.set(r.msg || t('已安装'), 'ok'); tt.close(3000);

@@ -7,7 +7,7 @@
 //!
 //! 帧率优先用 SurfaceFlinger 的帧时间戳（游戏、SurfaceView 也能统计），取不到时用 dumpsys gfxinfo 的累计帧数。
 
-use crate::{adb, AppState};
+use crate::{adb, hdc, AppState};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -45,6 +45,33 @@ if [ -n "$PKG" ]; then
 fi
 "#;
 
+/// 鸿蒙慢速采集脚本：前台应用、电量/电池温度、CPU 温度
+const SCRIPT_SLOW_HARMONY: &str = r#"
+echo "@@AA"
+aa dump -a 2>/dev/null | grep -E 'bundle name \[|state #FOREGROUND'
+echo "@@END"
+hidumper -s 3302 -a -i 2>/dev/null | grep -E 'capacity:|temperature:|chargingStatus:'
+for z in /sys/class/thermal/thermal_zone*; do
+  [ -r "$z/type" ] && [ -r "$z/temp" ] && echo "Z $(cat "$z/type" 2>/dev/null) $(cat "$z/temp" 2>/dev/null)"
+done 2>/dev/null | head -20
+"#;
+
+/// 鸿蒙快速采集脚本（变量 PKG / PSS）
+const SCRIPT_FAST_HARMONY: &str = r#"
+echo "N $(nproc 2>/dev/null)"
+head -1 /proc/stat
+grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+echo "U $(cut -d' ' -f1 /proc/uptime)"
+if [ -n "$PKG" ]; then
+  PID=$(pidof "$PKG" 2>/dev/null | cut -d' ' -f1)
+  if [ -n "$PID" ]; then
+    echo "T $PID $(cut -d' ' -f14,15 /proc/$PID/stat 2>/dev/null)"
+    echo "R $(sed -nE 's/^VmRSS:[^0-9]*([0-9]+).*/\1/p' /proc/$PID/status 2>/dev/null)"
+    [ "$PSS" = 1 ] && echo "S $(hidumper --mem "$PID" 2>/dev/null | awk '/Total/{for(i=2;i<=NF;i++) if($i~/^[0-9]+$/){print $i; exit}}')"
+  fi
+fi
+"#;
+
 /// 给设备端 sh 用的单引号字符串
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -69,6 +96,21 @@ fn fast_cmd(slow: &str, since: f64, pss: bool) -> String {
         sh_quote(pkg),
         layers.join(" ")
     )
+}
+
+/// 鸿蒙慢速采样输出中的前台包名
+fn harmony_pkg_of(slow: &str) -> String {
+    let aa = slow
+        .split_once("@@AA")
+        .and_then(|(_, rest)| rest.split_once("@@END").map(|(body, _)| body))
+        .unwrap_or("");
+    crate::logcat::foreground_harmony(aa).unwrap_or_default()
+}
+
+/// 鸿蒙快速采样命令
+fn fast_cmd_harmony(slow: &str, pss: bool) -> String {
+    let pkg = harmony_pkg_of(slow);
+    format!("PSS={}; PKG={}; {SCRIPT_FAST_HARMONY}", u8::from(pss), sh_quote(&pkg))
 }
 
 /// 一次采样的原始结果
@@ -96,6 +138,13 @@ struct Sample {
 
 fn parse(out: &str) -> Sample {
     let mut s = Sample::default();
+    if let Some((_, rest)) = out.split_once("@@AA") {
+        if let Some((aa, _)) = rest.split_once("@@END") {
+            if let Some(pkg) = crate::logcat::foreground_harmony(aa) {
+                s.pkg = pkg;
+            }
+        }
+    }
     let num = |t: Option<&str>| t.and_then(|v| v.trim().parse::<u64>().ok());
     for line in out.lines() {
         let line = line.trim_end_matches('\r');
@@ -113,10 +162,24 @@ fn parse(out: &str) -> Sample {
             }
             Some("MemTotal:") => s.mem_total_kb = num(it.next()),
             Some("MemAvailable:") => s.mem_avail_kb = num(it.next()),
-            Some("level:") => s.level = num(it.next()).map(|v| v as u32),
+            Some("level:") | Some("capacity:") => s.level = num(it.next()).map(|v| v as u32),
             Some("temperature:") => s.batt_temp = num(it.next()).map(|v| v as f64 / 10.0),
             // BatteryManager.BATTERY_STATUS_CHARGING = 2，FULL = 5
             Some("status:") => s.charging = num(it.next()).map(|v| v == 2 || v == 5),
+            // OpenHarmony BatteryChargeState: 1 = ENABLE (充电中), 3 = FULL
+            Some("chargingStatus:") => s.charging = num(it.next()).map(|v| v == 1 || v == 3),
+            Some("Z") => {
+                // Linux thermal_zone：Z <type> <millidegC or degC>
+                let kind = it.next().unwrap_or("").to_ascii_lowercase();
+                if kind.contains("cpu") || kind.contains("soc") || kind.contains("cluster") {
+                    if let Some(raw) = it.next().and_then(|v| v.parse::<f64>().ok()) {
+                        let c = if raw > 1000.0 { raw / 1000.0 } else if raw > 200.0 { raw / 10.0 } else { raw };
+                        if (0.0..150.0).contains(&c) {
+                            s.cpu_temp = Some(s.cpu_temp.map_or(c, |prev: f64| prev.max(c)));
+                        }
+                    }
+                }
+            }
             Some("T") => {
                 let v: Vec<u64> = it.filter_map(|x| x.parse().ok()).collect();
                 if v.len() == 3 {
@@ -216,14 +279,25 @@ fn compute(s: &Sample, p: &mut Prev) -> serde_json::Value {
     })
 }
 
+async fn run_shell(st: &AppState, serial: &str, harmony: bool, cmd: &str) -> Result<String, String> {
+    if harmony {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        hdc::shell(&hdc_path, serial, cmd, Duration::from_secs(8)).await
+    } else {
+        adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", cmd], Duration::from_secs(8)).await
+    }
+}
+
 /// 单次性能快照（采样两次、间隔 1 秒，得到帧率与 CPU）
 pub async fn snapshot(st: &AppState, serial: &str) -> Result<serde_json::Value, String> {
+    let harmony = crate::is_harmony(st, serial).await;
     let mut prev = Prev::default();
     let mut last = serde_json::Value::Null;
-    let slow = adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", SCRIPT_SLOW], Duration::from_secs(8)).await?;
+    let slow_script = if harmony { SCRIPT_SLOW_HARMONY } else { SCRIPT_SLOW };
+    let slow = run_shell(st, serial, harmony, slow_script).await?;
     for round in 0..2 {
-        let cmd = fast_cmd(&slow, prev.since.max(0.0), round == 0);
-        let out = adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", &cmd], Duration::from_secs(8)).await?;
+        let cmd = if harmony { fast_cmd_harmony(&slow, round == 0) } else { fast_cmd(&slow, prev.since.max(0.0), round == 0) };
+        let out = run_shell(st, serial, harmony, &cmd).await?;
         last = compute(&parse(&format!("{slow}{out}")), &mut prev);
         if round == 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -235,6 +309,8 @@ pub async fn snapshot(st: &AppState, serial: &str) -> Result<serde_json::Value, 
 pub async fn run(st: Arc<AppState>, serial: String, socket: WebSocket) {
     let (mut tx, mut rx) = socket.split();
     let sampler = async {
+        let harmony = crate::is_harmony(&st, &serial).await;
+        let slow_script = if harmony { SCRIPT_SLOW_HARMONY } else { SCRIPT_SLOW };
         let mut prev = Prev::default();
         let mut fails = 0;
         // 慢速部分（前台应用、电量、温度、图层列表）每 3 次采样刷新一次，其余沿用
@@ -242,14 +318,14 @@ pub async fn run(st: Arc<AppState>, serial: String, socket: WebSocket) {
         for round in 0u64.. {
             let started = Instant::now();
             if round % 3 == 0 {
-                if let Ok(out) = adb::run_timeout(&st.cfg.adb, &["-s", &serial, "shell", SCRIPT_SLOW], Duration::from_secs(8)).await {
+                if let Ok(out) = run_shell(&st, &serial, harmony, slow_script).await {
                     slow = out;
                 }
             }
             // PSS 较慢（约 0.3 秒），每 5 次读一次，其余时间沿用上次结果
             let pss = round % 5 == 0;
-            let cmd = fast_cmd(&slow, prev.since.max(0.0), pss);
-            match adb::run_timeout(&st.cfg.adb, &["-s", &serial, "shell", &cmd], Duration::from_secs(8)).await {
+            let cmd = if harmony { fast_cmd_harmony(&slow, pss) } else { fast_cmd(&slow, prev.since.max(0.0), pss) };
+            match run_shell(&st, &serial, harmony, &cmd).await {
                 Ok(out) => {
                     fails = 0;
                     let v = compute(&parse(&format!("{slow}{out}")), &mut prev);
@@ -345,5 +421,19 @@ mod tests {
         let mut p = Prev { since: 1.0, uptime: Some(10.0), gfx: Some(("a.b".into(), 100)), ..Default::default() };
         let s = Sample { pkg: "a.b".into(), uptime: Some(12.0), gfx_frames: Some(160), ..Default::default() };
         assert_eq!(compute(&s, &mut p)["fps"], 30.0);
+    }
+
+    #[test]
+    fn harmony_perf_parse() {
+        let slow = "@@AA\n  bundle name [com.example.hmos]\n  state #FOREGROUND\n@@END\n  capacity: 82\n  temperature: 315\n  chargingStatus: 1\nZ soc_thermal 46200\nZ battery 31500\n";
+        let fast = "N 8\ncpu  1000 0 1000 7000 1000 0 0 0 0 0\nMemTotal: 12000000 kB\nMemAvailable: 4000000 kB\nU 500.00\nT 1234 500 300\nR 204800\nS 256000\n";
+        let s = parse(&format!("{slow}{fast}"));
+        assert_eq!(s.pkg, "com.example.hmos");
+        assert_eq!(s.level, Some(82));
+        assert_eq!(s.batt_temp, Some(31.5));
+        assert_eq!(s.charging, Some(true));
+        assert_eq!(s.cpu_temp, Some(46.2));
+        assert_eq!(s.pss_kb, Some(256000));
+        assert_eq!(harmony_pkg_of(slow), "com.example.hmos");
     }
 }

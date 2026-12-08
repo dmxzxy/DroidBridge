@@ -179,7 +179,7 @@ class Viewer {
     this.recPauseBtn.hidden = true;
     this.recEl = h('span', { class: 'rec', hidden: true });
     this.perfBtn = ib('activity', t('性能数据'), () => this.togglePerf());
-    this.perfBtn.hidden = this.harmony;
+    this.perfBtn.hidden = false;
     this.perfEl = h('div', { class: 'perf', hidden: true });
     this.aiLabel = h('span', { class: 'ai-l' });
     this.aiBtn = h('button', { type: 'button', onclick: () => this.setAgentPaused(!this.aiPaused) }, t('暂停'));
@@ -298,22 +298,22 @@ class Viewer {
   moreItems() {
     const android = item => this.harmony ? null : item;
     const items = [
-      android({ icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) }),
+      { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) },
       { icon: 'folder', label: t('文件管理…'), fn: () => this.toggleFiles(true) },
       { icon: 'max', label: t('在新窗口中管理文件'), fn: () => filesDialog(this.host, this.dev) },
       '-',
-      android({ icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) }),
-      android({ icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) }),
+      { icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) },
+      { icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) },
       '-',
       android({ icon: 'moon', label: t('关闭手机屏幕（投屏继续）'), fn: () => this.send({ t: 'power', on: false }) }),
-      android({ icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) }),
+      { icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) },
       '-',
-      android({ icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() }),
-      { icon: 'upload', label: t(this.harmony ? '安装 APK / 传文件…（手机需亮屏并解锁）' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
+      { icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() },
+      { icon: 'upload', label: t(this.harmony ? '安装 APK / HAP / 传文件…' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
       '-',
-      android(this.dev.wireless
+      this.dev.wireless
         ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
-        : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) }),
+        : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) },
       { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
       { icon: 'x', label: t('关闭投屏'), fn: () => this.close() },
     ].filter(Boolean);
@@ -819,7 +819,6 @@ class Viewer {
   }
 
   togglePerf() {
-    if (this.harmony) return;
     this.perfOn = !this.perfOn;
     this.perfBtn.classList.toggle('on', this.perfOn);
     this.perfEl.hidden = !this.perfOn;
@@ -1057,7 +1056,7 @@ class Viewer {
   }
   /** 拖文件进来时的提示 */
   dropHint() {
-    return this.harmony ? t('松开以安装 APK 或传到手机') : t('松开以安装 APK 或传到 {0}', this.dropDir());
+    return this.harmony ? t('松开以安装 APK / HAP 或传到手机') : t('松开以安装 APK 或传到 {0}', this.dropDir());
   }
   /** 松开后的安装 / 传输一个接一个进行，进度和结果都显示在画面上 */
   upload(files) {
@@ -1068,22 +1067,23 @@ class Viewer {
     const dir = this.dropDir();
     for (const f of files) {
       const apk = /\.apk$/i.test(f.name);
-      // 鸿蒙设备安装得久，后台会报告进行到哪一步；安装时出错，原因里已经写了接下来该怎么做
+      const hap = this.harmony && /\.(hap|hsp)$/i.test(f.name);
+      // 鸿蒙设备装 APK 用时长，后台会报告进行到哪一步；.hap/.hsp 直接经 hdc install 安装
       const stage = apk && this.harmony ? await installStage(this.host.id, this.dev.serial, f.name, text => { if (this.dropEl.classList.contains('busy')) this.dropTxt.textContent = text; }) : null;
-      this.dropShow('busy', ((apk && !this.harmony ? t('正在安装 ') : t('正在传输 ')) + f.name + '…'));
+      this.dropShow('busy', (((apk && !this.harmony) || hap ? t('正在安装 ') : t('正在传输 ')) + f.name + '…'));
       // 有的手机要在设备上点“安装”，稍久时提醒一句
-      const hint = setTimeout(() => { if (apk && !stage && this.dropEl.classList.contains('busy')) this.dropTxt.textContent = t('设备上如出现安装提示，请点“允许”'); }, 10000);
+      const hint = setTimeout(() => { if ((apk || hap) && !stage && this.dropEl.classList.contains('busy')) this.dropTxt.textContent = t('设备上如出现安装提示，请点“允许”'); }, 10000);
       try {
         const qs = new URLSearchParams({ serial: this.dev.serial, peer: this.host.id, name: f.name, lang: LANG });
         if (stage) qs.set('job', stage.job);
-        if (!apk && dir) qs.set('dir', dir);
+        if (!apk && !hap && dir) qs.set('dir', dir);
         const r = await fetch(withToken('/api/push?' + qs), { method: 'POST', body: f });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
         this.dropShow('ok', j.msg || t('完成'));
       } catch (e) {
         // 鸿蒙设备安装出错时，原因里已经写了接下来该怎么做
-        this.dropShow('bad', apk && !this.harmony ? installError(e.message) : (this.harmony && apk ? '' : t('传输失败：')) + e.message, e.message);
+        this.dropShow('bad', apk && !this.harmony ? installError(e.message) : (this.harmony && (apk || hap) ? '' : t('传输失败：')) + e.message, e.message);
       }
       clearTimeout(hint);
       if (stage) stage.stop();
@@ -1190,7 +1190,7 @@ class Viewer {
     c.addEventListener('contextmenu', e => { e.preventDefault(); this.send({ t: 'back', action: 0 }); this.send({ t: 'back', action: 1 }); });
     c.addEventListener('auxclick', e => { if (e.button === 1) { e.preventDefault(); this.pressKey(AKEY.HOME); } });
     c.addEventListener('wheel', e => {
-      if (!this.vw || this.harmony) return;   // 鸿蒙不支持滚轮
+      if (!this.vw) return;
       e.preventDefault();
       const k = e.deltaMode === 1 ? 1 / 3 : 1 / 100, cl = v => Math.max(-16, Math.min(16, v));
       this.send({ t: 'scroll', ...this.pos(e), hs: cl(-e.deltaX * k), vs: cl(-e.deltaY * k) });
@@ -1198,7 +1198,7 @@ class Viewer {
     const down = (e) => {
       if (e.isComposing || e.keyCode === 229) return;   // 输入法正在组词
       if (runHotkey(e, this)) return true;   // 设置里的快捷键
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); if (!this.harmony) this.paste(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); this.paste(); return; }
       if (e.key === 'Escape' && !document.fullscreenElement) { e.preventDefault(); this.pressKey(AKEY.BACK); return; }
       if (e.ctrlKey && /^[a-z]$/i.test(e.key)) { e.preventDefault(); this.pressKey(29 + e.key.toLowerCase().charCodeAt(0) - 97, 0x3000); return; }
       const code = KEYMAP[e.key];

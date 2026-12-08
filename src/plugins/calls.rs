@@ -320,7 +320,7 @@ async fn handle(app: &Arc<AppState>, ph: &Arc<Plugin>, m: &str, p: &Value) -> Re
             need(ph, "device.connect")?;
             let addr = arg_str(p, "addr").unwrap_or_default().to_string();
             let r = match m {
-                "adb.connect" => wireless::connect(app, wireless::ConnectReq { addr: addr.clone() }).await?["serial"].clone(),
+                "adb.connect" => wireless::connect(app, wireless::ConnectReq { addr: addr.clone(), kind: String::new() }).await?["serial"].clone(),
                 "adb.pair" => {
                     let code = arg_str(p, "code").unwrap_or_default().to_string();
                     let connect = arg_str(p, "connect").unwrap_or_default().to_string();
@@ -745,14 +745,20 @@ fn audit_json(m: &str, id: &str, q: &Value) -> Option<Value> {
 /// 本机的插件 call 与 B 上的 devop 都调用它。
 pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> Result<DevOut, String> {
     let adb_path = &app.cfg.adb;
+    let harmony = crate::is_harmony(app, s).await;
     let out = match m {
         "prop" => {
             let name = arg_str(p, "name").ok_or_else(|| tr!("缺少 name", "Missing name"))?;
             if !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
                 return Err(tr!("属性名不合法", "Invalid property name"));
             }
-            let cmd = format!("getprop {name}");
-            let o = adb::run_timeout(adb_path, &["-s", s, "shell", &cmd], Duration::from_secs(20)).await?;
+            let o = if harmony {
+                let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+                crate::hdc::shell(&hdc_path, s, &format!("param get {name}"), Duration::from_secs(20)).await?
+            } else {
+                let cmd = format!("getprop {name}");
+                adb::run_timeout(adb_path, &["-s", s, "shell", &cmd], Duration::from_secs(20)).await?
+            };
             DevOut::Json(json!(o.trim_end()))
         }
         "shell" => {
@@ -765,7 +771,12 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
             let from = arg_str(p, "local").ok_or_else(|| tr!("缺少 local", "Missing local"))?.to_string();
             let to = arg_str(p, "remote").ok_or_else(|| tr!("缺少 remote", "Missing remote"))?.to_string();
             not_option(&to)?;
-            adb::run_timeout(adb_path, &["-s", s, "push", &from, &to], Duration::from_secs(1800)).await?;
+            if harmony {
+                let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+                crate::hdc::file_send(&hdc_path, s, &from, &to, Duration::from_secs(1800)).await?;
+            } else {
+                adb::run_timeout(adb_path, &["-s", s, "push", &from, &to], Duration::from_secs(1800)).await?;
+            }
             DevOut::Json(json!(true))
         }
         "pull" => {
@@ -774,7 +785,12 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
             match arg_str(p, "local") {
                 // 本机路径已经检查过，直接拉到目的地
                 Some(to) => {
-                    adb::run_timeout(adb_path, &["-s", s, "pull", &from, to], Duration::from_secs(1800)).await?;
+                    if harmony {
+                        let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+                        crate::hdc::file_recv(&hdc_path, s, &from, to, Duration::from_secs(1800)).await?;
+                    } else {
+                        adb::run_timeout(adb_path, &["-s", s, "pull", &from, to], Duration::from_secs(1800)).await?;
+                    }
                     DevOut::Json(json!(true))
                 }
                 // 没有本机路径：拉到临时文件后读成字节（devop 用）
@@ -783,7 +799,12 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
                     let _ = tokio::fs::create_dir_all(&dir).await;
                     let tmp = dir.join(format!("pull-{:08x}", util::random_scid()));
                     let tmp_s = tmp.to_string_lossy().to_string();
-                    let r = adb::run_timeout(adb_path, &["-s", s, "pull", &from, &tmp_s], Duration::from_secs(1800)).await;
+                    let r = if harmony {
+                        let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+                        crate::hdc::file_recv(&hdc_path, s, &from, &tmp_s, Duration::from_secs(1800)).await.map(|_| String::new())
+                    } else {
+                        adb::run_timeout(adb_path, &["-s", s, "pull", &from, &tmp_s], Duration::from_secs(1800)).await
+                    };
                     let data = tokio::fs::read(&tmp).await;
                     let _ = tokio::fs::remove_file(&tmp).await;
                     r?;
@@ -793,12 +814,17 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
         }
         "install" => {
             let path = arg_str(p, "path").ok_or_else(|| tr!("缺少 path", "Missing path"))?;
-            if crate::is_harmony(app, s).await {
-                // 鸿蒙设备：经手机上的安卓应用兼容容器安装，认不出新装的包名
+            if harmony {
                 let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                // MCP 和插件发起的安装要遵守 AI 暂停
-                crate::harmony::install::install(app, None, s, crate::harmony::install::Apk::Local(std::path::Path::new(path)), &name, crate::harmony::install::By::Agent).await?;
-                DevOut::Json(json!({"ok": true, "package": null, "via": "container"}))
+                if crate::harmony::install::is_hap_name(&name) {
+                    crate::harmony::install::install_hap(s, std::path::Path::new(path), &name).await?;
+                    DevOut::Json(json!({"ok": true, "package": null, "via": "hdc"}))
+                } else {
+                    // 鸿蒙设备：经手机上的安卓应用兼容容器安装，认不出新装的包名
+                    // MCP 和插件发起的安装要遵守 AI 暂停
+                    crate::harmony::install::install(app, None, s, crate::harmony::install::Apk::Local(std::path::Path::new(path)), &name, crate::harmony::install::By::Agent).await?;
+                    DevOut::Json(json!({"ok": true, "package": null, "via": "container"}))
+                }
             } else {
                 let pkg = install_apk(app, path, s, p).await?;
                 DevOut::Json(json!({"ok": true, "package": pkg}))
@@ -806,10 +832,18 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
         }
         "uninstall" => {
             let pkg = pkg_arg(p)?;
-            adb::run_timeout(adb_path, &["-s", s, "uninstall", &pkg], Duration::from_secs(120)).await.map_err(|e| {
-                let pkg = pkg.clone();
-                tr!("卸载 {pkg} 失败：{e}", "Failed to uninstall {pkg}: {e}")
-            })?;
+            if harmony {
+                let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+                crate::hdc::run_timeout(&hdc_path, &["-t", s, "uninstall", &pkg], Duration::from_secs(120)).await.map_err(|e| {
+                    let pkg = pkg.clone();
+                    tr!("卸载 {pkg} 失败：{e}", "Failed to uninstall {pkg}: {e}")
+                })?;
+            } else {
+                adb::run_timeout(adb_path, &["-s", s, "uninstall", &pkg], Duration::from_secs(120)).await.map_err(|e| {
+                    let pkg = pkg.clone();
+                    tr!("卸载 {pkg} 失败：{e}", "Failed to uninstall {pkg}: {e}")
+                })?;
+            }
             DevOut::Json(json!(true))
         }
         "apps" => {
@@ -843,13 +877,21 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
             exec_input(app, s, p).await?;
             DevOut::Json(json!(true))
         }
-        "screenshot" => DevOut::Bytes(adb::run_bytes(adb_path, &["-s", s, "exec-out", "screencap", "-p"], Duration::from_secs(30)).await?),
+        "screenshot" => DevOut::Bytes(agent::screencap_png(app, s).await?),
         "forward" => {
             let remote = arg_str(p, "remote").ok_or_else(|| tr!("缺少 remote", "Missing remote"))?.to_string();
             let reverse = p.get("reverse").and_then(|v| v.as_bool()).unwrap_or(false);
             let local = port_of(p.get("local"));
-            let local = if local == 0 && reverse { free_port() } else { local };
-            let port = if reverse {
+            let local = if local == 0 && (reverse || harmony) { free_port() } else { local };
+            let port = if harmony {
+                let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+                if reverse {
+                    crate::hdc::run_timeout(&hdc_path, &["-t", s, "rport", &remote, &format!("tcp:{local}")], Duration::from_secs(30)).await?;
+                } else {
+                    crate::hdc::fport_add(&hdc_path, s, local, &remote).await?;
+                }
+                local
+            } else if reverse {
                 adb::run_timeout(adb_path, &["-s", s, "reverse", &remote, &format!("tcp:{local}")], Duration::from_secs(30)).await?;
                 local
             } else {
@@ -861,13 +903,29 @@ pub(crate) async fn exec_local(app: &AppState, m: &str, p: &Value, s: &str) -> R
         "unforward" => {
             let reverse = p.get("reverse").and_then(|v| v.as_bool()).unwrap_or(false);
             let local = port_of(p.get("local"));
-            let args: Vec<String> = if local == 0 {
-                vec!["-s".into(), s.into(), if reverse { "reverse" } else { "forward" }.into(), "--remove-all".into()]
+            if harmony {
+                let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+                let list = crate::hdc::run(&hdc_path, &["-t", s, "fport", "ls"]).await.unwrap_or_default();
+                let want = format!("tcp:{local}");
+                for line in list.lines() {
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    if tokens.len() >= 3 {
+                        let (a, b) = (tokens[1], tokens[2]);
+                        let matched = local == 0 || (reverse && b == want) || (!reverse && a == want);
+                        if matched {
+                            let _ = crate::hdc::run_timeout(&hdc_path, &["-t", s, "fport", "rm", a, b], Duration::from_secs(10)).await;
+                        }
+                    }
+                }
             } else {
-                vec!["-s".into(), s.into(), if reverse { "reverse" } else { "forward" }.into(), "--remove".into(), format!("tcp:{local}")]
-            };
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            adb::run_timeout(adb_path, &refs, Duration::from_secs(30)).await?;
+                let args: Vec<String> = if local == 0 {
+                    vec!["-s".into(), s.into(), if reverse { "reverse" } else { "forward" }.into(), "--remove-all".into()]
+                } else {
+                    vec!["-s".into(), s.into(), if reverse { "reverse" } else { "forward" }.into(), "--remove".into(), format!("tcp:{local}")]
+                };
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                adb::run_timeout(adb_path, &refs, Duration::from_secs(30)).await?;
+            }
             DevOut::Json(json!(true))
         }
         "logcat" => {
@@ -1082,6 +1140,7 @@ async fn exec_input(app: &AppState, s: &str, p: &Value) -> Result<(), String> {
         None
     };
 
+    let harmony = crate::is_harmony(app, s).await;
     match kind {
         "touch" => Err(tr!(
             "touch 需要设备正在投屏；未投屏时请用 tap / swipe，或转发 device.action 事件",
@@ -1089,20 +1148,29 @@ async fn exec_input(app: &AppState, s: &str, p: &Value) -> Result<(), String> {
         )),
         "tap" => {
             let (x, y) = scale_pt(num("x"), num("y"), screen);
-            shell_out(app, s, &format!("input tap {x} {y}"), Duration::from_secs(20)).await?;
+            let cmd = if harmony { format!("uitest uiInput click {x} {y}") } else { format!("input tap {x} {y}") };
+            shell_out(app, s, &cmd, Duration::from_secs(20)).await?;
             Ok(())
         }
         "longpress" => {
             let (x, y) = scale_pt(num("x"), num("y"), screen);
             let ms = p.get("duration").and_then(Value::as_u64).unwrap_or(800).clamp(60, 10_000);
-            shell_out(app, s, &format!("input swipe {x} {y} {x} {y} {ms}"), Duration::from_secs(30)).await?;
+            let cmd = if harmony { format!("uitest uiInput longClick {x} {y}") } else { format!("input swipe {x} {y} {x} {y} {ms}") };
+            shell_out(app, s, &cmd, Duration::from_secs(30)).await?;
             Ok(())
         }
         "swipe" => {
             let (x1, y1) = scale_pt(num("x"), num("y"), screen);
             let (x2, y2) = scale_pt(num("x2"), num("y2"), screen);
             let ms = p.get("duration").and_then(Value::as_u64).unwrap_or(300).clamp(20, 10_000);
-            shell_out(app, s, &format!("input swipe {x1} {y1} {x2} {y2} {ms}"), Duration::from_secs(30)).await?;
+            let cmd = if harmony {
+                let dist = ((x2 - x1) as f64).hypot((y2 - y1) as f64).max(1.0);
+                let speed = ((dist / (ms as f64 / 1000.0)).round() as u32).clamp(200, 15000);
+                format!("uitest uiInput swipe {x1} {y1} {x2} {y2} {speed}")
+            } else {
+                format!("input swipe {x1} {y1} {x2} {y2} {ms}")
+            };
+            shell_out(app, s, &cmd, Duration::from_secs(30)).await?;
             Ok(())
         }
         "scroll" => {
@@ -1110,7 +1178,12 @@ async fn exec_input(app: &AppState, s: &str, p: &Value) -> Result<(), String> {
             let dx = (num("hs") * 120.0).round() as i64;
             let dy = (num("vs") * 120.0).round() as i64;
             if dx != 0 || dy != 0 {
-                shell_out(app, s, &format!("input swipe {x} {y} {} {} 120", (x + dx).max(0), (y + dy).max(0)), Duration::from_secs(20)).await?;
+                let cmd = if harmony {
+                    format!("uitest uiInput swipe {x} {y} {} {} 1200", (x + dx).max(0), (y + dy).max(0))
+                } else {
+                    format!("input swipe {x} {y} {} {} 120", (x + dx).max(0), (y + dy).max(0))
+                };
+                shell_out(app, s, &cmd, Duration::from_secs(20)).await?;
             }
             Ok(())
         }
@@ -1119,6 +1192,22 @@ async fn exec_input(app: &AppState, s: &str, p: &Value) -> Result<(), String> {
                 return Ok(());
             }
             let key = arg_str(p, "key").unwrap_or("").to_ascii_lowercase();
+            if harmony {
+                match key.as_str() {
+                    "select_all" => { shell_out(app, s, "uinput -K -d 2072 -d 2017 -u 2017 -u 2072", Duration::from_secs(20)).await?; }
+                    "wakeup" => { shell_out(app, s, "power-shell wakeup", Duration::from_secs(20)).await?; }
+                    "sleep" => { shell_out(app, s, "power-shell suspend", Duration::from_secs(20)).await?; }
+                    _ => {
+                        let code = p.get("code").and_then(Value::as_u64).map(|c| c as u32).or_else(|| (!key.is_empty()).then(|| agent::key_code(&key)).flatten());
+                        let Some(code) = code else {
+                            return Err(if key.is_empty() { tr!("缺少 key", "Missing key") } else { tr!("未知按键 {key}", "Unknown key {key}") });
+                        };
+                        let oh = crate::harmony::input::key_code(code).ok_or_else(|| tr!("鸿蒙设备不支持按键 {code}", "HarmonyOS devices do not support key {code}"))?;
+                        shell_out(app, s, &format!("uinput -K -d {oh} -i 60 -u {oh}"), Duration::from_secs(20)).await?;
+                    }
+                }
+                return Ok(());
+            }
             if key == "select_all" {
                 shell_out(app, s, "input keycombination 113 29 2>/dev/null || input keyevent --longpress 29", Duration::from_secs(20)).await?;
             } else if let Some(code) = p.get("code").and_then(Value::as_u64).map(|c| c as u32).or_else(|| (!key.is_empty()).then(|| agent::key_code(&key)).flatten()) {
@@ -1132,7 +1221,8 @@ async fn exec_input(app: &AppState, s: &str, p: &Value) -> Result<(), String> {
         }
         "back" => {
             if p.get("action").and_then(Value::as_u64).unwrap_or(0) == 0 {
-                shell_out(app, s, "input keyevent 4", Duration::from_secs(20)).await?;
+                let cmd = if harmony { "uinput -K -d 2 -i 60 -u 2" } else { "input keyevent 4" };
+                shell_out(app, s, cmd, Duration::from_secs(20)).await?;
             }
             Ok(())
         }
@@ -1145,8 +1235,12 @@ async fn exec_input(app: &AppState, s: &str, p: &Value) -> Result<(), String> {
         }
         "power" => {
             let on = p.get("on").and_then(Value::as_bool).unwrap_or(true);
-            let code = if on { 224 } else { 223 };
-            shell_out(app, s, &format!("input keyevent {code}"), Duration::from_secs(20)).await?;
+            let cmd = if harmony {
+                if on { "power-shell wakeup".to_string() } else { "power-shell suspend".to_string() }
+            } else {
+                format!("input keyevent {}", if on { 224 } else { 223 })
+            };
+            shell_out(app, s, &cmd, Duration::from_secs(20)).await?;
             Ok(())
         }
         "cmd" => agent::device_cmd(app, s, arg_str(p, "name").unwrap_or("")).await,
@@ -1297,21 +1391,39 @@ async fn watch_loop(app: Arc<AppState>, ph: Arc<Plugin>, sub: u64, id: String, p
     app.plugins.remove_watch(sub);
 }
 
-/// 本机设备：直接跑 adb logcat
+/// 本机设备：安卓跑 adb logcat，鸿蒙跑 hdc shell hilog
 async fn local_watch(app: Arc<AppState>, ph: Arc<Plugin>, sub: u64, serial: String, p: &Value, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let harmony = crate::is_harmony(&app, &serial).await;
     let package = arg_str(p, "package").filter(|pkg| logcat::valid_pkg(pkg) && !pkg.contains(':')).map(String::from);
     let pids: Vec<String> = match &package {
-        Some(pkg) => adb::run(&app.cfg.adb, &["-s", &serial, "shell", &format!("pidof {pkg}")])
-            .await
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(String::from)
-            .collect(),
+        Some(pkg) => {
+            let out = if harmony {
+                match crate::hdc::path() {
+                    Some(hdc_path) => crate::hdc::shell(&hdc_path, &serial, &format!("pidof {pkg}"), Duration::from_secs(10)).await.unwrap_or_default(),
+                    None => String::new(),
+                }
+            } else {
+                adb::run(&app.cfg.adb, &["-s", &serial, "shell", &format!("pidof {pkg}")]).await.unwrap_or_default()
+            };
+            out.split_whitespace().map(String::from).collect()
+        }
         None => Vec::new(),
     };
     let filter = LineFilter::from(p, pids);
-    let mut child = match adb::command(&app.cfg.adb)
-        .args(["-s", &serial, "logcat", "-v", "threadtime"])
+    let mut cmd = if harmony {
+        let Some(hdc_path) = crate::hdc::path() else {
+            app.plugins.console(&ph, "error", &tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"), None);
+            return;
+        };
+        let mut c = crate::hdc::command(&hdc_path);
+        c.args(["-t", &serial, "shell", "hilog"]);
+        c
+    } else {
+        let mut c = adb::command(&app.cfg.adb);
+        c.args(["-s", &serial, "logcat", "-v", "threadtime"]);
+        c
+    };
+    let mut child = match cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -1319,7 +1431,7 @@ async fn local_watch(app: Arc<AppState>, ph: Arc<Plugin>, sub: u64, serial: Stri
     {
         Ok(c) => c,
         Err(e) => {
-            app.plugins.console(&ph, "error", &tr!("无法启动 adb logcat：{e}", "Cannot start adb logcat: {e}"), None);
+            app.plugins.console(&ph, "error", &tr!("无法启动设备日志：{e}", "Cannot start device logs: {e}"), None);
             return;
         }
     };
@@ -1540,7 +1652,17 @@ fn free_port() -> u16 {
 
 /// 执行设备端 shell，返回 (stdout+stderr, 退出码)
 async fn shell_out(app: &AppState, serial: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
-    let fut = adb::command(&app.cfg.adb).args(["-s", serial, "shell", cmd]).kill_on_drop(true).output();
+    let mut command = if crate::is_harmony(app, serial).await {
+        let hdc_path = crate::hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        let mut c = crate::hdc::command(&hdc_path);
+        c.args(["-t", serial, "shell", cmd]);
+        c
+    } else {
+        let mut c = adb::command(&app.cfg.adb);
+        c.args(["-s", serial, "shell", cmd]);
+        c
+    };
+    let fut = command.kill_on_drop(true).output();
     match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(o)) => {
             let mut out = String::from_utf8_lossy(&o.stdout).into_owned();

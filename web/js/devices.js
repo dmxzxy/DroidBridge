@@ -9,9 +9,18 @@ const viewers = new Map();
 const STATE_TEXT = { unauthorized: t('未授权'), offline: t('离线'), recovery: 'Recovery', sideload: 'Sideload', bootloader: 'Bootloader' };
 const STATE_HINT = { unauthorized: t('请在手机上点击“允许 USB 调试”'), offline: t('设备离线，请重新插拔数据线') };
 let sideQuery = '';
+let sideView = pref.get('side_view', 'devices') === 'hosts' ? 'hosts' : 'devices';
 const SIDE_W = 252;
 /** 设备总数达到这个数量才显示侧栏搜索框 */
 const SIDE_SEARCH_MIN = 8;
+
+function setSideView(v) {
+  const next = v === 'hosts' ? 'hosts' : 'devices';
+  if (next === sideView) return;
+  sideView = next;
+  pref.set('side_view', sideView);
+  renderSide();
+}
 
 function devAlias(serial) {
   return (pref.get('alias_' + serial, '') || '').trim();
@@ -253,11 +262,12 @@ async function retryLink(hst) {
 /** 远程电脑的错误是否表示“未授权本机 / 令牌错误 / 只允许本机” */
 const needsAuth = (msg, code) => code ? AUTH_ERROR_CODES.has(code) : /授权|令牌|token|authoriz/i.test(msg || '');
 
-/** 设备行悬停提示：备注 + 型号 + 连接方式 + 序列号 */
-function devTip(d) {
+/** 设备行悬停提示：备注 + 型号 +（远程电脑）+ 连接方式 + 序列号 */
+function devTip(d, hst) {
   const alias = devAlias(d.serial);
   const head = alias ? `${alias} (${d.model || d.serial})` : (d.model || d.serial);
-  const lines = [head, (d.wireless ? t('无线') : 'USB') + ' · ' + [d.serial, ...(d.also || [])].join(' · ')];
+  const meta = [hst && hst.remote ? hst.name : null, d.wireless ? t('无线') : 'USB', [d.serial, ...(d.also || [])].join(' · ')].filter(Boolean).join(' · ');
+  const lines = [head, meta];
   if (d.state !== 'device') lines.push(STATE_HINT[d.state] || (t('设备状态：') + d.state));
   return lines.join('\n');
 }
@@ -270,7 +280,26 @@ function shortSerial(s) {
 
 function devMatches(hst, d) {
   if (!sideQuery) return true;
-  return [devAliasOf(d), d.model, d.serial].filter(Boolean).join(' ').toLowerCase().includes(sideQuery);
+  return [devAliasOf(d), d.model, d.serial, hst && hst.remote ? hst.name : null].filter(Boolean).join(' ').toLowerCase().includes(sideQuery);
+}
+
+function devRow(hst, d, modelCnt, showHostTag) {
+  const ready = d.state === 'device';
+  const open = [...viewers.values()].some(v => v.host.id === hst.id && v.dev.serial === d.serial);
+  const alias = devAliasOf(d);
+  const tagText = !alias && d.model && modelCnt.get(d.model) > 1 ? shortSerial(d.serial) : null;
+  return ctxMenu(h('div', {
+    class: 'dev' + (open ? ' open' : '') + (ready ? '' : ' na'), title: devTip(d, hst), 'data-serial': d.serial,
+    onclick: () => ready ? openViewer(hst, d) : toast(STATE_HINT[d.state] || (t('设备状态：') + d.state)),
+  }, h('span', { class: 'dot ' + (ready ? 'ok' : 'warn') }),
+    h('div', { class: 't' }, h('b', {}, alias || d.model || d.serial)),
+    d.wireless ? h('span', { class: 'wl', html: svg('wifi') }) : null,
+    d.kind === 'harmony' ? h('span', { class: 'meta-tag' }, t('鸿蒙')) : null,
+    tagText ? h('span', { class: 'meta-tag' }, tagText) : null,
+    showHostTag && hst.remote ? h('span', { class: 'meta-tag host-tag', title: hst.name }, hst.name) : null,
+    ...pluginBadges(hst, d),
+    ready ? null : h('span', { class: 'st' }, STATE_TEXT[d.state] || d.state),
+    ready ? ib('more', t('更多'), e => { e.stopPropagation(); deviceMenu(e.currentTarget, hst, d); }) : null), () => deviceItems(hst, d));
 }
 
 function devRows(hst, emptyEl) {
@@ -296,23 +325,36 @@ function devRows(hst, emptyEl) {
   const list = [...hst.devices]
     .filter(d => devMatches(hst, d))
     .sort((a, b) => (a.state !== 'device') - (b.state !== 'device'));
-  return list.map(d => {
-    const ready = d.state === 'device';
-    const open = [...viewers.values()].some(v => v.host.id === hst.id && v.dev.serial === d.serial);
-    const alias = devAliasOf(d);
-    const tagText = !alias && d.model && modelCnt.get(d.model) > 1 ? shortSerial(d.serial) : null;
-    return ctxMenu(h('div', {
-      class: 'dev' + (open ? ' open' : '') + (ready ? '' : ' na'), title: devTip(d), 'data-serial': d.serial,
-      onclick: () => ready ? openViewer(hst, d) : toast(STATE_HINT[d.state] || (t('设备状态：') + d.state)),
-    }, h('span', { class: 'dot ' + (ready ? 'ok' : 'warn') }),
-      h('div', { class: 't' }, h('b', {}, alias || d.model || d.serial)),
-      d.wireless ? h('span', { class: 'wl', html: svg('wifi') }) : null,
-      d.kind === 'harmony' ? h('span', { class: 'meta-tag' }, t('鸿蒙')) : null,
-      tagText ? h('span', { class: 'meta-tag' }, tagText) : null,
-      ...pluginBadges(hst, d),
-      ready ? null : h('span', { class: 'st' }, STATE_TEXT[d.state] || d.state),
-      ready ? ib('more', t('更多'), e => { e.stopPropagation(); deviceMenu(e.currentTarget, hst, d); }) : null), () => deviceItems(hst, d));
-  });
+  return list.map(d => devRow(hst, d, modelCnt, false));
+}
+
+/** 纯设备平铺模式：把本机和所有远程电脑的设备平铺在一起，远程设备带电脑名小标签 */
+function flatDevRows(local, remotes) {
+  const ordered = [local, ...remotes].filter(Boolean);
+  const all = [];
+  for (const hst of ordered) {
+    if (hst.error) continue;
+    for (const d of (hst.devices || [])) all.push({ hst, d });
+  }
+  const errRemotes = remotes.filter(r => r.error);
+  const errHint = errRemotes.length
+    ? h('div', { class: 'empty' }, t('{0} 台远程电脑无法连接 · ', errRemotes.length),
+      h('button', { class: 'linkbtn', type: 'button', onclick: () => setSideView('hosts') }, t('查看')))
+    : null;
+  if (!all.length) {
+    if (ordered.some(x => !x.loaded)) return [h('div', { class: 'empty' }, t('正在读取…'))];
+    const empty = h('div', { class: 'empty' }, t('未检测到设备 · '), h('a', { href: '#', onclick: e => { e.preventDefault(); helpDialog(); } }, t('如何连接')));
+    return errHint ? [empty, errHint] : [empty];
+  }
+  const modelCnt = new Map();
+  for (const { d } of all) if (d.model) modelCnt.set(d.model, (modelCnt.get(d.model) || 0) + 1);
+  const list = all
+    .filter(({ hst, d }) => devMatches(hst, d))
+    .sort((a, b) => (a.d.state !== 'device') - (b.d.state !== 'device'));
+  if (!list.length) return [h('div', { class: 'empty' }, t('没有匹配的设备'))];
+  const rows = list.map(({ hst, d }) => devRow(hst, d, modelCnt, true));
+  if (errHint) rows.push(errHint);
+  return rows;
 }
 
 /** 设备菜单项：不打开投屏也能管理应用和文件 */
@@ -324,8 +366,7 @@ function deviceItems(hst, dev) {
       ? { icon: 'x', label: t('关闭投屏'), fn: () => open.close() }
       : { icon: 'phone', label: t('开始投屏'), fn: () => openViewer(hst, dev) }) : null,
     ready ? '-' : null,
-    // 应用管理只支持安卓
-    ready && dev.kind !== 'harmony' ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
+    ready ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
     ready ? { icon: 'folder', label: t('文件管理…'), fn: () => open ? open.toggleFiles(true) : filesDialog(hst, dev) } : null,
     ready ? '-' : null,
     ...pluginMenuItems(hst, 'device', { serial: dev.serial }),
@@ -344,15 +385,49 @@ function deviceMenu(anchor, hst, dev) {
 }
 
 let sideHTML = '';
+let sideBarSig = '';
+/** 侧栏顶部工具条：计数 +（平铺模式下本机无线连接）+ 视图切换（纯设备 / 按电脑分组） */
+function renderSideBar(local, remotes) {
+  const bar = $('#sideBar');
+  if (!bar) return;
+  const flat = sideView === 'devices';
+  const total = [...hosts.values()].reduce((n, x) => n + (x.devices || []).length, 0);
+  const viewing = viewers.size;
+  const hostCount = (local ? 1 : 0) + remotes.length;
+  const ppl = flat && local && !local.error ? presenceOthers(local) : [];
+  const hasWifi = flat && local && !local.error;
+  const sig = [sideView, total, viewing, hostCount, hasWifi, ppl.map(p => p.key + ':' + (p.views || []).length).join(','), LANG].join('|');
+  if (sig === sideBarSig) return;
+  sideBarSig = sig;
+
+  const badge = flat
+    ? (total ? h('span', { class: 'cnt' + (viewing ? ' on' : ''), title: t('{0} 台设备', total) + (viewing ? ' · ' + t('{0} 台投屏中', viewing) : '') }, String(total)) : null)
+    : (hostCount ? h('span', { class: 'cnt' }, String(hostCount)) : null);
+  const pplEl = flat && local && !local.error ? presenceBadge(local) : null;
+  const seg = h('div', { class: 'stage-seg' },
+    ib('phone', t('仅显示设备'), () => setSideView('devices'), flat ? 'on' : ''),
+    ib('monitor', t('按电脑分组'), () => setSideView('hosts'), !flat ? 'on' : ''));
+  bar.replaceChildren(...[
+    h('div', { class: 'side-title' }, h('span', {}, flat ? t('设备') : t('电脑')), badge, pplEl),
+    hasWifi ? ib('wifi', t('无线连接设备'), () => wirelessDialog(local)) : null,
+    seg,
+  ].filter(Boolean));
+}
+
 function renderSide() {
   // 有展开的菜单时先不刷新（菜单可能挂在设备行上，刷新会让它指向旧元素），关闭菜单后再补上
   if (openMenu) { renderPending = true; return; }
   renderPending = false;
   const local = hosts.get('local');
   const remotes = [...hosts.values()].filter(x => x.remote);
+  renderSideBar(local, remotes);
   const out = [];
-  if (local) out.push(hostGroup(local, h('div', { class: 'empty' }, t('未检测到设备 · '), h('a', { href: '#', onclick: e => { e.preventDefault(); helpDialog(); } }, t('如何连接')))));
-  for (const r of remotes) out.push(hostGroup(r, h('div', { class: 'empty' }, t('没有设备'))));
+  if (sideView === 'devices') {
+    out.push(...flatDevRows(local, remotes));
+  } else {
+    if (local) out.push(hostGroup(local, h('div', { class: 'empty' }, t('未检测到设备 · '), h('a', { href: '#', onclick: e => { e.preventDefault(); helpDialog(); } }, t('如何连接')))));
+    for (const r of remotes) out.push(hostGroup(r, h('div', { class: 'empty' }, t('没有设备'))));
+  }
   // 内容没变就不重建：定时刷新不再打断悬停、点击和展开状态
   const box = h('div');
   box.replaceChildren(...out);
@@ -404,14 +479,18 @@ function hostGroup(hst, emptyEl) {
   return h('div', { class: 'grp' + (folded ? ' folded' : '') }, head, folded ? null : devRows(hst, emptyEl));
 }
 
-/** 侧栏底部：添加远程电脑。局域网里发现的电脑放在添加窗口里，这里只提示数量 */
+/** 侧栏底部：仅在按电脑分组模式下显示“添加远程电脑” */
 function renderSideFoot() {
   const foot = $('#sideFoot');
   if (!foot) return;
-  const n = FOUND.length;
-  foot.replaceChildren(h('button', { class: 'add-peer', type: 'button', onclick: () => peerDialog() },
-    h('span', { html: svg('plus') }).firstChild, h('span', { class: 't' }, t('添加远程电脑')),
-    n ? h('span', { class: 'found-n', title: t('在局域网中发现 {0} 台电脑', n) }, t('发现 {0} 台', n)) : null));
+  if (sideView === 'devices') {
+    foot.replaceChildren();
+  } else {
+    const n = FOUND.length;
+    foot.replaceChildren(h('button', { class: 'add-peer', type: 'button', onclick: () => peerDialog() },
+      h('span', { html: svg('plus') }).firstChild, h('span', { class: 't' }, t('添加远程电脑')),
+      n ? h('span', { class: 'found-n', title: t('在局域网中发现 {0} 台电脑', n) }, t('发现 {0} 台', n)) : null));
+  }
   // 插件：状态栏项 + “工具”菜单入口
   if (typeof pluginRenderSideFoot === 'function') pluginRenderSideFoot(foot);
 }

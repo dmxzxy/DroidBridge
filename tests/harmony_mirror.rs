@@ -638,7 +638,7 @@ async fn harmony_mirror_end_to_end() {
     wait_for("文字写入 hdc 日志", || hdc_log(&log).iter().any(|l| l.ends_with("uinput -K -t 'it'\\''s'"))).await;
 
     // 鸿蒙不支持的操作：告诉观看者，不发给设备
-    send(&mut a, json!({"t":"cmd","name":"notif"})).await;
+    send(&mut a, json!({"t":"cmd","name":"rotate"})).await;
     let got = recv_all_until(&mut a, "不支持的提示", |msgs| msgs.iter().any(|m| is_type(m, "log"))).await;
     let note = got.iter().find_map(|m| json_of(m).filter(|v| v["type"] == "log")).unwrap();
     assert!(either(note["msg"].as_str().unwrap(), "不支持", "not support"), "{note}");

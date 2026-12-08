@@ -67,8 +67,8 @@ fn tools() -> Value {
         t("launch_app", "Launch an app by package name (opens its launcher activity).", json!({"package": {"type": "string"}}), &["package"], false),
         t("stop_app", "Force-stop an app by package name.", json!({"package": {"type": "string"}}), &["package"], false),
         t("clear_app_data", "Clear all data and cache of an app (like a fresh install). Cannot be undone.", json!({"package": {"type": "string"}}), &["package"], false),
-        t("install_apk", "Install an APK file from this computer onto the device. Replaces an existing install, keeping its data. On a HarmonyOS device the phone must have an Android app compatibility app (such as 卓易通 / ZhuoyiTong), with its screen on and unlocked.", json!({
-            "path": {"type": "string", "description": "Absolute path of the .apk on this computer"},
+        t("install_apk", "Install an APK (or .hap/.hsp on HarmonyOS) file from this computer onto the device. Replaces an existing install, keeping its data. On a HarmonyOS device, .hap/.hsp installs directly via hdc; .apk requires an Android app compatibility app (such as 卓易通 / ZhuoyiTong) with the screen on and unlocked.", json!({
+            "path": {"type": "string", "description": "Absolute path of the .apk / .hap / .hsp on this computer"},
             "grant": {"type": "boolean", "description": "Grant all runtime permissions"},
             "downgrade": {"type": "boolean", "description": "Allow installing an older version"}
         }), &["path"], false),

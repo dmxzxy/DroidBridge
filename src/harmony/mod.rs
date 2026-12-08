@@ -9,7 +9,7 @@ pub(crate) mod files;
 pub(crate) mod apk;
 pub(crate) mod install;
 mod grpc;
-mod input;
+pub(crate) mod input;
 mod sps;
 
 use crate::hdc;

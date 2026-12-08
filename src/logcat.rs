@@ -1134,7 +1134,7 @@ async fn foreground(tool: &Tool, serial: &str) -> Option<String> {
 }
 
 /// 鸿蒙的任务列表（`aa dump -a`）：状态为 FOREGROUND 的那个应用
-fn foreground_harmony(out: &str) -> Option<String> {
+pub(crate) fn foreground_harmony(out: &str) -> Option<String> {
     let mut bundle = None;
     for line in out.lines() {
         if let Some(b) = line.trim().strip_prefix("bundle name [") {

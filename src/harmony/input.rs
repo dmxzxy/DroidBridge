@@ -27,17 +27,24 @@ pub(crate) enum Touch {
 /// 这条指令这台鸿蒙设备能否执行；不能时返回给界面的原因
 pub(crate) fn validate(ctl: &control::Ctl) -> Result<(), String> {
     match ctl {
-        control::Ctl::Touch { .. } | control::Ctl::Back { .. } | control::Ctl::Text { .. } => Ok(()),
+        control::Ctl::Touch { .. }
+        | control::Ctl::Back { .. }
+        | control::Ctl::Text { .. }
+        | control::Ctl::Scroll { .. }
+        | control::Ctl::Power { .. }
+        | control::Ctl::StartApp { .. } => Ok(()),
+        control::Ctl::Clipboard { paste: true, .. } => Ok(()),
+        control::Ctl::Cmd { name } if matches!(name.as_str(), "notif" | "settings" | "collapse" | "reset_video") => Ok(()),
         control::Ctl::Key { code, .. } if key_code(*code).is_some() => Ok(()),
         _ => Err(tr!("鸿蒙设备不支持这个操作", "HarmonyOS devices do not support this action")),
     }
 }
 
 /// 安卓键码 → 鸿蒙键码（OpenHarmony 的 `oh_key_code.h`）；没有对应按键时为 None
-fn key_code(android: u32) -> Option<u32> {
+pub(crate) fn key_code(android: u32) -> Option<u32> {
     Some(match android {
-        3 => 1,     // 主页
-        4 => 2,     // 返回
+        3 => 1,     // 主页 (KEYCODE_HOME)
+        4 => 2,     // 返回 (KEYCODE_BACK)
         7..=16 => 2000 + android - 7, // 数字 0–9
         19 => 2012, // 方向上
         20 => 2013, // 方向下
@@ -47,13 +54,22 @@ fn key_code(android: u32) -> Option<u32> {
         24 => 16,   // 音量 +
         25 => 17,   // 音量 −
         26 => 18,   // 电源
+        27 => 19,   // 相机 (KEYCODE_CAMERA)
         29..=54 => 2017 + android - 29, // 字母 a–z
         61 => 2049, // Tab
         62 => 2050, // 空格
         66 => 2054, // 回车
         67 => 2055, // 退格
+        82 => 2067, // 菜单 (KEYCODE_MENU)
+        84 => 9,    // 搜索 (KEYCODE_SEARCH)
+        85 => 10,   // 播放/暂停 (KEYCODE_MEDIA_PLAY_PAUSE)
+        92 => 2068, // Page Up
+        93 => 2069, // Page Down
         111 => 2070, // Esc
         112 => 2071, // Delete
+        122 => 2081, // Move Home
+        123 => 2082, // Move End
+        164 => 22,   // 静音 (KEYCODE_VOLUME_MUTE)
         187 => 2720, // 最近任务
         _ => return None,
     })
@@ -94,6 +110,42 @@ pub(crate) fn apply(hdc: &Path, key: &str, ctl: &control::Ctl, touch: &mpsc::Sen
         }
         control::Ctl::Text { text } if !text.is_empty() => {
             spawn_shell(hdc, key, format!("uinput -K -t '{}'", text.replace('\'', "'\\''")));
+        }
+        control::Ctl::Clipboard { text, paste: true, .. } if !text.is_empty() => {
+            spawn_shell(hdc, key, format!("uinput -K -t '{}'", text.replace('\'', "'\\''")));
+        }
+        control::Ctl::Scroll { x, y, w, h, hs, vs } => {
+            let (sx, sy) = to_screen((*x, *y, *w, *h), screen);
+            let (sw, sh) = screen.map(|(a, b)| (a as i32, b as i32)).unwrap_or(((*w).max(1) as i32, (*h).max(1) as i32));
+            let dx = (*hs * 120.0).round() as i32;
+            let dy = (*vs * 120.0).round() as i32;
+            if dx != 0 || dy != 0 {
+                let ex = (sx + dx).clamp(0, sw.saturating_sub(1).max(0));
+                let ey = (sy + dy).clamp(0, sh.saturating_sub(1).max(0));
+                spawn_shell(hdc, key, format!("uitest uiInput swipe {sx} {sy} {ex} {ey} 1200"));
+            }
+        }
+        control::Ctl::Power { on } => {
+            let cmd = if *on { "power-shell wakeup" } else { "power-shell suspend" };
+            spawn_shell(hdc, key, cmd.to_string());
+        }
+        control::Ctl::Cmd { name } => match name.as_str() {
+            "notif" | "settings" => {
+                let (sw, sh) = screen.unwrap_or((1080, 2400));
+                let x = if name == "notif" { sw / 4 } else { sw * 3 / 4 };
+                let y2 = (sh / 2).max(400);
+                spawn_shell(hdc, key, format!("uitest uiInput swipe {x} 10 {x} {y2} 2500"));
+            }
+            "collapse" => {
+                spawn_shell(hdc, key, format!("uinput -K -d 2 -i {KEY_HOLD_MS} -u 2"));
+            }
+            _ => {}
+        },
+        control::Ctl::StartApp { name } => {
+            let pkg = name.trim();
+            if crate::logcat::valid_pkg(pkg) && !pkg.contains(':') {
+                spawn_shell(hdc, key, format!("aa start -b {pkg} -a EntryAbility"));
+            }
         }
         _ => {}
     }
@@ -188,9 +240,16 @@ mod tests {
     fn supported_controls() {
         assert!(validate(&control::Ctl::Touch { action: 0, id: -2, x: 1, y: 2, w: 3, h: 4, p: 1.0, buttons: 0 }).is_ok());
         assert!(validate(&control::Ctl::Key { action: 0, code: 4, repeat: 0, meta: 0 }).is_ok());
+        assert!(validate(&control::Ctl::Key { action: 0, code: 82, repeat: 0, meta: 0 }).is_ok());
         assert!(validate(&control::Ctl::Key { action: 0, code: 59, repeat: 0, meta: 0 }).is_err());
-        assert!(validate(&control::Ctl::Cmd { name: "notif".into() }).is_err());
-        assert!(validate(&control::Ctl::Scroll { x: 0, y: 0, w: 0, h: 0, hs: 0.0, vs: 1.0 }).is_err());
+        assert!(validate(&control::Ctl::Cmd { name: "notif".into() }).is_ok());
+        assert!(validate(&control::Ctl::Cmd { name: "settings".into() }).is_ok());
+        assert!(validate(&control::Ctl::Cmd { name: "collapse".into() }).is_ok());
+        assert!(validate(&control::Ctl::Cmd { name: "rotate".into() }).is_err());
+        assert!(validate(&control::Ctl::Scroll { x: 0, y: 0, w: 0, h: 0, hs: 0.0, vs: 1.0 }).is_ok());
+        assert!(validate(&control::Ctl::Clipboard { text: "hi".into(), paste: true, seq: 0 }).is_ok());
+        assert!(validate(&control::Ctl::Clipboard { text: "hi".into(), paste: false, seq: 0 }).is_err());
+        assert!(validate(&control::Ctl::Power { on: true }).is_ok());
     }
 
     #[test]

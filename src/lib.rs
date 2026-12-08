@@ -1738,6 +1738,7 @@ async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<acces
 
     let harmony = is_harmony(&st, &serial).await;
     let is_apk = name.to_ascii_lowercase().ends_with(".apk");
+    let is_hap = harmony && harmony::install::is_hap_name(&name);
     let job = match job {
         Some(id) if harmony && is_apk => match harmony::install::claim(id, &serial, caller(&ident).as_deref()) {
             Ok(job) => Some(job),
@@ -1748,7 +1749,14 @@ async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<acces
     };
     let dir = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&dir).await;
-    let tmp = TmpFile(dir.join(format!("{:08x}{}", util::random_scid(), if is_apk { ".apk" } else { ".bin" })));
+    let tmp_ext = if is_apk {
+        ".apk"
+    } else if is_hap {
+        if name.to_ascii_lowercase().ends_with(".hsp") { ".hsp" } else { ".hap" }
+    } else {
+        ".bin"
+    };
+    let tmp = TmpFile(dir.join(format!("{:08x}{tmp_ext}", util::random_scid())));
     match peers::save_body_to_file(body, &tmp.0, peers::PUSH_MAX).await {
         Ok(0) => return err(StatusCode::BAD_REQUEST, tr!("文件为空", "File is empty")),
         Ok(_) => {}
@@ -1758,6 +1766,9 @@ async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<acces
     let result = if harmony && is_apk {
         // 鸿蒙设备：经手机上的安卓应用兼容容器安装
         harmony::install::install(&st, job, &serial, harmony::install::Apk::Local(&tmp.0), &name, harmony::install::By::User).await
+    } else if is_hap {
+        // 鸿蒙原生 .hap / .hsp：直接通过 hdc install 安装
+        harmony::install::install_hap(&serial, &tmp.0, &name).await
     } else if is_apk {
         // 安装前后对比包名，拿到包名时通知插件 app.installed
         plugins::install_new_package(&st, &serial, || async {
