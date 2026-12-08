@@ -166,6 +166,8 @@ class Viewer {
     this.plugBtn = ib('puzzle', t('插件'), () => pluginDockMenu(this));
     this.plugBtn.hidden = true;
     this.plugPins = h('span', { class: 'plug-pins' });
+    this.qualityBtn = ib('sliders', '', () => this.qualityDialog(), 'vqual');
+    this.syncQualityBtn();
     this.moreBtn = ib('more', t('更多'), () => this.moreMenu());
     this.logBtn = ib('logs', t('日志'), () => this.toggleLog());
     this.filesBtn = ib('folder', t('文件'), () => this.toggleFiles());
@@ -208,7 +210,7 @@ class Viewer {
     this.dropEl.addEventListener('click', () => { if (this.dropEl.classList.contains('bad')) this.dropShow(''); });
     this.root = h('div', { class: 'viewer' + (pill ? ' nav-pill' : '') },
       ctxMenu(h('div', { class: 'vhead' }, this.dot, this.nameEl, this.recEl, h('span', { class: 'sub' }, this.host.remote ? this.host.name : ''), this.statEl, this.eyeEl,
-        this.plugPins, ib('max', t('全屏'), () => this.fullscreen()), ib('x', t('关闭'), () => this.close())), () => this.moreItems()),
+        this.plugPins, this.qualityBtn, ib('max', t('全屏'), () => this.fullscreen()), ib('x', t('关闭'), () => this.close())), () => this.moreItems()),
       h('div', { class: 'vmain' },
       h('div', { class: 'vbody' },
         h('div', { class: 'vcol' },
@@ -248,11 +250,21 @@ class Viewer {
     return s;
   }
 
+  /** 标题栏画面设置按钮的提示与高亮状态（有设备单独设置时高亮） */
+  syncQualityBtn() {
+    if (!this.qualityBtn) return;
+    const e = effectiveQuality(this.dev, this.host);
+    const tip = this.qualityLabel();
+    this.qualityBtn.title = tip;
+    this.qualityBtn.setAttribute('aria-label', tip);
+    this.qualityBtn.classList.toggle('on', e.source === 'device');
+  }
+
   /** 此设备的画面设置：分辨率、码率、帧率，或跟随全局默认；保存后按新参数重新连接 */
   qualityDialog() {
     const cur = effectiveQuality(this.dev, this.host);
-    const saved = devQuality(this.dev) || {};
-    const useDefault = h('input', { type: 'checkbox' }); useDefault.checked = !devQuality(this.dev);
+    const saved = devQuality(this.dev, this.host) || {};
+    const useDefault = h('input', { type: 'checkbox' }); useDefault.checked = !devQuality(this.dev, this.host);
     const sel = (k, val) => { const s = h('select', { class: 'select', 'aria-label': QUALITY[k].label }, QUALITY[k].opts.map(([v, l]) => h('option', { value: v }, l))); s.value = val; return s; };
     const size = sel('size', cur.size), rate = sel('rate', cur.rate), fps = sel('fps', cur.fps);
     const fields = [];
@@ -276,6 +288,7 @@ class Viewer {
         ok.disabled = false;
         if (r.error && r.error.status !== 403 && r.error.status !== 404) { err.textContent = r.error.message; return; }
         dlg.close();
+        this.syncQualityBtn();
         toast(r.store === 'local' && v ? t('已保存到当前浏览器（没有权限或对方版本较旧），正在按新参数重新连接…') : t('已保存，正在按新参数重新连接…'), { kind: 'ok' });
         this.reconnect(true);
       },
@@ -301,7 +314,6 @@ class Viewer {
       android(this.dev.wireless
         ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
         : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) }),
-      { icon: 'sliders', label: this.qualityLabel(), fn: () => this.qualityDialog() },
       { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
       { icon: 'x', label: t('关闭投屏'), fn: () => this.close() },
     ].filter(Boolean);

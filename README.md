@@ -115,7 +115,7 @@ HarmonyOS NEXT (5.0 and later) has no adb support, so DroidBridge connects to th
 
 ### Picture settings per device
 
-The resolution, bitrate and frame rate in Settings are the defaults. **⋯ → Picture settings for this device** in a mirror window sets them for that one device; the same menu shows the values in effect and where they come from (global default or this device), and saving reconnects with the new values. Remote computers reached through a relay are capped at the relay limit (2 Mbit/s, 15 fps); higher per-device values are clamped to it. Resolution cannot be chosen on HarmonyOS devices yet.
+The resolution, bitrate and frame rate in Settings are the defaults. The **Picture settings** button in a mirror window's title bar sets them for that one device (highlighted when overridden; its tooltip and dialog show the values in effect and where they come from: global default or this device), and saving reconnects with the new values. Remote computers reached through a relay are capped at the relay limit (2 Mbit/s, 15 fps); higher per-device values are clamped to it. Resolution cannot be chosen on HarmonyOS devices yet.
 
 ### Audio
 

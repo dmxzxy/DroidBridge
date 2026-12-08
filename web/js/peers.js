@@ -400,7 +400,10 @@ async function wirelessAction(v, path, label) {
 /** 设置：左侧页签（常规 / 连接 / 插件）；tab 可指定打开哪一页 */
 function settingsDialog(tab) {
   let note = null;
-  const changed = () => { if (viewers.size && note) note.hidden = false; };
+  const changed = () => {
+    if (viewers.size && note) note.hidden = false;
+    for (const v of viewers.values()) if (v.syncQualityBtn) v.syncQualityBtn();
+  };
   const row = (label, ...right) => h('div', { class: 'set-r' }, h('span', { class: 'k' }, label), ...right);
   const sw = (key, def, onChange) => {
     const i = h('input', { type: 'checkbox', onchange: () => { pref.set(key, i.checked ? '1' : '0'); if (onChange) onChange(); } });

@@ -401,16 +401,18 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   // N. 每台设备的画面设置：存在服务端（设备所在的电脑），单独设置覆盖全局默认，清除后回到默认；
   //    菜单显示当前生效值和来源；中继上限；鸿蒙不显示分辨率；没有权限 / 旧版本时退回为只存在浏览器里；迁移旧的本地设置
   const params = () => q(`const u = new URL(v.wsUrl()); return JSON.stringify({ size: u.searchParams.get('max_size'), rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps') });`);
- const saveDialog = async (useDefault, values) => {
-    await q(`v.qualityDialog(); 1`); await sleep(200);
+  const saveDialog = async (useDefault, values) => {
+    await q(`v.root.querySelector('.vhead .vqual').click(); 1`); await sleep(200);
     await ev(`(() => { const d = [...document.querySelectorAll('dialog')].pop(); if (${useDefault} !== d.querySelector('.check input').checked) d.querySelector('.check input').click(); const s = d.querySelectorAll('select'); ${values || ''} d.querySelector('button[type=submit]').click(); return 1; })()`);
     await sleep(400);
   };
   await loadPage('lang=zh');
   const globals = JSON.parse(await params());
   check('默认使用全局设置', globals.rate === '8000000' && globals.fps === '60', JSON.stringify(globals));
+  const btn0 = JSON.parse(await q(`const b = v.root.querySelector('.vhead .vqual'); return JSON.stringify({ inHead: !!b, on: !!(b && b.classList.contains('on')), title: b ? b.title : '', inMore: v.moreItems().some(it => it !== '-' && String(it.label || '').includes('画面设置')) });`));
+  check('画面设置按钮在标题栏（不在更多菜单）且提示当前生效值', btn0.inHead && !btn0.on && !btn0.inMore && btn0.title.includes('8 Mbps · 60 fps'), JSON.stringify(btn0));
   const label0 = JSON.parse(await q(`return JSON.stringify([v.qualityLabel(), v.qualitySummary()]);`));
-  check('菜单项显示当前生效值和来源（全局默认）', label0[0].includes('8 Mbps · 60 fps') && label0[1].includes('全局默认'), JSON.stringify(label0));
+  check('提示与摘要显示当前生效值和来源（全局默认）', label0[0].includes('8 Mbps · 60 fps') && label0[1].includes('全局默认'), JSON.stringify(label0));
   // 保存：写到服务端（按设备标识），并按新参数重连
   await saveDialog(false, "s[1].value = '4000000'; s[2].value = '30';");
   const after = JSON.parse(await params());
@@ -421,12 +423,20 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('重连用了 force（重启共享会话）', (await q(`return v.ws.url;`)).includes('force=1'));
   const label1 = JSON.parse(await q(`return JSON.stringify([v.qualityLabel(), v.qualitySummary()]);`));
   check('来源变为“此设备”，不注明仅此浏览器', label1[1].includes('此设备') && !label1[1].includes('仅在此浏览器生效'), JSON.stringify(label1));
+  const btn1 = JSON.parse(await q(`const b = v.root.querySelector('.vhead .vqual'); return JSON.stringify({ on: b.classList.contains('on'), title: b.title });`));
+  check('单独设置后标题栏按钮高亮并更新提示', btn1.on && btn1.title.includes('4 Mbps · 30 fps'), JSON.stringify(btn1));
+  // 再次打开弹窗：勾选状态应反映已单独设置（未勾选使用全局默认）
+  await q(`v.root.querySelector('.vhead .vqual').click(); 1`); await sleep(200);
+  const reopenChecked = await ev(`(() => { const d = [...document.querySelectorAll('dialog')].pop(); const c = d.querySelector('.check input').checked; d.close(); return c; })()`);
+  check('再次打开弹窗时不误勾选“使用全局默认”', reopenChecked === false, String(reopenChecked));
   // 另一处读取一致：换一个 Viewer 看到同样的值
   check('设备列表与投屏窗口读取同一处', (await ev(`JSON.stringify(hosts.get('local').devq['R5CT20ABCDE'])`)) === JSON.stringify(stored));
   // 清除后回到全局默认
   await saveDialog(true);
   const back = JSON.parse(await params());
   check('清除单独设置后跟随全局默认', back.rate === '8000000' && back.fps === '60' && (await ev(`JSON.stringify(window.__devq['R5CT20ABCDE'] || null)`)) === 'null', JSON.stringify(back));
+  const btn2 = JSON.parse(await q(`const b = v.root.querySelector('.vhead .vqual'); return JSON.stringify({ on: b.classList.contains('on'), title: b.title });`));
+  check('清除单独设置后取消按钮高亮', !btn2.on && btn2.title.includes('8 Mbps · 60 fps'), JSON.stringify(btn2));
   // 走中继：按上限执行，并显示限制
   await q(`v.host.link = { kind: 'tailcat', path: 'relay', relay_limits: [2000000, 15] }; 1`);
   const relay = JSON.parse(await q(`const u = new URL(v.wsUrl()); return JSON.stringify({ rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps'), label: v.qualityLabel(), summary: v.qualitySummary() });`));

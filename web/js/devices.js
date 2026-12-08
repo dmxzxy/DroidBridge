@@ -136,6 +136,7 @@ async function refreshHost(hst) {
   hst.loaded = true;
   await devq;
   try { await migrateLocalQuality(hst); } catch {}
+  for (const v of viewers.values()) if (v.host === hst && v.syncQualityBtn) v.syncQualityBtn();
   // 远程电脑的版本信息：每 60 秒取一次，用于显示“可更新”
   if (hst.remote && !hst.error && (!hst.infoAt || Date.now() - hst.infoAt > 60000)) {
     try { hst.info = await api('/api/node?peer=' + encodeURIComponent(hst.id)); hst.infoAt = Date.now(); } catch {}
