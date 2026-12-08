@@ -127,6 +127,7 @@ jobs:
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           notes="docs/releases/${GITHUB_REF_NAME}.md"
           if [ -f "$notes" ]; then
+            sh tools/check-release-notes.sh "$notes" "$GITHUB_REF_NAME"
             echo "body_path=$notes" >> "$GITHUB_OUTPUT"
             echo "gen_notes=false" >> "$GITHUB_OUTPUT"
           else

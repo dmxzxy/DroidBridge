@@ -35,6 +35,7 @@ jobs:
             tag=$(basename "$f" .md)
             ver="${tag#v}"
             title="DroidBridge $ver"
+            sh tools/check-release-notes.sh "$f" "$tag"
             id=$(echo "$releases" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .id' | head -n 1)
             if [ -z "$id" ] || [ "$id" = "null" ]; then
               echo "No GitHub Release found for $tag; skipping $f"
