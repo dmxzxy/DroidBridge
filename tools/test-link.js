@@ -50,57 +50,90 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   const load = async (q) => {
     await send('Page.navigate', { url: 'http://127.0.0.1:8898/link.html?s=mlist&' + q });
     await sleep(500);
-    for (let i = 0; i < 40; i++) { if ((await ev('typeof settingsDialog === "function" && typeof linkRows === "function" && INFO')) !== true) break; await sleep(250); }
+    for (let i = 0; i < 40; i++) { if ((await ev('typeof settingsDialog === "function" && typeof linkGroup === "function" && INFO')) !== true) break; await sleep(250); }
     await sleep(800);
   };
   for (const lang of ['zh', 'en']) {
     const L = (zh, en) => (lang === 'zh' ? zh : en);
     console.log('--- ' + lang);
-    // 1. 设置 → 连接 → 安全：开关默认关闭；打开后显示地址与二维码；关闭后地址消失
+    // 1. 设置 → 连接 → 跨网络连接（实验性）独立分组：开关默认关闭；打开后显示连接码、二维码与确认后重新生成；关闭后连接码隐藏且实际不渲染
     await load('lang=' + lang);
     await ev(`settingsDialog('connect'); 1`);
-    const swSel = 'dialog.settings .set-r input[aria-label]';
-    const sw = `([...document.querySelectorAll('dialog.settings .set-r')].find(r => r.querySelector('.switch input[aria-label]') && r.textContent.includes(${JSON.stringify(L('跨网络连接（实验性）', 'Cross-network connection (experimental)'))})))`;
-    const has = await ev(`!!${sw}`);
-    check(`${lang}: 安全分组里有“跨网络连接（实验性）”开关`, has);
+    const grp = `([...document.querySelectorAll('dialog.settings .set-g')].find(g => g.querySelector('.set-t')?.textContent === ${JSON.stringify(L('跨网络连接（实验性）', 'Cross-network connection (experimental)'))}))`;
+    const rows = `${grp}.querySelectorAll('.set-c .set-r')`;
+    const sw = `${rows}[0]`;
+    const warnRow = `${rows}[1]`;
+    const addrRow = `${rows}[2]`;
+    const stateRow = `${rows}[3]`;
+    check(`${lang}: 连接页有独立的“跨网络连接（实验性）”设置分组`, (await ev(`!!${grp}`)) === true);
     await until(`${sw} && ${sw}.querySelector('.switch').dataset.loaded === '1'`);
     check(`${lang}: 开关默认关闭`, (await ev(`${sw}.querySelector('input').checked`)) === false);
-    check(`${lang}: 关闭时不显示地址`, (await ev(`${sw}.nextElementSibling.hidden`)) === true);
+    check(`${lang}: 关闭时连接码行与状态行真正隐藏`, (await ev(`getComputedStyle(${addrRow}).display === 'none' && getComputedStyle(${stateRow}).display === 'none'`)) === true);
     await ev(`${sw}.querySelector('input').click(); 1`);
-    await until(`${sw}.nextElementSibling.hidden === false`);
+    await until(`${addrRow}.hidden === false`);
     const puts = await ev(`JSON.stringify(window.__linkPuts || [])`);
     check(`${lang}: 打开后向服务端发送 enabled=true`, puts === '[true]', puts);
-    const addr = await ev(`${sw}.nextElementSibling.querySelector('.v.mono').textContent`);
-    check(`${lang}: 打开后显示地址`, typeof addr === 'string' && addr.startsWith('tcMOCK'), addr);
-    check(`${lang}: 地址行可见`, (await ev(`${sw}.nextElementSibling.hidden`)) === false);
-    await ev(`${sw}.nextElementSibling.querySelectorAll('button')[1].click(); 1`);
+    const addr = await ev(`${addrRow}.querySelector('.v.mono').textContent`);
+    check(`${lang}: 打开后显示连接码`, typeof addr === 'string' && addr.startsWith('tcMOCK'), addr);
+    check(`${lang}: 运行时连接码行可见、状态行真正隐藏`, (await ev(`getComputedStyle(${addrRow}).display !== 'none' && getComputedStyle(${stateRow}).display === 'none'`)) === true);
+    await ev(`${addrRow}.querySelectorAll('button')[1].click(); 1`);
     await sleep(300);
     check(`${lang}: 二维码按钮打开带二维码的窗口`, (await ev(`!!document.querySelector('dialog:not(.settings) .qrbox svg')`)) === true);
     await ev(`[...document.querySelectorAll('dialog:not(.settings)')].forEach(d => d.close()); 1`);
+
+    // 1b. 运行时点“重新生成连接码”：先弹窗提前预知旧连接码将失效；取消不刷新，确认后才刷新
+    await ev(`${addrRow}.querySelectorAll('button')[2].click(); 1`);
+    await sleep(250);
+    const regenDesc = await ev(`document.querySelector('dialog:not(.settings)')?.textContent || ''`);
+    check(`${lang}: 重新生成前弹窗提前说明会更换连接码`, regenDesc.includes(L('重新生成连接码？', 'Generate a new connection code?')) && regenDesc.includes(L('旧连接码', 'old code')), regenDesc);
+    await ev(`document.querySelector('dialog:not(.settings) button[type=button]').click(); 1`);
+    await sleep(200);
+    check(`${lang}: 取消重新生成不调用 restart`, (await ev(`window.__linkRestarts || 0`)) === 0);
+    await ev(`${addrRow}.querySelectorAll('button')[2].click(); 1`);
+    await sleep(250);
+    await ev(`document.querySelector('dialog:not(.settings) button[type=submit]').click(); 1`);
+    await until(`(window.__linkRestarts || 0) === 1`);
+    check(`${lang}: 确认重新生成后调用 restart`, (await ev(`window.__linkRestarts || 0`)) === 1);
+
+    // 1c. 与“谁可以连接”联动：切到“仅本机”时显示冲突提醒并可一键切回“需要我批准”
+    const modeSel = `dialog.settings select[aria-label=${JSON.stringify(L('谁可以连接', 'Who can connect'))}]`;
+    await ev(`(() => { const s = document.querySelector(${JSON.stringify(modeSel)}); s.value = 'local'; s.dispatchEvent(new Event('change')); return 1; })()`);
+    await until(`${warnRow}.hidden === false`);
+    const warnText = await ev(`${warnRow}.textContent`);
+    check(`${lang}: 仅本机模式下显示跨网络拦截提醒`, typeof warnText === 'string' && warnText.includes(L('仅本机', 'This computer only')), warnText);
+    await ev(`${warnRow}.querySelector('.linkbtn').click(); 1`);
+    await until(`${warnRow}.hidden === true && document.querySelector(${JSON.stringify(modeSel)}).value === 'approve'`);
+    check(`${lang}: 点提醒按钮一键切回“需要我批准”`, (await ev(`${warnRow}.hidden === true && document.querySelector(${JSON.stringify(modeSel)}).value === 'approve'`)) === true);
+
     await ev(`${sw}.querySelector('input').click(); 1`);
-    await until(`${sw}.nextElementSibling.hidden === true && (window.__linkPuts || []).length === 2`);
+    await until(`${addrRow}.hidden === true && (window.__linkPuts || []).length === 2`);
     const puts2 = await ev(`JSON.stringify(window.__linkPuts || [])`);
     check(`${lang}: 关闭后向服务端发送 enabled=false`, puts2 === '[true,false]', puts2);
-    check(`${lang}: 关闭后地址隐藏`, (await ev(`${sw}.nextElementSibling.hidden`)) === true);
+    check(`${lang}: 关闭后连接码行隐藏`, (await ev(`getComputedStyle(${addrRow}).display === 'none'`)) === true);
     await ev(`document.querySelector('dialog.settings').close(); 1`);
 
-    // 2. 进程意外退出：显示原因，重试后恢复
+    // 2. 进程意外退出：显示原因与“重新生成连接码…”，先弹窗确认会生成新连接码，确认后恢复
     await load('lang=' + lang + '&link=down');
     await ev(`settingsDialog('connect'); 1`);
     await until(`${sw} && ${sw}.querySelector('.switch').dataset.loaded === '1'`);
-    const stateText = await ev(`${sw}.nextElementSibling.nextElementSibling.textContent`);
-    check(`${lang}: 进程退出后显示原因和重试`, typeof stateText === 'string' && stateText.includes(L('tailcat', 'tailcat')) && stateText.includes(L('重试', 'Retry')), stateText);
-    await ev(`${sw}.nextElementSibling.nextElementSibling.querySelector('.linkbtn').click(); 1`);
-    await until(`${sw}.nextElementSibling.hidden === false && (window.__linkRestarts || 0) === 1`);
-    check(`${lang}: 重试后重新显示地址`, (await ev(`${sw}.nextElementSibling.hidden`)) === false && (await ev(`window.__linkRestarts || 0`)) === 1);
+    const stateText = await ev(`${stateRow}.textContent`);
+    check(`${lang}: 进程退出后显示原因和“重新生成连接码…”`, typeof stateText === 'string' && stateText.includes('tailcat') && stateText.includes(L('重新生成连接码…', 'Generate new code…')), stateText);
+    await ev(`${stateRow}.querySelector('.linkbtn').click(); 1`);
+    await sleep(250);
+    const downDlg = await ev(`document.querySelector('dialog:not(.settings)')?.textContent || ''`);
+    check(`${lang}: 断开后点重新生成先提示会生成新连接码`, downDlg.includes(L('新的连接码', 'new connection code')), downDlg);
+    await ev(`document.querySelector('dialog:not(.settings) button[type=submit]').click(); 1`);
+    await until(`${addrRow}.hidden === false && (window.__linkRestarts || 0) === 1`);
+    check(`${lang}: 确认后重新生成并显示连接码`, (await ev(`${addrRow}.hidden === false && (window.__linkRestarts || 0) === 1`)) === true);
     await ev(`document.querySelector('dialog.settings').close(); 1`);
 
-    // 3. 没有 tailcat：开关不可用
+    // 3. 没有 tailcat：开关不可用，且页脚说明不可用原因
     await load('lang=' + lang + '&link=off');
     await ev(`settingsDialog('connect'); 1`);
     await until(`${sw} && ${sw}.querySelector('.switch').dataset.loaded === '1'`);
     check(`${lang}: 没有 tailcat 时开关不可用并有提示`, (await ev(`${sw}.querySelector('input').disabled`)) === true
-      && (await ev(`${sw}.querySelector('.switch').title`)) === L('没有找到 tailcat，无法使用', 'tailcat was not found; unavailable'));
+      && (await ev(`${sw}.querySelector('.switch').title`)) === L('没有找到 tailcat，无法使用', 'tailcat was not found; unavailable')
+      && (await ev(`${grp}.querySelector('.set-foot').textContent`)).includes('tailcat'));
     await ev(`document.querySelector('dialog.settings').close(); 1`);
 
     // 4. 添加远程电脑 → 跨网络地址：粘贴地址后添加，列表里显示为跨网络连接
@@ -130,7 +163,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
     await ev(`settingsDialog('connect'); 1`);
     await until(`${sw} && ${sw}.querySelector('.switch').dataset.loaded === '1'`);
     await ev(`${sw}.querySelector('input').click(); 1`);
-    await until(`${sw}.nextElementSibling.hidden === false`);
+    await until(`${addrRow}.hidden === false`);
     const settingsText = await ev(`document.querySelector('dialog.settings').textContent`);
     check(`${lang}: 设置里不显示“只允许指定电脑连接”`, !settingsText.includes(L('只允许指定电脑', 'Only allow specific')) && !settingsText.includes(L('本机公钥', 'computer\'s key')));
     await ev(`document.querySelector('dialog.settings').close(); 1`);

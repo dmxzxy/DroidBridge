@@ -312,9 +312,14 @@ dialog.clients{width:min(460px,calc(100vw - 32px))}
 .dlg-f .grow{flex:1}
 .input.mono{font:12px Consolas,"SF Mono",monospace}
 .set-t{margin:0 0 6px 2px;color:var(--faint);font-size:11px;font-weight:600;letter-spacing:.06em}
-.set-c{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.set-c{border:1px solid var(--line);border-radius:8px;background:var(--surface);overflow:hidden}
 .set-r{display:flex;align-items:center;gap:8px;min-height:44px;padding:6px 8px 6px 12px}
+.set-r[hidden]{display:none}
 .set-r+.set-r{border-top:1px solid var(--line)}
+.set-r.set-warn{min-height:38px;font-size:12px;color:var(--warn);background:color-mix(in srgb,var(--warn) 8%,transparent)}
+.set-r.set-err{min-height:38px;font-size:12px;color:var(--bad);background:color-mix(in srgb,var(--bad) 7%,transparent)}
+.set-foot{margin:6px 2px 0;color:var(--faint);font-size:11px;line-height:1.5}
+.set-foot[hidden]{display:none}
 .set-r .k{flex:1;min-width:0;display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
 .set-r .k small{color:var(--faint);font-size:11px}
 .set-r .select{width:132px;height:30px;flex:none}
