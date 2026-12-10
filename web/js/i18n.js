@@ -809,6 +809,16 @@ const EN = {"外观":"Appearance",
   "已开始下载 {0}（浏览器的下载目录）":"Started downloading {0} (the browser's Downloads folder)",
   "已开始下载 {0} 个文件（浏览器的下载目录）":"Started downloading {0} files (the browser's Downloads folder)",
   "远程设备暂不支持整个文件夹保存，请进入文件夹后多选文件":"Saving a whole folder from a device on another computer is not supported yet; open the folder and select the files instead",
+  "控制中心":"Control Center",
+  "收起":"Collapse",
+  "手机屏幕":"Phone screen",
+  "投屏连接":"Connection",
+  "更多操作":"More actions",
+  "面板":"Panels",
+  "音量":"Volume",
+  "音量（拖动，或方向键）":"Volume (drag, or use the arrow keys)",
+  "这台设备不支持直接设置音量，已换回音量键":"This device can't set the volume directly; the volume buttons are back",
+  "设置音量失败：":"Failed to set the volume: ",
 };
 // 界面语言：?lang= > 手动选择 > 服务端语言（桌面版通过 ?lang= 传入）> 浏览器语言
 let LANG = (() => {

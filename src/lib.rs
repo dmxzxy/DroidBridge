@@ -578,6 +578,7 @@ fn router(state: Shared) -> Router {
         .route("/api/agent/pause", post(agent_pause))
         .route("/api/apps", post(apps_list))
         .route("/api/apps/foreground", post(apps_foreground))
+        .route("/api/volume", get(volume_get).post(volume_set))
         .route("/api/apps/action", post(apps_action))
         .route("/api/plugins", get(plugins::plugins_get))
         .route("/api/plugins/manage", post(plugins::plugins_manage))
@@ -2075,6 +2076,29 @@ async fn apps_foreground_impl(st: &AppState, r: wireless::SerialReq) -> Result<s
     Ok(json!({ "pkg": logcat::foreground_pkg(st, &r.serial).await }))
 }
 adb_post!(apps_foreground, wireless::SerialReq, "/api/apps/foreground", apps_foreground_impl);
+
+/// 设备的媒体音量：{"level": 8, "max": 15}。读不到（系统太旧、设备不在线）时返回错误，界面改用音量键
+async fn volume_get(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let serial = q.get("serial").cloned().unwrap_or_default();
+    let path = format!("/api/volume?serial={}", util::url_encode(&serial));
+    let st2 = st.clone();
+    local_or_peer(&st, &q, "GET", &path, b"", || async move {
+        let v = adb::volume(&st2.cfg.adb, &serial).await.ok_or_else(|| tr!("读不到这台设备的音量", "Cannot read the volume of this device"))?;
+        Ok(json!({ "level": v.level, "max": v.max }))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeReq {
+    serial: String,
+    level: u32,
+}
+async fn volume_set_impl(st: &AppState, r: VolumeReq) -> Result<serde_json::Value, String> {
+    adb::set_volume(&st.cfg.adb, &r.serial, r.level).await?;
+    Ok(json!({ "ok": true }))
+}
+adb_post!(volume_set, VolumeReq, "/api/volume", volume_set_impl);
 
 #[derive(serde::Deserialize)]
 struct SaveReq {

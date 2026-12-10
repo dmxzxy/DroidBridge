@@ -72,6 +72,8 @@ $('#mBack').innerHTML = svg('chevLeft');
 $('#mBack').onclick = () => document.body.classList.remove('viewing');
 setupTitlebar();
 initSidebarLayout();
+// 先把侧栏画出来（标题 + “正在读取…”），不用等第一次刷新：后端第一次查设备要启动 adb / hdc，可能要几秒
+renderSide();
 $('#placeholder').append(h('span', { html: svg('phone') }).firstChild, h('div', {}, t('选择设备开始投屏')), t('设备需开启 USB 调试并连接到电脑'));
 addEventListener('resize', () => { for (const v of viewers.values()) v.fit(); });
 document.addEventListener('fullscreenchange', () => { for (const v of viewers.values()) v.fit(); });

@@ -4,6 +4,7 @@
 /** 最近一次的插件源数据：sources 插件源，catalog 合并后的插件（同一 id 只有一个），updates 有新版本的插件 id */
 let pluginSrcView = null;
 let pluginSrcLoadedAt = 0;
+let pluginSrcLoading = null;
 /** 正在操作的 key（插件 id 或插件源地址） */
 let pluginSrcBusy = '';
 
@@ -46,16 +47,20 @@ async function pluginSrcCall(body) {
   return r;
 }
 
-/** 读取插件源数据；refresh 时让后台先刷新较久没检查的清单。返回数据是否有变化 */
-async function pluginSrcLoad(refresh) {
+/** 读取插件源数据；refresh 时触发后台刷新较久没检查的清单。返回数据是否有变化 */
+function pluginSrcLoad(refresh) {
+  if (pluginSrcLoading) return pluginSrcLoading;
   const before = JSON.stringify(pluginSrcView);
-  try {
-    pluginSrcSet(await api('/api/plugins/sources' + (refresh ? '?refresh=1' : '')));
-    pluginSrcLoadedAt = Date.now();
-  } catch (e) {
-    if (!pluginSrcView) pluginSrcSet(null);
-  }
-  return JSON.stringify(pluginSrcView) !== before;
+  pluginSrcLoading = api('/api/plugins/sources' + (refresh ? '?refresh=1' : ''))
+    .then((v) => {
+      pluginSrcSet(v);
+      pluginSrcLoadedAt = Date.now();
+    }, () => {
+      if (!pluginSrcView) pluginSrcSet(null);
+    })
+    .finally(() => { pluginSrcLoading = null; })
+    .then(() => JSON.stringify(pluginSrcView) !== before);
+  return pluginSrcLoading;
 }
 
 function pluginSrcStale() { return Date.now() - pluginSrcLoadedAt > 5 * 60 * 1000; }

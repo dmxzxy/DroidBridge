@@ -86,10 +86,12 @@ The desktop app also runs the server, so other computers can add it. Use the ser
 | Wheel | Scroll |
 | Type with the screen focused | Text; Enter, Backspace and arrows work |
 | Ctrl+V | Paste the computer clipboard to the device |
-| Side toolbar | Power, volume, rotate, screenshot, record, type text (any language), logs; **…** for notifications, screen off, install APK, reconnect |
+| Side toolbar | Power, volume slider (devices that can't report their volume keep the two volume buttons), audio forwarding, rotate, screenshot, record, type text (any language), and the log / files / plugin / performance panels; everything less frequent is in the **Control Center** |
 | Drop files on the screen | Install APKs, copy other files to `/sdcard/Download` |
 | ◁ ○ □ under the screen | Back, Home, Recents; on phones and tablets they sit in a small pill that opens when you touch the screen or tap it. Not shown when the phone already draws these buttons on its own screen |
 | Fullscreen button in the title bar | The screen is enlarged to fill the whole screen |
+
+The **Control Center** button at the bottom of the side toolbar collects the less frequent actions: pull down notifications and quick settings, turn the phone screen off / on, picture settings, app and file management, paste, install, switch to wireless, reconnect and close. In a phone browser the audio and panel buttons move into it as switches, so the toolbar stays short.
 
 ### Wireless devices
 

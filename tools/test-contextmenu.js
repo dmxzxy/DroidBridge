@@ -179,7 +179,8 @@ const check = (l, ok, d) => { console.log((ok ? '✓ ' : '✗ ') + l + (d ? '  '
   check('“本机”标题：无线连接/刷新', items === '无线连接设备…/刷新', items);
   await ev(`closeMenu(); setSideView('devices'); 1`);
   items = await rmenu('.vhead', 0.15);
-  check('投屏标题栏：更多菜单', items.startsWith('应用管理…/文件管理…') && items.endsWith('关闭投屏'), items);
+  // 标题栏右键菜单和控制中心共用同一批低频操作：手机屏幕 → 更多操作 → 投屏连接（“画面”组只在控制中心里）
+  check('投屏标题栏：更多菜单', items.startsWith('关闭手机屏幕（投屏继续）/打开手机屏幕/应用管理…/文件管理…') && items.endsWith('关闭投屏'), items);
   await ev(`closeMenu(); appsDialog(hosts.get('local'), __DEV.local[0]); 1`);
   for (let i = 0; i < 20 && !(await ev(`!!document.querySelector('dialog.apps .app')`)); i++) await sleep(250);
   await rclick(...Object.values(JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector('dialog.apps .app').getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 }; })())`))));

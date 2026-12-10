@@ -63,6 +63,14 @@
     let post = {};
     if (typeof opts?.body === 'string') { try { post = JSON.parse(opts.body); } catch { post = {}; } }
     if (u.pathname === '/api/info') return json(INFO);
+    // 设备音量（界面测试用）：按序列号记住音量，?vol=keys 模拟设备不支持
+    if (u.pathname === '/api/volume') {
+      if (QS.get('vol') === 'keys') return json({ error: 'not found' }, 404);
+      const vol = window.__vol || (window.__vol = {});
+      const cur = vol[u.searchParams.get('serial')] || { level: 8, max: 15 };
+      if (opts && opts.method === 'POST') { cur.level = post.level; vol[post.serial] = cur; return json({ ok: true }); }
+      return json(cur);
+    }
     if (u.pathname === '/api/peers' && !(opts && opts.method === 'POST' && post.link)) return json(PEERS);
     if (u.pathname === '/api/node') return json(u.searchParams.get('peer') === 'pB' ? { version: '0.0.9', build: 'old', os: 'macos' } : INFO);
     if (u.pathname === '/api/discovered') return json({ enabled: true, list: [{ name: 'QA-Bench-04', addr: '192.168.1.44:8730', auth: false, version: '0.2.0', os: 'windows' }] });
@@ -418,6 +426,7 @@
     g.fillText((LANG === "en" ? "Mock screen · not a real device" : "示意画面 · 非真实设备"), W / 2, H - 40);
     v.gotFrame = true; v.overlay.classList.add('hide'); v.setDot('ok'); v.fit();
     v.updateStat = () => {}; v.statEl.textContent = '60 fps';
+    if (v.readVol) v.readVol();
   }
   const rr = (g, x, y, w, h, r) => { g.beginPath(); g.roundRect(x, y, w, h, r); g.fill(); };
   function statusBar(g, W, color) {
@@ -490,7 +499,7 @@
     if (S === 'wireless') wirelessDialog(L);
     if (S === 'gallery') setTimeout(() => openGallery(), 300);
     if (S === 'settings') setTimeout(settingsDialog, 300);
-    if (S === 'menu') { removeEventListener('scroll', closeMenu, true); window.closeMenu = () => {}; setTimeout(() => [...viewers.values()][0].moreMenu(), 200); }
+    if (S === 'menu') { removeEventListener('scroll', closeMenu, true); window.closeMenu = () => {}; setTimeout(() => [...viewers.values()][0].togglePanel(), 200); }
     if (S === 'mview' || S === 'desk' || S === 'sync') window.scrollTo(0, 0);
   }, 800));
 })();

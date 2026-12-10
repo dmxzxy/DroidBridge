@@ -238,6 +238,38 @@ fn parse_nav_buttons(out: &str) -> Option<bool> {
     if windows { Some(nav.unwrap_or(false)) } else { None }
 }
 
+/// 设备的媒体音量（音乐通道）：当前值和最大值
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Volume {
+    pub level: u32,
+    pub max: u32,
+}
+
+/// 读取设备当前的媒体音量。系统没有 `cmd media_session volume`（Android 11 之前）、设备不在线或输出认不出时返回 None
+pub async fn volume(adb: &Path, serial: &str) -> Option<Volume> {
+    let out = run_timeout(adb, &["-s", serial, "shell", "cmd", "media_session", "volume", "--stream", "3", "--get"], std::time::Duration::from_secs(4)).await.ok()?;
+    parse_volume(&out)
+}
+
+/// 解析 `cmd media_session volume --get` 的输出：`Volume is 8 in range [0..15]`
+fn parse_volume(out: &str) -> Option<Volume> {
+    let line = out.lines().find(|l| l.contains("in range ["))?;
+    let head = line.split("in range").next()?;
+    let level: u32 = head.split_whitespace().last()?.parse().ok()?;
+    let range = line.split_once("in range [")?.1.split_once(']')?.0;
+    let max: u32 = range.split("..").nth(1)?.parse().ok()?;
+    if max == 0 {
+        return None;
+    }
+    Some(Volume { level: level.min(max), max })
+}
+
+/// 把设备的媒体音量设为指定值（0..=最大值）
+pub async fn set_volume(adb: &Path, serial: &str, level: u32) -> Result<(), String> {
+    let lv = level.to_string();
+    run_timeout(adb, &["-s", serial, "shell", "cmd", "media_session", "volume", "--stream", "3", "--set", &lv], std::time::Duration::from_secs(4)).await.map(|_| ())
+}
+
 /// 设备当前的显示状态（配合全黑画面判断是不是安全窗口把画面遮黑了）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayState {
@@ -478,5 +510,17 @@ mod tests {
         assert_eq!(parse_nav_buttons("nm=\nfsg=\n  Window #0 Window{42c u0 StatusBar}:\n    mViewVisibility=0x0\n"), Some(false));
         // dumpsys 不可用
         assert_eq!(parse_nav_buttons("nm=\nfsg=\nCan't find service: window\n"), None);
+    }
+
+    #[test]
+    fn volume_parsing() {
+        assert_eq!(parse_volume("Volume is 8 in range [0..15]\n"), Some(Volume { level: 8, max: 15 }));
+        assert_eq!(parse_volume("\r\nVolume is 0 in range [0..25]\r\n"), Some(Volume { level: 0, max: 25 }));
+        // 超过上限的值按上限算
+        assert_eq!(parse_volume("Volume is 20 in range [0..15]"), Some(Volume { level: 15, max: 15 }));
+        // 系统不支持、输出认不出
+        assert_eq!(parse_volume("Unknown command: volume\n"), None);
+        assert_eq!(parse_volume(""), None);
+        assert_eq!(parse_volume("Volume is 8 in range [0..0]"), None);
     }
 }

@@ -168,18 +168,24 @@ class Viewer {
     this.plugPins = h('span', { class: 'plug-pins' });
     this.qualityBtn = ib('sliders', '', () => this.qualityDialog(), 'vqual');
     this.syncQualityBtn();
-    this.moreBtn = ib('more', t('更多'), () => this.moreMenu());
-    this.logBtn = ib('logs', t('日志'), () => this.toggleLog());
-    this.filesBtn = ib('folder', t('文件'), () => this.toggleFiles());
-    this.audioBtn = ib('headphones', t('转发声音'), () => this.toggleAudio());
+    // 面板四个（手机工具列放不下，收进控制中心）和声音：工具列里带 class，手机上由 CSS 隐藏
+    this.logBtn = ib('logs', t('日志'), () => this.toggleLog(), 'panel');
+    this.filesBtn = ib('folder', t('文件'), () => this.toggleFiles(), 'panel');
+    this.audioBtn = ib('headphones', t('转发声音'), () => this.toggleAudio(), 'mobhide');
     this.audioBtn.classList.toggle('on', this.audioOn);
     this.audioBtn.hidden = this.harmony;
     this.recBtn = ib('record', t('录制屏幕'), () => this.toggleRecord());
     this.recPauseBtn = ib('pause', t('暂停录屏'), () => this.toggleRecPause());
     this.recPauseBtn.hidden = true;
     this.recEl = h('span', { class: 'rec', hidden: true });
-    this.perfBtn = ib('activity', t('性能数据'), () => this.togglePerf());
+    this.perfBtn = ib('activity', t('性能数据'), () => this.togglePerf(), 'panel');
     this.perfBtn.hidden = false;
+    this.ccBtn = ib('cc', t('控制中心'), () => this.togglePanel(), 'ccbtn');
+    // 音量：读到设备音量后把两个音量键换成滑块（this.volSlider），读不到就留着按键
+    this.vol = 0; this.volMax = 15; this.volWant = null; this.volTimer = 0; this.volChain = Promise.resolve(); this.volKeysOn = true;
+    this.volKeys = h('div', { class: 'volkeys' }, ib('volUp', t('音量 +'), key(AKEY.VOLUME_UP)), ib('volDown', t('音量 −'), key(AKEY.VOLUME_DOWN)));
+    this.volSlider = this.buildVolSlider();
+    this.volHud = this.buildVolHud();
     this.perfEl = h('div', { class: 'perf', hidden: true });
     this.aiLabel = h('span', { class: 'ai-l' });
     this.aiBtn = h('button', { type: 'button', onclick: () => this.setAgentPaused(!this.aiPaused) }, t('暂停'));
@@ -209,26 +215,266 @@ class Viewer {
     this.dropEl = h('div', { class: 'drop' }, h('span', { class: 'spin' }), this.dropIco, this.dropTxt);
     this.dropEl.addEventListener('click', () => { if (this.dropEl.classList.contains('bad')) this.dropShow(''); });
     this.root = h('div', { class: 'viewer' + (pill ? ' nav-pill' : '') },
-      ctxMenu(h('div', { class: 'vhead' }, this.dot, this.nameEl, this.recEl, h('span', { class: 'sub' }, this.host.remote ? this.host.name : ''), this.statEl, this.eyeEl,
+      ctxMenu(h('div', { class: 'vhead' }, this.dot, this.nameEl, this.recEl, this.recPauseBtn, h('span', { class: 'sub' }, this.host.remote ? this.host.name : ''), this.statEl, this.eyeEl,
         this.plugPins, this.qualityBtn, ib('max', t('全屏'), () => this.fullscreen()), ib('x', t('关闭'), () => this.close())), () => this.moreItems()),
       h('div', { class: 'vmain' },
       h('div', { class: 'vbody' },
         h('div', { class: 'vcol' },
-          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, this.secureEl, this.dropEl),
+          h('div', { class: 'screen' }, this.canvas, this.pov, this.ime, this.overlay, this.perfEl, this.aiBar, this.ctlBar, this.secureEl, this.volHud, this.dropEl),
           this.nav,
           this.typing),
-        h('div', { class: 'vtools' },
-          ib('power', t('电源键'), key(AKEY.POWER)), ib('volUp', t('音量 +'), key(AKEY.VOLUME_UP)), ib('volDown', t('音量 −'), key(AKEY.VOLUME_DOWN)),
-          rotate,
+        // 工具列分四组：电源 / 音量 / 声音 / 旋转 · 截图 / 录屏 / 输入文字 · 面板四个 · 控制中心（低频操作都收在它里面）
+        this.vtoolsEl = h('div', { class: 'vtools vol-keys' },
+          ib('power', t('电源键'), key(AKEY.POWER)), this.volKeys, this.volSlider,
+          this.audioBtn, rotate,
           h('div', { class: 'sep' }),
-          ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.recPauseBtn, this.kbBtn, this.audioBtn, this.logBtn, this.filesBtn, this.plugBtn, this.perfBtn, this.moreBtn)),
+          ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.kbBtn,
+          h('div', { class: 'sep' }),
+          this.logBtn, this.filesBtn, this.plugBtn, this.perfBtn,
+          h('div', { class: 'sep panelsep' }),
+          this.ccBtn)),
       this.vlog),
       this.fileInput);
     this.bindInput(pill);
     this.bindDrop();
   }
 
-  moreMenu() { menu(this.moreBtn, this.moreItems()); }
+  // ---------------- 音量滑块 ----------------
+  /** 音量滑块：桌面竖在工具列里，手机横排（两个元素由 CSS 选一个显示）；拖动或方向键改音量 */
+  buildVolSlider() {
+    const mk = cls => {
+      const fill = h('i', { class: 'fill' }), thb = h('i', { class: 'thb' });
+      const el = h('div', { class: 'vs ' + cls, title: t('音量（拖动，或方向键）'), role: 'slider', tabindex: '0',
+        'aria-label': t('音量'), 'aria-valuemin': '0', 'aria-valuemax': String(this.volMax) }, h('i', { class: 'trk' }), fill, thb);
+      const upd = v => {
+        const p = v / this.volMax, pc = (p * 100).toFixed(2) + '%', px = (p * 16).toFixed(2) + 'px';
+        if (cls === 'v') { fill.style.height = `calc(${pc} - ${px})`; thb.style.bottom = `calc(8px + ${pc} - ${px} - 7px)`; }
+        else { fill.style.width = `calc(${pc} - ${px})`; thb.style.left = `calc(8px + ${pc} - ${px} - 7px)`; }
+        el.setAttribute('aria-valuenow', String(v));
+        el.setAttribute('aria-valuemax', String(this.volMax));
+      };
+      // 按实际画出来的方向算位置（竖着还是横着由 CSS 决定）
+      const at = e => {
+        const r = el.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) return;
+        const horiz = r.width > r.height;
+        this.setVol(((horiz ? (e.clientX - r.left - 8) / (r.width - 16) : 1 - (e.clientY - r.top - 8) / (r.height - 16)) * this.volMax), false);
+      };
+      el.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        el.focus({ preventScroll: true });
+        try { el.setPointerCapture(e.pointerId); } catch {}
+        el.classList.add('drag');
+        at(e);
+      });
+      el.addEventListener('pointermove', e => { if (el.classList.contains('drag')) at(e); });
+      for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(ev, () => { el.classList.remove('drag'); this.flushVol(); });
+      el.addEventListener('keydown', e => {
+        const d = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[e.key];
+        if (!d) return;
+        e.preventDefault(); e.stopPropagation();
+        this.setVol(this.vol + d, true);
+      });
+      return { el, upd };
+    };
+    const v = mk('v'), hz = mk('h');
+    this.volPaint = [v.upd, hz.upd];
+    return h('div', { class: 'vols' }, v.el, hz.el);
+  }
+
+  /** 画面上的音量条：改音量时显示 1.2 秒 */
+  buildVolHud() {
+    const bar = h('i'), num = h('b', {}, '0'), of = h('span', { class: 'of' }, '/ ' + this.volMax);
+    const el = h('div', { class: 'vhud', hidden: true }, h('span', { class: 'ic', html: svg('volUp') }), h('span', { class: 'bar' }, bar), num, of);
+    this.volHudPaint = v => { bar.style.width = (v / this.volMax * 100) + '%'; num.textContent = String(v); of.textContent = '/ ' + this.volMax; };
+    return el;
+  }
+  showVolHud() {
+    this.volHudPaint(this.vol);
+    this.volHud.hidden = false;
+    clearTimeout(this.volHudTimer);
+    this.volHudTimer = setTimeout(() => { this.volHud.hidden = true; }, 1200);
+  }
+
+  /** 滑块的值变了：本地立即更新并显示音量条，拖动时节流发给设备，松手 / 按键时立刻发最终值 */
+  setVol(v, final) {
+    v = Math.max(0, Math.min(this.volMax, Math.round(v)));
+    this.vol = v;
+    for (const f of this.volPaint) f(v);
+    this.showVolHud();
+    this.volWant = v;
+    if (final) this.flushVol();
+    else if (!this.volTimer) this.volTimer = setTimeout(() => this.flushVol(), 120);
+  }
+  flushVol() {
+    clearTimeout(this.volTimer); this.volTimer = 0;
+    const want = this.volWant;
+    if (want == null) return;
+    this.volWant = null;
+    // 一次只发一个请求、按顺序发，保证设备最后停在最后拖到的位置
+    const body = JSON.stringify({ serial: this.dev.serial, level: want });
+    this.volChain = this.volChain.then(() => api('/api/volume?peer=' + encodeURIComponent(this.host.id), { method: 'POST', body }))
+      .catch(e => {
+        // 对方电脑版本较旧或设备不支持：换回音量键；偶发的网络错误只提示，不换
+        if (e && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) this.useVolKeys(t('这台设备不支持直接设置音量，已换回音量键'));
+        else toast(t('设置音量失败：') + (e && e.message || ''), { kind: 'bad' });
+      });
+  }
+
+  /** 读一次设备音量：读到就把两个音量键换成滑块 */
+  async readVol() {
+    if (this.harmony || this.closed) return;
+    try {
+      const r = await api('/api/volume?serial=' + encodeURIComponent(this.dev.serial) + '&peer=' + encodeURIComponent(this.host.id));
+      if (this.closed || !r || !(r.max > 0)) return;
+      this.volMax = r.max;
+      this.vol = Math.max(0, Math.min(r.max, r.level | 0));
+      for (const f of this.volPaint) f(this.vol);
+      this.volKeysOn = false;
+      this.vtoolsEl.classList.remove('vol-keys');
+    } catch { /* 读不到就留着音量键 */ }
+  }
+  /** 换回两个音量键（读不到音量，或设备不支持直接设置） */
+  useVolKeys(msg) {
+    if (this.volKeysOn) return;
+    this.volKeysOn = true;
+    this.volWant = null;
+    clearTimeout(this.volTimer); this.volTimer = 0;
+    this.vtoolsEl.classList.add('vol-keys');
+    this.volHud.hidden = true;
+    if (msg) toast(msg);
+  }
+
+  // ---------------- 控制中心 ----------------
+  /** 低频操作：标题栏右键菜单和控制中心浮层共用。panel:false 的行不进浮层（文件面板已经在工具列里） */
+  lowGroups() {
+    const android = item => this.harmony ? null : item;
+    return [
+      { key: 'device', title: t('手机屏幕'), rows: [
+        android({ icon: 'moon', label: t('关闭手机屏幕（投屏继续）'), fn: () => this.send({ t: 'power', on: false }) }),
+        { icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) },
+      ].filter(Boolean) },
+      { key: 'screen', title: t('画面'), rows: [
+        { icon: 'sliders', label: this.qualityLabel(), fn: () => this.qualityBtn.click() },
+        { icon: 'max', label: t('全屏'), fn: () => this.fullscreen() },
+      ] },
+      { key: 'more', title: t('更多操作'), rows: [
+        { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) },
+        { icon: 'folder', label: t('文件管理…'), fn: () => this.toggleFiles(true), panel: false },
+        { icon: 'max', label: t('在新窗口中管理文件'), fn: () => filesDialog(this.host, this.dev) },
+        { icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) },
+        { icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) },
+        { icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() },
+        { icon: 'upload', label: t(this.harmony ? '安装 APK / HAP / 传文件…' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
+      ] },
+      { key: 'link', title: t('投屏连接'), rows: [
+        this.dev.wireless
+          ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
+          : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) },
+        { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
+        { icon: 'x', label: t('关闭投屏'), fn: () => this.close(), danger: true },
+      ] },
+    ];
+  }
+  moreItems() {
+    // 标题栏右键菜单：和浮层同一批低频操作，不含「画面」（画质、全屏在标题栏上已经有按钮），也不标红
+    const items = this.lowGroups().filter(g => g.key !== 'screen').flatMap((g, i) => [...(i ? ['-'] : []), ...g.rows.map(r => ({ ...r, danger: false }))]);
+    // 去掉因隐藏菜单项而多出来的分隔线
+    return items.filter((it, i) => it !== '-' || (i > 0 && items[i - 1] !== '-' && i < items.length - 1));
+  }
+
+  /** 浮层里的行：低频操作；手机上工具列放不下的声音和面板四个也收在这里（带开关） */
+  panelRows() {
+    const rows = [];
+    const sec = title => rows.push(h('div', { class: 'cc-s' }, title));
+    const act = (icon, label, fn, cls) => h('button', { class: 'cc-r cc-act' + (cls ? ' ' + cls : ''), type: 'button', title: label, onclick: () => { this.closePanel(); fn(); } },
+      h('span', { class: 'ic', html: svg(icon) }), h('span', { class: 'lb' }, label));
+    const sw = (icon, label, isOn, toggle) => {
+      const b = h('button', { class: 'sw' + (isOn() ? ' on' : ''), type: 'button', role: 'switch', 'aria-checked': isOn() ? 'true' : 'false', 'aria-label': label,
+        onclick: () => { toggle(); const on = isOn(); b.classList.toggle('on', on); b.setAttribute('aria-checked', on ? 'true' : 'false'); this.placePanel(); } });
+      return h('div', { class: 'cc-r' }, h('span', { class: 'ic', html: svg(icon) }), h('span', { class: 'lb' }, label), b);
+    };
+    const dockOn = k => this.hasOpenDock() && this.activeDock === k;
+    for (const g of this.lowGroups()) {
+      const list = g.rows.filter(r => r.panel !== false);
+      if (!list.length) continue;
+      sec(g.title);
+      for (const r of list) rows.push(act(r.icon, r.label, r.fn, r.danger ? 'danger' : ''));
+      if (g.key === 'screen' && isMobile()) {
+        sec(t('面板'));
+        if (!this.harmony) rows.push(sw('headphones', t('转发声音'), () => this.audioOn, () => this.toggleAudio()));
+        rows.push(sw('logs', t('日志'), () => dockOn('log'), () => this.toggleLog()));
+        rows.push(sw('folder', t('文件'), () => dockOn('files'), () => this.toggleFiles()));
+        if (!this.plugBtn.hidden) rows.push(sw('puzzle', t('插件'), () => dockOn('plug'), () => this.togglePlugDock()));
+        rows.push(sw('activity', t('性能数据'), () => !!this.perfOn, () => this.togglePerf()));
+      }
+    }
+    return rows;
+  }
+
+  /** 手机上从控制中心开关插件面板：有面板就开第一个 / 关掉；只有菜单项就弹出菜单 */
+  togglePlugDock() {
+    if (this.plugDock && this.hasOpenDock()) { pluginDockClose(this); return; }
+    const groups = pluginDockGroups(pluginPanelsFor(pluginDevId(this.host, this.dev.serial), 'device'));
+    if (groups.length) { pluginDockOpen(this, groups[0].panels[0]); return; }
+    // 只有菜单项、没有面板：收起浮层，在「控制中心」按钮旁弹出菜单（工具列里的插件按钮在手机上不显示）
+    const anchor = this.ccBtn;
+    this.closePanel();
+    pluginDockMenu(this, anchor);
+  }
+
+  /** 打开 / 收起控制中心浮层。不锁画面：点按钮和浮层以外的地方才收起 */
+  togglePanel() {
+    if (this.pop) { this.closePanel(); return; }
+    closeMenu();
+    const pop = this.pop = h('div', { class: 'vpop', role: 'dialog', 'aria-label': t('控制中心') },
+      h('div', { class: 'cc-h' }, h('b', {}, t('控制中心')), ib('x', t('收起'), () => this.closePanel())),
+      h('div', { class: 'cc-b' }, ...this.panelRows()));
+    document.body.append(pop);
+    this.ccBtn.classList.add('on');
+    const off = e => { if (!pop.contains(e.target) && !this.ccBtn.contains(e.target)) this.closePanel(); };
+    const esc = e => { if (e.key === 'Escape') { e.stopPropagation(); this.closePanel(); } };
+    const shut = e => { if (e.target === document || (e.target.contains && e.target.contains(this.ccBtn))) this.closePanel(); };
+    this.popOff = () => {
+      removeEventListener('pointerdown', off, true);
+      removeEventListener('keydown', esc, true);
+      removeEventListener('resize', shut);
+      removeEventListener('scroll', shut, true);
+    };
+    addEventListener('pointerdown', off, true);
+    addEventListener('keydown', esc, true);
+    addEventListener('resize', shut);
+    addEventListener('scroll', shut, true);
+    this.placePanel();
+  }
+  /** 浮层贴着「控制中心」按钮：桌面在按钮左侧、底边对齐；手机贴着工具条上沿、左右留边 */
+  placePanel() {
+    const pop = this.pop;
+    if (!pop) return;
+    const a = this.ccBtn.getBoundingClientRect();
+    if (isMobile()) {
+      pop.style.maxHeight = Math.max(120, a.top - 16) + 'px';
+      pop.style.left = '8px'; pop.style.right = '8px';
+      pop.style.top = Math.max(8, a.top - 8 - pop.offsetHeight) + 'px';
+      return;
+    }
+    pop.style.maxHeight = Math.max(160, innerHeight - 16) + 'px';
+    const w = pop.offsetWidth, hgt = pop.offsetHeight;
+    let left = a.left - 8 - w;
+    if (left < 8) left = Math.max(8, Math.min(a.left, innerWidth - w - 8));
+    let top = a.bottom - hgt;
+    if (top < 8) top = 8;
+    if (top + hgt > innerHeight - 8) top = Math.max(8, innerHeight - hgt - 8);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+  }
+  closePanel() {
+    if (!this.pop) return;
+    this.pop.remove(); this.pop = null;
+    this.ccBtn.classList.remove('on');
+    if (this.popOff) { this.popOff(); this.popOff = null; }
+  }
 
   /** 菜单项：此设备的画面设置 · 当前生效的参数 */
   qualityLabel() {
@@ -295,32 +541,6 @@ class Viewer {
     });
     dlg.classList.add('wide');
   }
-  moreItems() {
-    const android = item => this.harmony ? null : item;
-    const items = [
-      { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(this.host, this.dev) },
-      { icon: 'folder', label: t('文件管理…'), fn: () => this.toggleFiles(true) },
-      { icon: 'max', label: t('在新窗口中管理文件'), fn: () => filesDialog(this.host, this.dev) },
-      '-',
-      { icon: 'bell', label: t('下拉通知栏'), fn: () => this.send({ t: 'cmd', name: 'notif' }) },
-      { icon: 'sliders', label: t('快捷设置'), fn: () => this.send({ t: 'cmd', name: 'settings' }) },
-      '-',
-      android({ icon: 'moon', label: t('关闭手机屏幕（投屏继续）'), fn: () => this.send({ t: 'power', on: false }) }),
-      { icon: 'sun', label: t('打开手机屏幕'), fn: () => this.send({ t: 'power', on: true }) },
-      '-',
-      { icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() },
-      { icon: 'upload', label: t(this.harmony ? '安装 APK / HAP / 传文件…' : '安装 APK / 传文件…'), fn: () => this.fileInput.click() },
-      '-',
-      this.dev.wireless
-        ? { icon: 'wifiOff', label: t('断开无线连接'), fn: () => wirelessAction(this, '/api/adb/disconnect', t('正在断开…')) }
-        : { icon: 'wifi', label: t('切换为无线连接'), fn: () => wirelessAction(this, '/api/adb/tcpip', t('正在切换为无线连接…')) },
-      { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
-      { icon: 'x', label: t('关闭投屏'), fn: () => this.close() },
-    ].filter(Boolean);
-    // 去掉因隐藏菜单项而多出来的分隔线
-    return items.filter((it, i) => it !== '-' || (i > 0 && items[i - 1] !== '-' && i < items.length - 1));
-  }
-
   wsUrl() {
     const eq = effectiveQuality(this.dev, this.host);
     let maxSize = +eq.size, bitRate = +eq.rate, maxFps = +eq.fps;
@@ -406,6 +626,8 @@ class Viewer {
   }
   close() {
     this.closed = true; this.recovering = false;
+    this.closePanel();
+    this.volWant = null; clearTimeout(this.volTimer); clearTimeout(this.volHudTimer);
     this.perfOn = false; this.closePerf();
     if (this.recording) this.stopRecord();
     clearTimeout(this.navTimer);
@@ -718,7 +940,7 @@ class Viewer {
     if (this.pov) pluginOverlayPaint(this);
     f.close();
     this.frames++;
-    if (!this.gotFrame) { this.gotFrame = true; this.fails = 0; this.overlay.classList.add('hide'); this.setDot('ok'); }
+    if (!this.gotFrame) { this.gotFrame = true; this.fails = 0; this.overlay.classList.add('hide'); this.setDot('ok'); this.readVol(); }
     this.trackBlack();
   }
 
@@ -894,6 +1116,7 @@ class Viewer {
     }, 'image/png');
   }
   fullscreen() {
+    this.closePanel();
     if (document.fullscreenElement) document.exitFullscreen();
     else if (this.root.requestFullscreen) this.root.requestFullscreen().catch(() => {});
   }

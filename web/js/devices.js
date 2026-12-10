@@ -5,6 +5,8 @@
 // ---------------- 电脑与设备 ----------------
 let INFO = null;
 const hosts = new Map();
+// 启动时先放一个“本机”占位（loaded 为 false）：第一次刷新完成前侧栏就能显示“正在读取…”，而不是一片空白
+hosts.set('local', { id: 'local', name: t('本机'), devices: [], loaded: false });
 const viewers = new Map();
 const STATE_TEXT = { unauthorized: t('未授权'), offline: t('离线'), recovery: 'Recovery', sideload: 'Sideload', bootloader: 'Bootloader' };
 const STATE_HINT = { unauthorized: t('请在手机上点击“允许 USB 调试”'), offline: t('设备离线，请重新插拔数据线') };
@@ -121,7 +123,9 @@ async function loadPeers() {
   const peers = await api('/api/peers');
   const ids = new Set(['local', ...peers.map(p => p.id)]);
   for (const id of [...hosts.keys()]) if (!ids.has(id)) hosts.delete(id);
-  if (!hosts.has('local')) hosts.set('local', { id: 'local', name: (INFO && INFO.name) || t('本机'), devices: [] });
+  const local = hosts.get('local') || { id: 'local', devices: [], loaded: false };
+  local.name = (INFO && INFO.name) || t('本机');
+  hosts.set('local', local);
   for (const p of peers) hosts.set(p.id, Object.assign(hosts.get(p.id) || { devices: [] }, p, { remote: true }));
 }
 async function refreshHost(hst) {
@@ -227,11 +231,26 @@ async function updatePeer(r) {
   refreshAll();
 }
 let FOUND = [];
+let refreshBusy = null;
 async function refreshAll() {
-  try { await loadPeers(); } catch {}
-  await Promise.all([...hosts.values()].map(refreshHost).concat(api('/api/discovered').then(r => { FOUND = r.list || []; }, () => {})));
-  renderSide();
-  pollPairRequests();
+  if (refreshBusy) return refreshBusy;
+  refreshBusy = (async () => {
+    try {
+      try { await loadPeers(); } catch {}
+      // 电脑列表一出来就先画一次；之后每台电脑各自读完就画一次，
+      // 慢的远程电脑（或第一次启动 adb / hdc）不再拖住本机设备的显示
+      renderSide();
+      await Promise.all([
+        ...[...hosts.values()].map(hst => refreshHost(hst).then(() => { renderSide(); }, () => { renderSide(); })),
+        api('/api/discovered').then(r => { FOUND = r.list || []; }, () => {}).then(() => { renderSideFoot(); }),
+      ]);
+      renderSide();
+      pollPairRequests();
+    } finally {
+      refreshBusy = null;
+    }
+  })();
+  return refreshBusy;
 }
 
 /** 在电脑的设备列表中找到同一台设备（无线重连后 serial 可能变化，按 uid 匹配） */
@@ -302,8 +321,13 @@ function devRow(hst, d, modelCnt, showHostTag) {
     ready ? ib('more', t('更多'), e => { e.stopPropagation(); deviceMenu(e.currentTarget, hst, d); }) : null), () => deviceItems(hst, d));
 }
 
+/** 读取中：一行转圈 + 文字，替代第一次刷新完成前的空白 */
+function loadingRow() {
+  return h('div', { class: 'empty loading' }, h('span', { class: 'spin sm' }), t('正在读取…'));
+}
+
 function devRows(hst, emptyEl) {
-  if (!hst.loaded) return [h('div', { class: 'empty' }, t('正在读取…'))];
+  if (!hst.loaded) return [loadingRow()];
   // 详细错误放在标题行的提示里，这里只给出处理入口
   if (hst.error && hst.remote && needsAuth(hst.error, hst.errCode)) {
     // 令牌被对方撤销：重新请求授权；对方只允许本机访问：没有可用的入口
@@ -342,7 +366,7 @@ function flatDevRows(local, remotes) {
       h('button', { class: 'linkbtn', type: 'button', onclick: () => setSideView('hosts') }, t('查看')))
     : null;
   if (!all.length) {
-    if (ordered.some(x => !x.loaded)) return [h('div', { class: 'empty' }, t('正在读取…'))];
+    if (ordered.some(x => !x.loaded)) return [loadingRow()];
     const empty = h('div', { class: 'empty' }, t('未检测到设备 · '), h('a', { href: '#', onclick: e => { e.preventDefault(); helpDialog(); } }, t('如何连接')));
     return errHint ? [empty, errHint] : [empty];
   }
