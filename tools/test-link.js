@@ -52,6 +52,8 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
     await sleep(500);
     for (let i = 0; i < 40; i++) { if ((await ev('typeof settingsDialog === "function" && typeof linkGroup === "function" && INFO')) !== true) break; await sleep(250); }
     await sleep(800);
+    // 这里检查的是电脑分组行（.host / .grp）；侧栏默认是“仅显示设备”的平铺视图，先切到“按电脑分组”
+    await ev(`setSideView('hosts'); 1`);
   };
   for (const lang of ['zh', 'en']) {
     const L = (zh, en) => (lang === 'zh' ? zh : en);
