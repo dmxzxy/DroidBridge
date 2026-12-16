@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod files;
 pub mod harmony;
 pub mod hdc;
+mod ios;
 pub mod icon;
 pub mod link;
 pub mod logcat;
@@ -422,6 +423,7 @@ pub async fn start(mut cfg: Config) -> Result<Started, StartError> {
         tokio::spawn(discovery::run(state.clone(), port));
     }
     tokio::spawn(wireless::keeper(state.clone()));
+    ios::start(&state);
     tokio::spawn(logcat::keeper(state.clone()));
     // 插件管理器：扫描、启动、热重载与事件轮询
     tokio::spawn(plugins::run(state.clone()));
@@ -1911,7 +1913,8 @@ async fn ws_stream(State(st): State<Shared>, ident: Option<axum::Extension<acces
 
 /// 读取无线设备的 ro.serialno（结果缓存），用于识别“同一台设备换了连接方式”
 async fn fill_uids(st: &AppState, list: &mut [adb::Device]) {
-    for d in list.iter_mut().filter(|d| d.wireless) {
+    use futures_util::{stream, StreamExt};
+    stream::iter(list.iter_mut().filter(|d| d.wireless)).for_each_concurrent(8, |d| async move {
         let cached = st.uids.lock().unwrap().get(&d.serial).cloned();
         let uid = match cached {
             Some(u) => u,
@@ -1928,7 +1931,7 @@ async fn fill_uids(st: &AppState, list: &mut [adb::Device]) {
             }
         };
         d.uid = uid;
-    }
+    }).await;
 }
 
 /// 缓存的设备列表：`adb devices -l` 与 `hdc list targets -v` 的结果，短时间内供所有调用方共用
@@ -1951,6 +1954,15 @@ pub(crate) fn invalidate_devices() {
 /// 本机设备列表：补上无线设备的 uid，把同一台设备的 USB 和无线连接合并成一条，再加上 hdc 发现的鸿蒙设备。
 /// 结果缓存 1.5 秒（出错时 0.5 秒），并发的调用共用同一次刷新。
 pub(crate) async fn local_devices(st: &AppState) -> Result<Vec<adb::Device>, String> {
+    let found = cached_devices(st).await;
+    let apple = st.mirrors.ios.devices();
+    if apple.is_empty() { return found; }
+    let mut devices = found.unwrap_or_default();
+    devices.extend(apple);
+    Ok(devices)
+}
+
+async fn cached_devices(st: &AppState) -> Result<Vec<adb::Device>, String> {
     const TTL: std::time::Duration = std::time::Duration::from_millis(1500);
     const TTL_ERR: std::time::Duration = std::time::Duration::from_millis(500);
     static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<DeviceCache>>> = std::sync::OnceLock::new();
@@ -2000,6 +2012,9 @@ pub(crate) async fn is_harmony(st: &AppState, serial: &str) -> bool {
 impl AppState {
     /// 这台设备的投屏用哪种画面来源：按设备类型选择
     pub(crate) async fn source_for(self: &Arc<Self>, serial: &str) -> Arc<dyn mirror::Source> {
+        if ios::matches(serial) {
+            return Arc::new(ios::IosSource);
+        }
         if is_harmony(self, serial).await {
             return Arc::new(harmony::HarmonySource);
         }

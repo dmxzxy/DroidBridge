@@ -29,7 +29,10 @@ impl Source for AndroidSource {
     }
 
     fn validate(&self, ctl: &control::Ctl) -> Result<(), String> {
-        control::encode(ctl).map(|_| ())
+        match ctl {
+            control::Ctl::Touch { .. } | control::Ctl::Scroll { .. } | control::Ctl::Key { .. } => Ok(()),
+            _ => control::encode(ctl).map(|_| ()),
+        }
     }
 
     /// 安卓：从系统服务读电源、锁屏和前台窗口的安全标记
@@ -88,7 +91,12 @@ impl Drop for Forward {
 /// 同时启动的设备数上限：不同设备并行启动，同一台设备由 `Mirror.life` 串行化
 fn start_slots() -> &'static tokio::sync::Semaphore {
     static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(4))
+    SLOTS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        let slots = std::env::var("DROIDBRIDGE_START_SLOTS").ok().and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or_else(|| cores.clamp(4, 12)).clamp(1, 64);
+        tokio::sync::Semaphore::new(slots)
+    })
 }
 
 /// 启动阶段拿到的通道
@@ -105,11 +113,10 @@ struct Parts {
 async fn setup(mirror: &Arc<Mirror>, state: &Arc<AppState>, serial: &str, opts: &StreamOpts) -> Result<Parts, String> {
     let adb = &state.cfg.adb;
     let jar = state.cfg.server_jar.to_string_lossy().into_owned();
-    // 和启动并行：设备屏幕上是否自带导航按键
-    let nav = tokio::spawn(adb::nav_buttons(adb.clone(), serial.to_string()));
-
     // 限制同时启动的设备数；同一台设备的重入由 Mirror.life 挡住
     let slot = start_slots().acquire().await;
+    // 和启动并行：设备屏幕上是否自带导航按键
+    let nav = tokio::spawn(adb::nav_buttons(adb.clone(), serial.to_string()));
 
     mirror.broadcast_status(&tr!("推送 scrcpy-server…", "Pushing scrcpy-server…"));
     // 慢速链路（USB 2.0）推送可能需要较长时间
@@ -271,7 +278,7 @@ async fn run_loop(
     state: &Arc<AppState>,
     serial: &str,
     parts: Parts,
-    mut ctl_rx: mpsc::UnboundedReceiver<Cmd>,
+    mut ctl_rx: mpsc::Receiver<Cmd>,
     mut stop_rx: oneshot::Receiver<()>,
 ) -> Result<(), String> {
     let Parts { mut child, video, audio, control, _forward } = parts;
@@ -351,7 +358,7 @@ async fn run_loop(
 /// 声音流：编码 ID，然后是带 12 字节头的数据包。转发给浏览器时 flags 置 bit2（0x04）
 async fn read_audio(mirror: Arc<Mirror>, s: TcpStream) {
     // 一次读入多个包，避免每个包头 / 包体各触发一次系统调用
-    let mut s = BufReader::with_capacity(256 * 1024, s);
+    let mut s = BufReader::with_capacity(16 * 1024, s);
     let mut cid = [0u8; 4];
     if s.read_exact(&mut cid).await.is_err() {
         return;
@@ -396,7 +403,7 @@ async fn read_audio(mirror: Arc<Mirror>, s: TcpStream) {
 /// 视频流：session 包更新画面尺寸，其余转发给观看者
 async fn read_video(mirror: Arc<Mirror>, s: TcpStream) -> Result<(), String> {
     // 一次读入多个包，避免每个包头 / 包体各触发一次系统调用
-    let mut s = BufReader::with_capacity(256 * 1024, s);
+    let mut s = BufReader::with_capacity(64 * 1024, s);
     let mut hdr = [0u8; 12];
     loop {
         s.read_exact(&mut hdr).await.map_err(|_| tr!("视频流已断开", "Video stream disconnected"))?;

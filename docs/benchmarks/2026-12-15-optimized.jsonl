@@ -1,0 +1,21 @@
+{"case": "ping", "peers": 0, "n": 100, "p50_ms": 0.276, "p95_ms": 0.365, "http_body_bytes": 36}
+{"case": "tools/list", "peers": 0, "n": 100, "p50_ms": 0.631, "p95_ms": 0.901, "http_body_bytes": 9032}
+{"case": "list_devices", "peers": 0, "n": 20, "p50_ms": 0.288, "p95_ms": 0.371, "http_body_bytes": 110}
+{"case": "read_screen", "peers": 0, "n": 20, "p50_ms": 69.197, "p95_ms": 88.169, "http_body_bytes": 7766}
+{"case": "tap", "peers": 0, "n": 20, "p50_ms": 46.694, "p95_ms": 49.609, "http_body_bytes": 91}
+{"case": "screenshot", "peers": 0, "n": 30, "p50_ms": 84.165, "p95_ms": 125.622, "http_body_bytes": 144447, "jpeg_bytes": 108168, "dimensions": [706, 1568]}
+{"case": "screenshot_rss", "png_bytes": 229100, "before_mib": 20.63, "peak_mib": 41.15, "after_mib": 21.21}
+{"case": "list_devices", "peers": 3, "n": 20, "p50_ms": 61.779, "p95_ms": 62.728, "http_body_bytes": 110}
+{"case": "read_screen", "peers": 3, "n": 20, "p50_ms": 46.611, "p95_ms": 58.184, "http_body_bytes": 7766}
+{"case": "tap", "peers": 3, "n": 20, "p50_ms": 35.863, "p95_ms": 42.62, "http_body_bytes": 91}
+{"case": "type_text", "peers": 0, "n": 20, "p50_ms": 119.025, "p95_ms": 132.181, "http_body_bytes": 110}
+{"case": "four_screens", "batches": 10, "p50_ms": 137.317, "p95_ms": 196.843, "before_mib": 15.88, "peak_mib": 71.66, "after_mib": 21.88}
+{"case": "stream", "viewers": 1, "sent": 300, "source_fps": 60.16, "received": [300], "p50_ms": 0.686, "p95_ms": 1.034, "idle_mib": 16.08, "peak_mib": 20.2}
+{"case": "stream", "viewers": 4, "sent": 300, "source_fps": 60.01, "received": [300, 300, 300, 300], "p50_ms": 0.872, "p95_ms": 1.396, "idle_mib": 16.02, "peak_mib": 20.68}
+{"case":"codec_probe","browser":"159.0.8154.59","hevc":[{"codec":"hev1.1.6.L93.B0","frames":1},{"codec":"hvc1.1.6.L93.B0","frames":1}]}
+{"case":"current","received":299,"decoded":299,"drawn":299,"fps":59.8,"mbps":7.77,"draw_interval_p95_ms":30.4,"checks":39,"check_ms_per_second":23.16}
+{"case":"every_frame","received":301,"decoded":301,"drawn":301,"fps":60.15,"mbps":7.82,"draw_interval_p95_ms":30.3,"checks":302,"check_ms_per_second":294.1}
+{"case":"every_frame","received":301,"decoded":301,"drawn":301,"fps":60.15,"mbps":7.82,"draw_interval_p95_ms":30.4,"checks":301,"check_ms_per_second":306.89}
+{"case":"current","received":299,"decoded":299,"drawn":299,"fps":59.75,"mbps":7.77,"draw_interval_p95_ms":30.3,"checks":39,"check_ms_per_second":27.28}
+{"case": "many", "devices": 32, "seconds": 60, "startup_s": 1.59, "sent": 38400, "received": 38400, "min_frames": 1200, "verified_taps": 1920, "p50_ms": 0.373, "p95_ms": 0.875, "idle_mib": 16.15, "peak_mib": 33.62, "midway_mib": 33.45, "final_mib": 33.62}
+{"case": "many", "devices": 96, "seconds": 150, "startup_s": 4.3, "sent": 288000, "received": 288000, "min_frames": 3000, "verified_taps": 14400, "p50_ms": 0.349, "p95_ms": 0.801, "idle_mib": 16.16, "peak_mib": 54.63, "midway_mib": 54.57, "final_mib": 54.63}

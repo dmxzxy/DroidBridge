@@ -54,14 +54,17 @@ impl AgentState {
 }
 
 impl AgentState {
-    fn get(&self, serial: &str) -> DevState {
-        self.devs.lock().unwrap().get(serial).cloned().unwrap_or_default()
+    fn screen_size(&self, serial: &str) -> Option<(u32, u32)> {
+        self.devs.lock().unwrap().get(serial)?.screen
+    }
+    fn element(&self, serial: &str, index: usize) -> Option<(i32, i32, String)> {
+        self.devs.lock().unwrap().get(serial)?.elements.get(index).cloned()
     }
     fn update(&self, serial: &str, f: impl FnOnce(&mut DevState)) {
         f(self.devs.lock().unwrap().entry(serial.to_string()).or_default());
     }
     pub fn paused(&self, serial: &str) -> bool {
-        self.get(serial).paused
+        self.devs.lock().unwrap().get(serial).is_some_and(|d| d.paused)
     }
     pub fn set_paused(&self, serial: &str, paused: bool) {
         self.update(serial, |d| d.paused = paused);
@@ -133,6 +136,9 @@ pub async fn exec(st: &AppState, tool: &str, args: &Value) -> Result<Vec<Value>,
         Ok(g) => g,
         Err(_) => return Err(tr!("这台设备上还有别的操作在执行，请稍后重试", "Another operation is still running on this device; try again shortly")),
     };
+    if !read_only(tool) && st.agent.paused(s) {
+        return Err(tr!("用户已暂停 AI 操作", "The user has paused AI control of this device"));
+    }
     match tokio::time::timeout(Duration::from_secs(100), run_tool(st, s, &serial, tool, args)).await {
         Ok(r) => r,
         Err(_) => Err(tr!("操作超时（设备没有响应），请检查设备连接后重试", "The operation timed out (the device did not respond); check the connection and retry")),
@@ -141,6 +147,9 @@ pub async fn exec(st: &AppState, tool: &str, args: &Value) -> Result<Vec<Value>,
 
 async fn run_tool(st: &AppState, s: &str, serial: &str, tool: &str, args: &Value) -> Result<Vec<Value>, String> {
     let serial = serial.to_string();
+    if crate::ios::matches(s) && !matches!(tool, "screenshot" | "tap" | "swipe" | "press_key" | "type_text" | "wait") {
+        return Err(tr!("iOS 支持截图、坐标点击、滑动、按键和文字输入", "iOS supports screenshots, coordinate taps, swipes, keys and text"));
+    }
     match tool {
         "screenshot" => screenshot(st, s).await,
         "read_screen" => read_screen(st, s).await,
@@ -180,15 +189,31 @@ async fn run_tool(st: &AppState, s: &str, serial: &str, tool: &str, args: &Value
 
 // ---------------------------------------------------------------- 读取
 
-async fn screencap(st: &AppState, s: &str) -> Result<image::DynamicImage, String> {
+async fn capture_bytes(st: &AppState, s: &str) -> Result<Vec<u8>, String> {
+    if crate::ios::matches(s) { return crate::ios::capture(st, s).await; }
     if crate::is_harmony(st, s).await {
-        let raw = screencap_harmony_bytes(st, s).await?;
-        return image::load_from_memory(&raw)
-            .map_err(|e| tr!("截图失败（设备可能锁屏或处于安全界面）：{e}", "Screenshot failed (the device may be locked or showing a secure screen): {e}"));
+        return screencap_harmony_bytes(st, s).await;
     }
-    let png = adb::run_bytes(&st.cfg.adb, &["-s", s, "exec-out", "screencap", "-p"], Duration::from_secs(20)).await?;
-    image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-        .map_err(|e| tr!("截图失败（设备可能锁屏或处于安全界面）：{e}", "Screenshot failed (the device may be locked or showing a secure screen): {e}"))
+    adb::run_bytes(&st.cfg.adb, &["-s", s, "exec-out", "screencap", "-p"], Duration::from_secs(20)).await
+}
+
+// Bound raw images and scratch buffers even when different devices are captured at once.
+// The permit stays with the blocking task if the RPC is cancelled.
+static IMAGE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+async fn process_image<T: Send + 'static>(raw: Vec<u8>, f: impl FnOnce(image::DynamicImage) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let permit = IMAGE_SLOTS.acquire().await.unwrap();
+    let en = crate::i18n::is_en();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let img = image::load_from_memory(&raw).map_err(|e| if en {
+            format!("Screenshot failed (the device may be locked or showing a secure screen): {e}")
+        } else {
+            format!("截图失败（设备可能锁屏或处于安全界面）：{e}")
+        })?;
+        drop(raw);
+        f(img)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 鸿蒙截图：通过 `snapshot_display` 截到设备临时目录再拉回本机
@@ -231,6 +256,7 @@ async fn screencap_harmony_bytes(st: &AppState, s: &str) -> Result<Vec<u8>, Stri
 
 /// 截屏并返回 PNG 字节（供插件 `dev:screenshot()` 使用）
 pub(crate) async fn screencap_png(st: &AppState, s: &str) -> Result<Vec<u8>, String> {
+    if crate::ios::matches(s) { return crate::ios::capture(st, s).await; }
     if !crate::is_harmony(st, s).await {
         return adb::run_bytes(&st.cfg.adb, &["-s", s, "exec-out", "screencap", "-p"], Duration::from_secs(30)).await;
     }
@@ -239,32 +265,51 @@ pub(crate) async fn screencap_png(st: &AppState, s: &str) -> Result<Vec<u8>, Str
     if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Ok(raw);
     }
-    let img = image::load_from_memory(&raw)
-        .map_err(|e| tr!("截图失败（设备可能锁屏或处于安全界面）：{e}", "Screenshot failed (the device may be locked or showing a secure screen): {e}"))?;
-    let mut png = Vec::new();
-    img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    Ok(png)
+    process_image(raw, |img| {
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        Ok(png.into_inner())
+    }).await
+}
+
+fn encode_screenshot(img: image::DynamicImage) -> Result<(u32, u32, u32, u32, String), String> {
+    use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
+    let (w, h) = (img.width(), img.height());
+    let k = scale_for(w, h);
+    let (sw, sh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
+    let small = if (w, h) == (sw, sh) {
+        img
+    } else {
+        let mut dst = if img.color() == image::ColorType::Rgba8 {
+            image::DynamicImage::new_rgba8(sw, sh)
+        } else {
+            image::DynamicImage::new_rgb8(sw, sh)
+        };
+        let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+        if Resizer::new().resize(&img, &mut dst, &opts).is_err() {
+            dst = img.resize_exact(sw, sh, image::imageops::FilterType::Triangle);
+        }
+        dst
+    };
+    let mut jpg = Vec::new();
+    small.into_rgb8()
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 80))
+        .map_err(|e| e.to_string())?;
+    Ok((w, h, sw, sh, util::base64(&jpg)))
 }
 
 async fn screenshot(st: &AppState, s: &str) -> Result<Vec<Value>, String> {
     st.agent.emit(s, json!({"action": "look", "label": tr!("查看屏幕", "Looking at the screen")}));
-    let img = screencap(st, s).await?;
-    let (w, h) = (img.width(), img.height());
+    let (w, h, sw, sh, data) = process_image(capture_bytes(st, s).await?, encode_screenshot).await?;
     st.agent.update(s, |d| d.screen = Some((w, h)));
-    let k = scale_for(w, h);
-    let (sw, sh) = (((w as f64) * k).round() as u32, ((h as f64) * k).round() as u32);
-    let small = if k < 1.0 { img.resize_exact(sw, sh, image::imageops::FilterType::Triangle) } else { img };
-    let mut jpg = Vec::new();
-    small
-        .to_rgb8()
-        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut Cursor::new(&mut jpg), 80))
-        .map_err(|e| e.to_string())?;
+    let mut picture = json!({"type":"image", "mimeType":"image/jpeg"});
+    picture["data"] = Value::String(data);
     Ok(vec![
         text(tr!(
             "截图 {sw}×{sh}（设备 {w}×{h}）。tap / swipe 的坐标请用这张截图的像素坐标。",
             "Screenshot {sw}×{sh} (device {w}×{h}). Use pixel coordinates of this screenshot for tap / swipe."
         )),
-        json!({"type": "image", "data": util::base64(&jpg), "mimeType": "image/jpeg"}),
+        picture,
     ])
 }
 
@@ -512,7 +557,8 @@ fn ui_nodes(nodes: &[HashMap<String, String>]) -> Vec<Value> {
 
 async fn read_screen(st: &AppState, s: &str) -> Result<Vec<Value>, String> {
     st.agent.emit(s, json!({"action": "look", "label": tr!("读取界面", "Reading the screen")}));
-    let nodes = dump_ui(st, s).await?;
+    let (nodes, fg) = tokio::join!(dump_ui(st, s), foreground(st, s));
+    let nodes = nodes?;
     let (w, h) = screen_of(&nodes);
     let k = scale_for(w, h);
     let (lines, elems) = describe(&nodes, k);
@@ -520,7 +566,6 @@ async fn read_screen(st: &AppState, s: &str) -> Result<Vec<Value>, String> {
         d.screen = Some((w, h));
         d.elements = elems;
     });
-    let fg = foreground(st, s).await;
     let (sw, sh) = (((w as f64) * k).round(), ((h as f64) * k).round());
     let head = tr!(
         "前台：{fg}\n屏幕：{sw}×{sh}（截图坐标）\n元素（[编号] 类型 \"文字\" desc=说明 id=资源ID @(中心坐标) 状态）：",
@@ -533,11 +578,12 @@ async fn read_screen(st: &AppState, s: &str) -> Result<Vec<Value>, String> {
 
 /// 当前屏幕尺寸；还不知道时截一次图
 async fn screen(st: &AppState, s: &str) -> Result<(u32, u32), String> {
-    if let Some(v) = st.agent.get(s).screen {
+    if let Some(v) = st.agent.screen_size(s) {
         return Ok(v);
     }
-    let img = screencap(st, s).await?;
-    let v = (img.width(), img.height());
+    let raw = capture_bytes(st, s).await?;
+    let v = image::ImageReader::new(Cursor::new(raw)).with_guessed_format()
+        .map_err(|e| e.to_string())?.into_dimensions().map_err(|e| e.to_string())?;
     st.agent.update(s, |d| d.screen = Some(v));
     Ok(v)
 }
@@ -559,8 +605,7 @@ async fn input(st: &AppState, s: &str, cmd: &str) -> Result<(), String> {
 async fn tap(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, String> {
     let scr = screen(st, s).await?;
     let (x, y, what) = if let Some(i) = arg_f64(a, "element") {
-        let el = st.agent.get(s).elements;
-        let (x, y, label) = el.get(i as usize).cloned().ok_or_else(|| tr!("元素编号 {i} 不存在，请先调用 read_screen", "Element {i} not found; call read_screen first"))?;
+        let (x, y, label) = st.agent.element(s, i as usize).ok_or_else(|| tr!("元素编号 {i} 不存在，请先调用 read_screen", "Element {i} not found; call read_screen first"))?;
         (x, y, format!("“{label}”"))
     } else {
         let (x, y) = (arg_f64(a, "x"), arg_f64(a, "y"));
@@ -571,6 +616,14 @@ async fn tap(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, String> {
     let long = a.get("long").and_then(|v| v.as_bool()).unwrap_or(false);
     let label = if long { tr!("长按 {what}", "Long press {what}") } else { tr!("点击 {what}", "Tap {what}") };
     st.agent.emit(s, json!({"action": "tap", "x": x as f64 / scr.0 as f64, "y": y as f64 / scr.1 as f64, "label": label}));
+    if crate::ios::matches(s) {
+        let p = (x as f64 / scr.0 as f64, y as f64 / scr.1 as f64);
+        crate::ios::gesture(st, s, p, p, if long { 800 } else { 0 }).await?;
+        return Ok(vec![text(tr!("已{label}", "Done: {label}"))]);
+    }
+    if !long && st.mirrors.get(s).is_some_and(|m| m.agent_tap(x, y, scr)) {
+        return Ok(vec![text(tr!("已{label}", "Done: {label}"))]);
+    }
     if crate::is_harmony(st, s).await {
         let cmd = if long { format!("uitest uiInput longClick {x} {y}") } else { format!("uitest uiInput click {x} {y}") };
         input(st, s, &cmd).await?;
@@ -607,7 +660,9 @@ async fn swipe(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, String> 
     let ms = arg_f64(a, "duration_ms").unwrap_or(300.0).clamp(50.0, 5000.0) as u32;
     let label = tr!("滑动", "Swipe");
     st.agent.emit(s, json!({"action": "swipe", "x": x1 / w, "y": y1 / h, "x2": x2 / w, "y2": y2 / h, "label": label}));
-    if crate::is_harmony(st, s).await {
+    if crate::ios::matches(s) {
+        crate::ios::gesture(st, s, (x1 / w, y1 / h), (x2 / w, y2 / h), ms).await?;
+    } else if crate::is_harmony(st, s).await {
         let dist = (x2 - x1).hypot(y2 - y1).max(1.0);
         let speed = ((dist / (ms as f64 / 1000.0)).round() as u32).clamp(200, 15000);
         input(st, s, &format!("uitest uiInput swipe {} {} {} {} {speed}", x1 as i32, y1 as i32, x2 as i32, y2 as i32)).await?;
@@ -638,6 +693,11 @@ async fn press_key(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, Stri
     let key = arg_str(a, "key").ok_or_else(|| tr!("缺少 key", "Missing key"))?.to_ascii_lowercase();
     let label = tr!("按键 {key}", "Key {key}");
     st.agent.emit(s, json!({"action": "key", "label": label}));
+    if crate::ios::matches(s) {
+        let code = key_code(&key).ok_or_else(|| tr!("不支持的 iOS 按键", "Unsupported iOS key"))?;
+        crate::ios::key(st, s, code).await?;
+        return Ok(vec![text(tr!("已按 {key}", "Pressed {key}"))]);
+    }
     if crate::is_harmony(st, s).await {
         match key.as_str() {
             "wakeup" => input(st, s, "power-shell wakeup").await?,
@@ -677,6 +737,10 @@ async fn type_text(st: &AppState, s: &str, a: &Value) -> Result<Vec<Value>, Stri
     let preview: String = t.chars().take(30).collect();
     let label = tr!("输入 “{preview}”", "Type “{preview}”");
     st.agent.emit(s, json!({"action": "type", "label": label}));
+    if crate::ios::matches(s) {
+        crate::ios::type_text(st, s, t, a["submit"].as_bool().unwrap_or(false)).await?;
+        return Ok(vec![text(tr!("已输入", "Typed"))]);
+    }
     paste_text(st, s, t).await?;
     if a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false) {
         if crate::is_harmony(st, s).await {
@@ -696,12 +760,23 @@ pub(crate) async fn paste_text(st: &AppState, s: &str, t: &str) -> Result<(), St
         let escaped = t.replace('\'', "'\\''");
         return input(st, s, &format!("uinput -K -t '{escaped}'")).await;
     }
-    let saved = get_clipboard(st, s).await.ok();
-    set_clipboard(st, s, t, true).await?;
-    if let Some(orig) = saved {
-        let _ = set_clipboard(st, s, &orig, false).await;
-    }
-    Ok(())
+    let text = t.to_owned();
+    let pasted = with_control(st, s, |mut ctl| async move {
+        send_ctl(&mut ctl, control::Ctl::GetClipboard).await?;
+        // A timed-out read may leave a partial packet. Reconnect before sending any input.
+        let Ok(Some(saved)) = tokio::time::timeout(Duration::from_millis(600), device_msg(&mut ctl, 0)).await else {
+            return Ok(false);
+        };
+        write_clipboard(&mut ctl, text, true, 1).await?;
+        let _ = write_clipboard(&mut ctl, saved, false, 2).await;
+        Ok(true)
+    }).await?;
+    if pasted { Ok(()) } else { set_clipboard(st, s, t, true).await }
+}
+
+async fn write_clipboard(ctl: &mut TcpStream, text: String, paste: bool, seq: u64) -> Result<(), String> {
+    send_ctl(ctl, control::Ctl::Clipboard { text, paste, seq }).await?;
+    device_msg(ctl, seq).await.map(|_| ()).ok_or_else(|| tr!("设备没有确认输入", "The device did not confirm the input"))
 }
 
 /// 设置设备剪贴板（paste 时同时粘贴到当前输入框）
@@ -715,9 +790,7 @@ pub(crate) async fn set_clipboard(st: &AppState, s: &str, t: &str, paste: bool) 
     }
     let t = t.to_string();
     with_control(st, s, |mut ctl| async move {
-        send_ctl(&mut ctl, control::Ctl::Clipboard { text: t, paste, seq: 1 }).await?;
-        // 等设备确认（ACK_CLIPBOARD），确认后粘贴已完成
-        device_msg(&mut ctl, 1).await.map(|_| ()).ok_or_else(|| tr!("设备没有确认输入", "The device did not confirm the input"))
+        write_clipboard(&mut ctl, t, paste, 1).await
     })
     .await
 }
@@ -771,13 +844,14 @@ async fn send_ctl(ctl: &mut TcpStream, c: control::Ctl) -> Result<(), String> {
     Ok(())
 }
 
-/// 等设备发来某类消息（0 剪贴板内容，1 剪贴板确认），最多 5 秒
-async fn device_msg(ctl: &mut TcpStream, want: u8) -> Option<String> {
+/// 等剪贴板内容（0）或指定序号的确认，最多 5 秒
+async fn device_msg(ctl: &mut TcpStream, want: u64) -> Option<String> {
     let read = async {
         loop {
             match ctl.read_u8().await.ok()? {
                 0 => {
                     let n = ctl.read_u32().await.ok()?;
+                    if n > 1 << 20 { return None; }
                     let mut buf = vec![0u8; n as usize];
                     ctl.read_exact(&mut buf).await.ok()?;
                     if want == 0 {
@@ -785,8 +859,8 @@ async fn device_msg(ctl: &mut TcpStream, want: u8) -> Option<String> {
                     }
                 }
                 1 => {
-                    ctl.read_u64().await.ok()?;
-                    if want == 1 {
+                    let seq = ctl.read_u64().await.ok()?;
+                    if want != 0 && want == seq {
                         return Some(String::new());
                     }
                 }
@@ -850,6 +924,7 @@ where
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let ctl = ctl.ok_or_else(|| tr!("无法启动输入通道（scrcpy-server）", "Cannot start the input channel (scrcpy-server)"))?;
+        let _ = ctl.set_nodelay(true);
         let r = f(ctl).await;
         let _ = child.kill().await;
         r

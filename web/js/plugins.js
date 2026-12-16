@@ -1773,6 +1773,7 @@ function pluginToolbarEntries(devId, pinned) {
 }
 
 function pluginViewerUpdate(v) {
+  if (v.ios) return;
   if (!v || !v.plugBtn) return;
   const devId = pluginDevId(v.host, v.dev.serial);
   const panels = pluginPanelsFor(devId, 'device');

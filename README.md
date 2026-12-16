@@ -2,11 +2,12 @@
 
 [简体中文](README.zh-CN.md)
 
-See and control Android devices from your computer — not only the ones plugged into it, but also those plugged into other computers on your LAN.
+See and control Android and HarmonyOS devices connected to local or remote computers. Experimental USB support is available for iPhone and iPad.
 
 ![DroidBridge](docs/screenshots/en/1-desktop-dark.png)
 
 - **Mirror & control** — low-latency hardware-encoded mirroring powered by [scrcpy](https://github.com/Genymobile/scrcpy); touch, multi-touch, scroll, keyboard, clipboard, screenshots, screen recording
+- **[Experimental iOS USB support](docs/ios.zh-CN.md)** uses native Rust with CoreDevice on prepared iOS 27+ devices or a running, signed WebDriverAgent on older systems. Physical devices still need validation.
 - **Many computers, one view** — run DroidBridge on every computer with phones attached; computers on the same LAN are discovered automatically and added with one click
 - **Wireless adb** — pair with a QR code or pairing code (Android 11+), connect by IP, or switch a USB device to Wi-Fi
 - **Auto-reconnect** — after a cable is re-plugged, the device reboots or Wi-Fi drops, mirroring resumes by itself (and falls back to USB / Wi-Fi if the same phone is reachable another way)
@@ -418,6 +419,8 @@ Binary messages on `/ws/stream` are `[flags u8][pts u64 BE][H.264 Annex-B]` (fla
 - AI: record actions as replayable scripts, wait for elements, run on many devices in parallel
 - Performance recording and export
 - iOS devices (via WebDriverAgent)
+
+[Performance measurements](docs/performance.zh-CN.md) include before-and-after comparisons, a 96-device simulation and reproduction steps in Chinese.
 
 ## Acknowledgements
 

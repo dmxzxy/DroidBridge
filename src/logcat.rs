@@ -588,7 +588,7 @@ pub async fn keeper(st: Arc<AppState>) {
     let _ = tokio::task::spawn_blocking(move || remove_stale(&dir)).await;
     loop {
         if let Ok(list) = crate::local_devices(&st).await {
-            let online: Vec<&adb::Device> = list.iter().filter(|d| d.state == "device").collect();
+            let online: Vec<&adb::Device> = list.iter().filter(|d| d.state == "device" && d.kind != adb::DeviceKind::Ios).collect();
             {
                 let stores = st.logs.stores.lock().unwrap();
                 st.logs.tasks.lock().unwrap().retain(|key, (serial, task)| {

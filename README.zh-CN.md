@@ -2,11 +2,12 @@
 
 [English](README.md)
 
-在电脑上查看并操作安卓设备的屏幕——不只是插在本机上的，还包括插在局域网里其他电脑上的。
+在电脑上查看并操作本机和远程电脑连接的安卓、鸿蒙设备，实验性支持通过 USB 连接的 iPhone 和 iPad。
 
 ![DroidBridge](docs/screenshots/zh/1-desktop-dark.png)
 
 - **投屏与操作**：基于 [scrcpy](https://github.com/Genymobile/scrcpy) 的设备端硬件编码，低延迟；支持点击、多指触控、滚轮、键盘、剪贴板、截图、录屏
+- **[iOS USB 投屏（实验性）](docs/ios.zh-CN.md)** 使用内置 Rust 后端。iOS 27 及以上优先通过 CoreDevice 连接，旧版可连接已运行的 WebDriverAgent。需要设备端准备，尚未完成真机验收。
 - **多电脑统一管理**：每台插着手机的电脑运行一个 DroidBridge；同一局域网内的电脑会被自动发现，点一下即可添加
 - **无线 adb**：扫码或配对码配对（Android 11+）、按 IP 连接，或把 USB 设备切换为无线
 - **断线自动重连**：重新插拔、手机重启或 Wi-Fi 断开后自动恢复投屏；同一台手机另有 USB / 无线连接时会自动切换过去
@@ -328,6 +329,8 @@ sh tools/package-linux.sh 0.2.0             # Linux
 - AI：把操作录成可重复执行的脚本、等待元素出现、多设备并行执行
 - 性能数据记录与导出
 - iOS 设备（基于 WebDriverAgent）
+
+[投屏与 MCP 性能实测](docs/performance.zh-CN.md)包含优化前后对比、96 路模拟设备压力测试和复跑方法。
 
 ## 致谢
 

@@ -313,6 +313,7 @@ function devRow(hst, d, modelCnt, showHostTag) {
   }, h('span', { class: 'dot ' + (ready ? 'ok' : 'warn') }),
     h('div', { class: 't' }, h('b', {}, alias || d.model || d.serial)),
     d.wireless ? h('span', { class: 'wl', html: svg('wifi') }) : null,
+    d.kind === 'ios' ? h('span', { class: 'meta-tag' }, 'iOS ' + d.product + (d.device === 'wda' ? ' · WDA' : '')) : null,
     d.kind === 'harmony' ? h('span', { class: 'meta-tag' }, t('鸿蒙')) : null,
     tagText ? h('span', { class: 'meta-tag' }, tagText) : null,
     showHostTag && hst.remote ? h('span', { class: 'meta-tag host-tag', title: hst.name }, hst.name) : null,
@@ -390,16 +391,18 @@ function deviceItems(hst, dev) {
       ? { icon: 'x', label: t('关闭投屏'), fn: () => open.close() }
       : { icon: 'phone', label: t('开始投屏'), fn: () => openViewer(hst, dev) }) : null,
     ready ? '-' : null,
+    ...(dev.kind === 'ios' ? [] : [
     ready ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
     ready ? { icon: 'folder', label: t('文件管理…'), fn: () => open ? open.toggleFiles(true) : filesDialog(hst, dev) } : null,
     ready ? '-' : null,
-    ...pluginMenuItems(hst, 'device', { serial: dev.serial }),
+    ...pluginMenuItems(hst, 'device', { serial: dev.serial })]),
     { icon: 'edit', label: t('设置备注名…'), fn: () => editDevAlias(hst, dev) },
     { icon: 'copy', label: t('复制序列号'), fn: () => copyText(dev.serial) },
   ];
 }
 /** “⋯”按钮：只放管理类操作（点设备行本身就是开始投屏） */
 function deviceMenu(anchor, hst, dev) {
+  if (dev.kind === 'ios') return menu(anchor, deviceItems(hst, dev));
   menu(anchor, [
     { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) },
     { icon: 'folder', label: t('文件管理…'), fn: () => filesDialog(hst, dev) },

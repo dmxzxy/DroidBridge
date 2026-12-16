@@ -26,7 +26,10 @@ use tokio::sync::{mpsc, oneshot};
 /// AI 操作时的特殊控制者 id
 const AI: &str = "ai";
 /// 每个观看者的发送队列容量
-const QUEUE: usize = 64;
+const QUEUE: usize = 16;
+// Saturated input must not accumulate stale moves behind a stalled device.
+const CONTROL_QUEUE: usize = 128;
+const RELEASE_RESERVE: usize = 16;
 /// 闲置多久自动释放控制权
 const IDLE_RELEASE: Duration = Duration::from_secs(3);
 /// 安全上限：控制者长时间没动静时，即使还按着也允许别人接管
@@ -90,7 +93,7 @@ pub(crate) struct SourceCtx {
     pub state: Arc<AppState>,
     pub opts: StreamOpts,
     /// 共用层发来的指令
-    pub ctl: mpsc::UnboundedReceiver<Cmd>,
+    pub ctl: mpsc::Receiver<Cmd>,
     /// 停止会话
     pub stop: oneshot::Receiver<()>,
     /// 启动完成后告知共用层：成功，或失败原因
@@ -362,7 +365,7 @@ struct MirrorState {
     opts: StreamOpts,
     running: bool,
     /// 控制通道（会话运行中）：共用层把指令交给画面来源
-    ctl: Option<mpsc::UnboundedSender<Cmd>>,
+    ctl: Option<mpsc::Sender<Cmd>>,
     /// 当前会话的画面来源（会话运行中）
     source: Option<Arc<dyn Source>>,
     /// 观看者（按加入顺序）
@@ -483,6 +486,7 @@ pub struct Mirror {
 /// 本机所有共享会话（serial → Mirror）
 #[derive(Default)]
 pub struct Mirrors {
+    pub(crate) ios: crate::ios::Hub,
     map: Mutex<HashMap<String, Arc<Mirror>>>,
 }
 
@@ -616,6 +620,27 @@ impl Mirror {
         self.st.lock().unwrap().session
     }
 
+    // Queue both halves atomically with respect to viewer input. Never retry a
+    // partially executed gesture through adb. The agent event handles ownership.
+    pub(crate) fn agent_tap(&self, x: i32, y: i32, screen: (u32, u32)) -> bool {
+        let st = self.st.lock().unwrap();
+        let (Some(tx), Some((w, h))) = (&st.ctl, st.session) else { return false };
+        if !st.running || !st.pointers.is_empty() || st.source.as_ref().map(|s| s.kind()) != Some("android")
+            || tx.capacity() <= RELEASE_RESERVE + 2 || w == 0 || h == 0 || (w > h) != (screen.0 > screen.1) {
+            return false;
+        }
+        let Ok(permits) = tx.try_reserve_many(2) else { return false };
+        for (action, permit) in (0..=1).zip(permits) {
+            let touch = control::Ctl::Touch {
+                action, id: -1, x, y, w: screen.0 as u16, h: screen.1 as u16,
+                p: if action == 0 { 1.0 } else { 0.0 }, buttons: 0,
+            };
+            permit.send(Cmd::Ctl(touch.scale(w, h)));
+        }
+        note_input(&self.serial);
+        true
+    }
+
     /// 插件侧直接向已运行的画面来源注入指令（自动按当前视频尺寸缩放坐标，不抢占人工仲裁锁）
     pub fn inject_ctl(self: &Arc<Self>, ctl: &control::Ctl) -> bool {
         let (tx, session, source) = {
@@ -648,7 +673,10 @@ impl Mirror {
         if let control::Ctl::Clipboard { text, paste: false, .. } = &scaled {
             self.st.lock().unwrap().clip_cache = ClipCache::Known(text.clone());
         }
-        tx.send(Cmd::Ctl(scaled)).is_ok()
+        if tx.capacity() <= RELEASE_RESERVE && matches!(scaled, control::Ctl::Touch { action: 0 | 2, .. } | control::Ctl::Key { action: 0, .. }) {
+            return false;
+        }
+        tx.try_send(Cmd::Ctl(scaled)).is_ok()
     }
 
     /// 这条指令在这台设备上是否要经过剪贴板（安卓）；鸿蒙直接输入
@@ -731,7 +759,7 @@ impl Mirror {
         if lagging && st.last_reset.is_none_or(|t| now.duration_since(t) >= RESET_INTERVAL) {
             let ctl = st.ctl.clone();
             if let Some(ctl) = ctl {
-                let _ = ctl.send(Cmd::ResetVideo);
+                let _ = ctl.try_send(Cmd::ResetVideo);
                 st.last_reset = Some(now);
             }
         }
@@ -799,7 +827,7 @@ impl Mirror {
             st.clip_waiter = Some(tx);
             st.ctl.clone()
         };
-        if ctl?.send(Cmd::Ctl(control::Ctl::GetClipboard)).is_err() {
+        if ctl?.try_send(Cmd::Ctl(control::Ctl::GetClipboard)).is_err() {
             self.st.lock().unwrap().clip_waiter = None;
             return None;
         }
@@ -827,14 +855,16 @@ impl Mirror {
             st.clip_seq += 1;
             let seq = st.clip_seq;
             st.ack_waiter = Some((seq, tx));
-            st.clip_written.push((text.clone(), Instant::now()));
+            let now = Instant::now();
+            st.clip_written.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(3));
+            st.clip_written.push((text.clone(), now));
             (seq, st.ctl.clone())
         };
         let msg = control::Ctl::Clipboard { text, paste, seq };
         // 插件直接写控制通道（和 inject_ctl 一致，不参与人工仲裁）
         let r = match who {
             Typer::Viewer(vid) => self.send_control(vid, &msg, Instant::now()),
-            Typer::Plugin => ctl.map(|c| c.send(Cmd::Ctl(msg.clone())).is_ok()).map_or(SendResult::NoSession, |ok| if ok { SendResult::Sent { changed: false } } else { SendResult::NoSession }),
+            Typer::Plugin => ctl.map(|c| c.try_send(Cmd::Ctl(msg.clone())).is_ok()).map_or(SendResult::NoSession, |ok| if ok { SendResult::Sent { changed: false } } else { SendResult::NoSession }),
         };
         let sent = matches!(r, SendResult::Sent { .. });
         let confirmed = sent && matches!(tokio::time::timeout(Duration::from_millis(1500), rx).await, Ok(Ok(())));
@@ -851,7 +881,7 @@ impl Mirror {
     fn queue_paste(self: &Arc<Self>, who: Typer, text: String, en: bool) -> bool {
         let start = {
             let mut st = self.st.lock().unwrap();
-            if st.ctl.is_none() {
+            if st.ctl.is_none() || st.typing.len() >= 32 {
                 return false;
             }
             st.typing.push_back((who, text));
@@ -983,7 +1013,7 @@ impl Mirror {
             (st.clip_saved.take(), st.ctl.clone(), st.viewers.iter().map(|v| v.tx.clone()).collect::<Vec<_>>())
         };
         let Some(saved) = saved.flatten() else { return };
-        let sent = ctl.map(|c| c.send(Cmd::Ctl(control::Ctl::Clipboard { text: saved, paste: false, seq: 0 })).is_ok()).unwrap_or(false);
+        let sent = ctl.map(|c| c.try_send(Cmd::Ctl(control::Ctl::Clipboard { text: saved, paste: false, seq: 0 })).is_ok()).unwrap_or(false);
         if !sent {
             tracing::warn!("session over before the device clipboard could be restored ({})", self.serial);
             let msg = tr!("连接已断开，没能恢复手机剪贴板，手机上留下的可能是刚输入的文字", "The connection closed before the device clipboard could be restored; it may still contain the text just typed");
@@ -1017,7 +1047,7 @@ impl Mirror {
             return false;
         }
         let Some(ctl) = st.ctl.clone() else { return false };
-        let _ = ctl.send(Cmd::ResetVideo);
+        let _ = ctl.try_send(Cmd::ResetVideo);
         st.last_reset = Some(now);
         true
     }
@@ -1027,6 +1057,9 @@ impl Mirror {
         let delta = down_delta(ctl);
         let mut st = self.st.lock().unwrap();
         let Some(tx) = st.ctl.clone() else { return SendResult::NoSession };
+        if tx.capacity() <= RELEASE_RESERVE && !matches!(ctl, control::Ctl::Touch { action: 1 | 3, .. } | control::Ctl::Key { action: 1, .. } | control::Ctl::Back { action: 1 }) {
+            return SendResult::Busy;
+        }
         let before = st.arb.controller().map(str::to_string);
         // 只有“按下”才能取得控制权；别人的移动 / 抬起（按下时被拒绝了）直接丢弃
         if before.as_deref() != Some(vid) && matches!(ctl, control::Ctl::Touch { action, .. } if *action != 0) {
@@ -1039,7 +1072,7 @@ impl Mirror {
         if changed {
             // 接管：前一个控制者还按着的触点先取消
             for c in st.cancel_pointers() {
-                let _ = tx.send(c);
+                let _ = tx.try_send(c);
             }
         }
         st.arb.count(delta);
@@ -1053,7 +1086,7 @@ impl Mirror {
                 }
             }
         }
-        let _ = tx.send(Cmd::Ctl(ctl.clone()));
+        if tx.try_send(Cmd::Ctl(ctl.clone())).is_err() { return SendResult::NoSession; }
         note_input(&self.serial);
         SendResult::Sent { changed }
     }
@@ -1122,7 +1155,10 @@ impl Mirror {
         // Ctl::Text（ASCII 按键）直接走 scrcpy 原生注入，不碰剪贴板、不卡顿，也支持密码框和锁屏
         if let control::Ctl::Clipboard { text, paste: true, .. } = &ctl {
             if self.via_clipboard(&ctl) {
-                self.queue_paste(Typer::Viewer(vid.to_string()), text.clone(), crate::i18n::is_en());
+                if !self.queue_paste(Typer::Viewer(vid.to_string()), text.clone(), crate::i18n::is_en()) {
+                    self.send_log(vid, &tr!("输入队列繁忙", "Input queue is busy"));
+                    return None;
+                }
                 return Some(ctl);
             }
         }
@@ -1171,7 +1207,7 @@ impl Mirror {
                         let cancels = st.cancel_pointers();
                         if let Some(ctl) = st.ctl.clone() {
                             for p in cancels {
-                                let _ = ctl.send(p);
+                                let _ = ctl.try_send(p);
                             }
                         }
                     }
@@ -1192,7 +1228,7 @@ impl Mirror {
         let cancels = st.cancel_pointers();
         if let Some(ctl) = st.ctl.clone() {
             for p in cancels {
-                let _ = ctl.send(p);
+                let _ = ctl.try_send(p);
             }
         }
         st.arb = Arbiter::default();
@@ -1223,7 +1259,7 @@ impl Mirror {
         }
         let ctl = st.ctl.clone();
         if let Some(ctl) = ctl {
-            let _ = ctl.send(Cmd::ResetVideo);
+            let _ = ctl.try_send(Cmd::ResetVideo);
             st.last_reset = Some(now);
         }
     }
@@ -1324,7 +1360,7 @@ impl Mirror {
                 st.arb.release();
                 if let Some(ctl) = st.ctl.clone() {
                     for p in cancels {
-                        let _ = ctl.send(p);
+                        let _ = ctl.try_send(p);
                     }
                 }
             }
@@ -1379,7 +1415,7 @@ impl Mirror {
         } else {
             (tr!("设备端画面服务未能启动", "The device-side screen service did not start"), tr!("连接设备端画面服务超时", "Timed out connecting to the device-side screen service"))
         };
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = mpsc::channel(CONTROL_QUEUE);
         let (stop_tx, stop_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let generation = {
@@ -1475,7 +1511,7 @@ async fn session_task(
     source: Arc<dyn Source>,
     opts: StreamOpts,
     generation: u64,
-    ctl_rx: mpsc::UnboundedReceiver<Cmd>,
+    ctl_rx: mpsc::Receiver<Cmd>,
     stop_rx: oneshot::Receiver<()>,
     ready: oneshot::Sender<Result<(), String>>,
 ) {
@@ -1522,6 +1558,14 @@ pub(crate) async fn idle_ticker(mirror: Arc<Mirror>) {
 // ---------------------------------------------------------------- 观看者
 
 /// 处理一个观看者的 WebSocket：加入共享会话、转发控制指令、离开时清理
+// A stalled peer must not hold its socket and queued video after disconnect.
+async fn finish_writer(mut writer: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        writer.abort();
+        let _ = writer.await;
+    }
+}
+
 pub async fn run_session(state: Arc<AppState>, serial: String, opts: StreamOpts, guest: Guest, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(QUEUE);
@@ -1560,7 +1604,7 @@ pub async fn run_session(state: Arc<AppState>, serial: String, opts: StreamOpts,
                 // 所有观看者（含自己）已经收到 error，WebSocket 会被关闭
                 tracing::warn!("[{serial}] join failed: {e}");
                 drop(out_tx);
-                let _ = writer.await;
+                finish_writer(writer).await;
                 return;
             }
         }
@@ -1568,7 +1612,7 @@ pub async fn run_session(state: Arc<AppState>, serial: String, opts: StreamOpts,
     let Some(mirror) = joined else {
         let _ = out_tx.try_send(text(json!({"type":"error","msg":tr!("无法加入共享会话，请稍后重试", "Cannot join the shared session, please try again")})));
         drop(out_tx);
-        let _ = writer.await;
+        finish_writer(writer).await;
         return;
     };
 
@@ -1596,7 +1640,7 @@ pub async fn run_session(state: Arc<AppState>, serial: String, opts: StreamOpts,
     }
     mirror.leave(&state, &vid, conn).await;
     drop(out_tx);
-    let _ = writer.await;
+    finish_writer(writer).await;
 }
 
 #[cfg(test)]
@@ -1875,7 +1919,7 @@ mod tests {
     }
 
     /// 模拟设备端：收到读取请求回复剪贴板内容（reply=false 时不回复），收到写入后确认序号；收到的指令记在 log 里
-    fn fake_device(m: Arc<Mirror>, mut rx: mpsc::UnboundedReceiver<Cmd>, reply: bool, log: Arc<Mutex<Vec<String>>>) {
+    fn fake_device(m: Arc<Mirror>, mut rx: mpsc::Receiver<Cmd>, reply: bool, log: Arc<Mutex<Vec<String>>>) {
         tokio::spawn(async move {
             while let Some(Cmd::Ctl(c)) = rx.recv().await {
                 log.lock().unwrap().push(serde_json::to_string(&c).unwrap());
@@ -1915,7 +1959,7 @@ mod tests {
         let m = Arc::new(Mirror::new("abc", opts()));
         let (v, mut rx) = viewer("v1", "小王", false);
         let log = Arc::new(Mutex::new(Vec::new()));
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = mpsc::channel(CONTROL_QUEUE);
         {
             let mut st = m.st.lock().unwrap();
             st.ctl = Some(ctl_tx);
@@ -1961,7 +2005,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     /// 简单的假设备：记录收到的指令；按设置回复读取请求和确认，不回传
-    fn plain_device(m: Arc<Mirror>, mut rx: mpsc::UnboundedReceiver<Cmd>, log: Arc<Mutex<Vec<String>>>, reply_get: bool, ack: bool) {
+    fn plain_device(m: Arc<Mirror>, mut rx: mpsc::Receiver<Cmd>, log: Arc<Mutex<Vec<String>>>, reply_get: bool, ack: bool) {
         tokio::spawn(async move {
             while let Some(Cmd::Ctl(c)) = rx.recv().await {
                 log.lock().unwrap().push(serde_json::to_string(&c).unwrap());
@@ -1976,7 +2020,7 @@ mod tests {
 
     async fn setup(log: Arc<Mutex<Vec<String>>>, viewers: &[&str], reply_get: bool, ack: bool) -> (Arc<Mirror>, Vec<mpsc::Receiver<Message>>) {
         let m = Arc::new(Mirror::new("abc", opts()));
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = mpsc::channel(CONTROL_QUEUE);
         let mut rxs = Vec::new();
         {
             let mut st = m.st.lock().unwrap();
@@ -2094,7 +2138,7 @@ mod tests {
         let m = Arc::new(Mirror::new("abc", opts()));
         let (v, mut rx) = viewer("v1", "小王", false);
         let log = Arc::new(Mutex::new(Vec::new()));
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = mpsc::channel(CONTROL_QUEUE);
         {
             let mut st = m.st.lock().unwrap();
             st.ctl = Some(ctl_tx);

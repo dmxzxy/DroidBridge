@@ -1,0 +1,24 @@
+{"run": "mcp", "case": "ping", "peers": 0, "n": 100, "p50_ms": 0.238, "p95_ms": 0.313, "http_body_bytes": 36}
+{"run": "mcp", "case": "tools/list", "peers": 0, "n": 100, "p50_ms": 0.66, "p95_ms": 1.164, "http_body_bytes": 9032}
+{"run": "mcp", "case": "list_devices", "peers": 0, "n": 20, "p50_ms": 0.208, "p95_ms": 0.344, "http_body_bytes": 110}
+{"run": "mcp", "case": "read_screen", "peers": 0, "n": 20, "p50_ms": 77.0, "p95_ms": 94.04, "http_body_bytes": 7766}
+{"run": "mcp", "case": "tap", "peers": 0, "n": 20, "p50_ms": 36.999, "p95_ms": 40.589, "http_body_bytes": 91}
+{"run": "mcp", "case": "screenshot", "peers": 0, "n": 30, "p50_ms": 168.892, "p95_ms": 235.112, "http_body_bytes": 144423, "jpeg_bytes": 108148, "dimensions": [706, 1568]}
+{"run": "mcp", "case": "screenshot_rss", "png_bytes": 229100, "before_mib": 20.38, "peak_mib": 60.9, "after_mib": 20.93}
+{"run": "mcp", "case": "list_devices", "peers": 3, "n": 20, "p50_ms": 185.041, "p95_ms": 230.448, "http_body_bytes": 110}
+{"run": "mcp", "case": "read_screen", "peers": 3, "n": 20, "p50_ms": 260.417, "p95_ms": 324.415, "http_body_bytes": 7766}
+{"run": "mcp", "case": "tap", "peers": 3, "n": 20, "p50_ms": 219.463, "p95_ms": 262.54, "http_body_bytes": 91}
+{"run": "mcp", "case": "type_text", "peers": 0, "n": 20, "p50_ms": 377.575, "p95_ms": 435.778, "http_body_bytes": 110}
+{"run": "mcp", "case": "four_screens", "batches": 10, "p50_ms": 227.408, "p95_ms": 299.428, "before_mib": 15.89, "peak_mib": 181.15, "after_mib": 21.2}
+{"run": "stream", "case": "stream", "viewers": 1, "sent": 300, "source_fps": 60.0, "received": [300], "p50_ms": 0.704, "p95_ms": 1.076, "idle_mib": 16.11, "peak_mib": 20.44}
+{"run": "stream", "case": "stream", "viewers": 4, "sent": 300, "source_fps": 59.99, "received": [300, 300, 300, 300], "p50_ms": 0.887, "p95_ms": 1.591, "idle_mib": 15.98, "peak_mib": 21.07}
+{"run": "chrome", "case": "codec_probe", "browser": "159.0.8154.59", "hevc": [{"codec": "hev1.1.6.L93.B0", "frames": 1}, {"codec": "hvc1.1.6.L93.B0", "frames": 1}]}
+{"run": "chrome", "case": "current", "received": 300, "decoded": 300, "drawn": 297, "fps": 59.34, "mbps": 7.79, "draw_interval_p95_ms": 20.1, "checks": 297, "check_ms_per_second": 240.79}
+{"run": "chrome", "case": "every_sixth", "received": 300, "decoded": 300, "drawn": 294, "fps": 58.7, "mbps": 7.79, "draw_interval_p95_ms": 19.8, "checks": 49, "check_ms_per_second": 56.77}
+{"run": "chrome", "case": "every_sixth", "received": 300, "decoded": 300, "drawn": 299, "fps": 59.8, "mbps": 7.8, "draw_interval_p95_ms": 19.2, "checks": 49, "check_ms_per_second": 64.82}
+{"run": "chrome", "case": "current", "received": 301, "decoded": 300, "drawn": 299, "fps": 59.8, "mbps": 7.82, "draw_interval_p95_ms": 19.1, "checks": 299, "check_ms_per_second": 315.57}
+{"run": "msedge", "case": "codec_probe", "browser": "157.0.4341.60", "hevc": [{"codec": "hev1.1.6.L93.B0", "frames": 0, "failure": "Unsupported configuration. Check isConfigSupported() and separately verify the description (if required) prior to calling configure()."}, {"codec": "hvc1.1.6.L93.B0", "frames": 0, "failure": "Unsupported configuration. Check isConfigSupported() and separately verify the description (if required) prior to calling configure()."}]}
+{"run": "msedge", "case": "current", "received": 301, "decoded": 301, "drawn": 290, "fps": 57.93, "mbps": 7.82, "draw_interval_p95_ms": 27.7, "checks": 290, "check_ms_per_second": 222.28}
+{"run": "msedge", "case": "every_sixth", "received": 300, "decoded": 300, "drawn": 289, "fps": 57.79, "mbps": 7.8, "draw_interval_p95_ms": 28.1, "checks": 48, "check_ms_per_second": 47.63}
+{"run": "msedge", "case": "every_sixth", "received": 300, "decoded": 300, "drawn": 292, "fps": 58.39, "mbps": 7.8, "draw_interval_p95_ms": 28, "checks": 48, "check_ms_per_second": 48.43}
+{"run": "msedge", "case": "current", "received": 300, "decoded": 300, "drawn": 294, "fps": 58.78, "mbps": 7.8, "draw_interval_p95_ms": 28, "checks": 294, "check_ms_per_second": 260.68}

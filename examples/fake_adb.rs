@@ -8,6 +8,7 @@
 //!   - `forward tcp:0 …`：打印 `$FAKE_ADB_PORT`（假设备的监听端口）后退出 0；
 //!   - `shell … app_process …`：一直不退出（模拟 scrcpy-server 常驻），被 kill 时结束；
 //!     设置了 `$FAKE_ADB_SAY` 时，先在 stdout、stderr 各输出一行含这段文字的设备日志；
+//!   - 性能测试可用 `$FAKE_ADB_FIXTURES` 指定目录，让 FAKE 设备返回预先生成的截图和界面树；
 //!   - 其他（`start-server`、`devices`、`push`、`forward --remove` …）：退出 0，没有输出。
 //!
 //! 构建：`cargo build --example fake_adb`。注意：`cargo test`（不加 target 过滤）会顺带构建 examples，
@@ -32,9 +33,26 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&args);
 
+    if let Some(dir) = std::env::var_os("FAKE_ADB_FIXTURES") {
+        let dir = std::path::PathBuf::from(dir);
+        let argv: Vec<_> = args.iter().map(String::as_str).collect();
+        match argv.as_slice() {
+            ["devices", "-l"] => print!("{}", std::fs::read_to_string(dir.join("devices.txt")).unwrap()),
+            ["-s", _, "exec-out", "screencap", "-p"] => {
+                std::io::stdout().write_all(&std::fs::read(dir.join("screen.png")).unwrap()).unwrap();
+            }
+            ["-s", _, "shell", cmd] if cmd.starts_with("uiautomator dump ") => {
+                print!("{}", std::fs::read_to_string(dir.join("ui.xml")).unwrap());
+            }
+            ["-s", _, "shell", cmd] if cmd.starts_with("dumpsys activity activities") => println!("topResumedActivity=demo.test/.Main"),
+            _ => {}
+        }
+    }
+
     // `-s SERIAL forward tcp:0 localabstract:scrcpy_xxx`：返回假设备的端口
     if args.windows(2).any(|w| w[0] == "forward" && w[1] == "tcp:0") {
-        let port = std::env::var("FAKE_ADB_PORT").unwrap_or_else(|_| "1".to_string());
+        let port = std::env::var(format!("FAKE_ADB_PORT_{}", args[1]))
+            .or_else(|_| std::env::var("FAKE_ADB_PORT")).unwrap_or_else(|_| "1".to_string());
         println!("{port}");
         let _ = std::io::stdout().flush();
         return;

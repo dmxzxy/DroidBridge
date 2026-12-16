@@ -3,7 +3,7 @@
 //! 服务只有三个方法：`onStart`（持续推送画面）、`onRequestIDRFrame`（请求关键帧）、`onEnd`。
 //! 每条消息是一帧画面：`payload` 里的 `data` 是 H.264，`flags` 8 = 参数集、2 = 关键帧、0 = 普通帧。
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use h2::client::{self, SendRequest};
 use http::Request;
 use std::time::{Duration, Instant};
@@ -94,7 +94,7 @@ impl Client {
         if resp.status() != http::StatusCode::OK {
             return Err(tr!("画面服务返回了 {status}", "The screen service returned {status}", status = resp.status()));
         }
-        Ok(Stream { body: resp.into_body(), buf: Vec::new() })
+        Ok(Stream { body: resp.into_body(), buf: BytesMut::new() })
     }
 
     /// 请求一帧关键帧。设备迟迟不应答（或不停下应答）时在 `IDR_TIMEOUT` 后报错，由调用的一方重新连接设备
@@ -120,7 +120,7 @@ impl Client {
 pub(crate) struct Stream {
     body: h2::RecvStream,
     /// 还没解析完的消息字节
-    buf: Vec<u8>,
+    buf: BytesMut,
 }
 
 impl Stream {
@@ -144,7 +144,7 @@ impl Stream {
 }
 
 /// 从缓冲区开头取出一条完整消息；不足一条时返回 None
-fn take_frame(buf: &mut Vec<u8>) -> Option<Frame> {
+fn take_frame(buf: &mut BytesMut) -> Option<Frame> {
     if buf.len() < HEADER {
         return None;
     }
@@ -156,9 +156,8 @@ fn take_frame(buf: &mut Vec<u8>) -> Option<Frame> {
     if buf.len() < HEADER + len {
         return None;
     }
-    let frame = decode(&buf[HEADER..HEADER + len]);
-    buf.drain(..HEADER + len);
-    frame
+    let msg = buf.split_to(HEADER + len).freeze();
+    decode(&msg.slice(HEADER..))
 }
 
 fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
@@ -179,7 +178,7 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 }
 
 /// `ParamValue`：字段 1 是整数，字段 5 是字节串
-fn value(w: &[u8]) -> (Option<u64>, Option<Bytes>) {
+fn value(w: &[u8]) -> (Option<u64>, Option<&[u8]>) {
     let (mut long, mut bytes) = (None, None);
     let mut i = 0;
     while i < w.len() {
@@ -197,7 +196,7 @@ fn value(w: &[u8]) -> (Option<u64>, Option<Bytes>) {
                 let Some(part) = w.get(i..i + n) else { break };
                 i += n;
                 if tag >> 3 == 5 {
-                    bytes = Some(Bytes::copy_from_slice(part));
+                    bytes = Some(part);
                 }
             }
             5 => i += 4,
@@ -209,7 +208,7 @@ fn value(w: &[u8]) -> (Option<u64>, Option<Bytes>) {
 }
 
 /// 解一条 `ReplyMessage`：字段 3 是键值表，键为 `data` / `flags` / `pts` / `len`
-fn decode(msg: &[u8]) -> Option<Frame> {
+fn decode(msg: &Bytes) -> Option<Frame> {
     let (mut flags, mut pts, mut data) = (0u8, 0u64, Bytes::new());
     let mut i = 0;
     while i < msg.len() {
@@ -254,7 +253,7 @@ fn decode(msg: &[u8]) -> Option<Frame> {
                 match key.as_str() {
                     "flags" => flags = long.unwrap_or(0) as u8,
                     "pts" => pts = long.unwrap_or(0),
-                    "data" => data = bytes.unwrap_or_default(),
+                    "data" => data = bytes.map(|part| msg.slice_ref(part)).unwrap_or_default(),
                     _ => {}
                 }
             }
@@ -282,7 +281,7 @@ mod tests {
 
     #[test]
     fn decode_config_frame() {
-        let f = decode(CONFIG).expect("frame");
+        let f = decode(&Bytes::from_static(CONFIG)).expect("frame");
         assert_eq!(f.flags, 8);
         assert_eq!(f.data.len(), 31);
         assert_eq!(&f.data[..5], &[0, 0, 0, 1, 0x67]);
@@ -292,7 +291,7 @@ mod tests {
     fn decode_multi_byte_varint() {
         // pts = 1_500_000_000（纳秒，占 5 个字节的 varint）
         let msg = [0x1a, 0x0d, 0x0a, 0x03, b'p', b't', b's', 0x12, 0x06, 0x08, 0x80, 0xde, 0xa0, 0xcb, 0x05];
-        let f = decode(&msg).expect("frame");
+        let f = decode(&Bytes::copy_from_slice(&msg)).expect("frame");
         assert_eq!(f.pts, 1_500_000_000);
         assert!(f.data.is_empty());
     }
@@ -305,7 +304,7 @@ mod tests {
             wire.extend_from_slice(&(msg.len() as u32).to_be_bytes());
             wire.extend_from_slice(msg);
         }
-        let mut buf = Vec::new();
+        let mut buf = BytesMut::new();
         buf.extend_from_slice(&wire[..40]);
         assert!(take_frame(&mut buf).is_none());
         buf.extend_from_slice(&wire[40..]);

@@ -1,0 +1,21 @@
+{"case": "ping", "peers": 0, "n": 100, "p50_ms": 0.243, "p95_ms": 0.298, "http_body_bytes": 36}
+{"case": "tools/list", "peers": 0, "n": 100, "p50_ms": 0.44, "p95_ms": 0.733, "http_body_bytes": 9094}
+{"case": "list_devices", "peers": 0, "n": 20, "p50_ms": 0.196, "p95_ms": 0.225, "http_body_bytes": 110}
+{"case": "read_screen", "peers": 0, "n": 20, "p50_ms": 43.615, "p95_ms": 48.462, "http_body_bytes": 7766}
+{"case": "tap", "peers": 0, "n": 20, "p50_ms": 39.593, "p95_ms": 43.937, "http_body_bytes": 91}
+{"case": "screenshot", "peers": 0, "n": 30, "p50_ms": 82.953, "p95_ms": 94.757, "http_body_bytes": 144447, "jpeg_bytes": 108168, "dimensions": [706, 1568]}
+{"case": "screenshot_rss", "png_bytes": 229100, "before_mib": 20.92, "peak_mib": 42.2, "after_mib": 21.61}
+{"case": "list_devices", "peers": 3, "n": 20, "p50_ms": 61.398, "p95_ms": 63.455, "http_body_bytes": 110}
+{"case": "read_screen", "peers": 3, "n": 20, "p50_ms": 44.479, "p95_ms": 48.736, "http_body_bytes": 7766}
+{"case": "tap", "peers": 3, "n": 20, "p50_ms": 33.993, "p95_ms": 36.014, "http_body_bytes": 91}
+{"case": "type_text", "peers": 0, "n": 20, "p50_ms": 115.723, "p95_ms": 151.716, "http_body_bytes": 110}
+{"case": "four_screens", "batches": 10, "p50_ms": 148.834, "p95_ms": 199.253, "before_mib": 15.95, "peak_mib": 68.07, "after_mib": 22.83}
+{"case": "live_tap", "n": 100, "p50_ms": 0.242, "p95_ms": 0.382}
+{"case": "stream", "viewers": 1, "sent": 300, "source_fps": 59.91, "received": [300], "p50_ms": 0.665, "p95_ms": 0.958, "idle_mib": 16.1, "peak_mib": 20.19}
+{"case": "stream", "viewers": 4, "sent": 300, "source_fps": 59.95, "received": [300, 300, 300, 300], "p50_ms": 0.836, "p95_ms": 1.203, "idle_mib": 15.96, "peak_mib": 20.74}
+{"case":"codec_probe","browser":"159.0.8154.59","hevc":[{"codec":"hev1.1.6.L93.B0","frames":1},{"codec":"hvc1.1.6.L93.B0","frames":1}]}
+{"case":"current","received":300,"decoded":300,"drawn":300,"fps":59.9,"mbps":7.79,"draw_interval_p95_ms":30.3,"checks":39,"check_ms_per_second":21.12}
+{"case":"every_frame","received":301,"decoded":301,"drawn":301,"fps":60.18,"mbps":7.82,"draw_interval_p95_ms":30.8,"checks":302,"check_ms_per_second":285.12}
+{"case":"every_frame","received":300,"decoded":300,"drawn":300,"fps":59.95,"mbps":7.79,"draw_interval_p95_ms":30.5,"checks":300,"check_ms_per_second":285.56}
+{"case":"current","received":300,"decoded":300,"drawn":300,"fps":59.87,"mbps":7.78,"draw_interval_p95_ms":30.3,"checks":39,"check_ms_per_second":22.85}
+{"case": "many", "devices": 96, "seconds": 90, "startup_s": 4.76, "sent": 172800, "received": 172800, "min_frames": 1800, "verified_taps": 8640, "p50_ms": 0.394, "p95_ms": 0.957, "idle_mib": 16.13, "peak_mib": 54.86, "midway_mib": 54.62, "final_mib": 54.86}

@@ -80,6 +80,8 @@ const SOURCES: &[(&str, &[u8])] = &[
     src!("src/scrcpy.rs"),
     src!("src/mirror.rs"),
     src!("src/hdc.rs"),
+    src!("src/ios.rs"),
+    src!("src/ios/core.rs"),
     src!("src/harmony/mod.rs"),
     src!("src/harmony/grpc.rs"),
     src!("src/harmony/input.rs"),

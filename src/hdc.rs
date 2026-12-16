@@ -230,11 +230,11 @@ pub async fn devices(hdc: &Path) -> Vec<crate::adb::Device> {
             return Vec::new();
         }
     };
-    let mut list = Vec::new();
-    for t in targets {
+    use futures_util::{stream, StreamExt};
+    stream::iter(targets).map(|t| async move {
         let key = t.key;
         let model = display_name(hdc, &key).await;
-        list.push(crate::adb::Device {
+        crate::adb::Device {
             serial: key.clone(),
             state: if t.state == "Connected" { "device" } else { "offline" }.to_string(),
             model,
@@ -245,9 +245,8 @@ pub async fn devices(hdc: &Path) -> Vec<crate::adb::Device> {
             uid: key,
             also: Vec::new(),
             kind: crate::adb::DeviceKind::Harmony,
-        });
-    }
-    list
+        }
+    }).buffered(6).collect().await
 }
 
 /// 把本机文件传到设备

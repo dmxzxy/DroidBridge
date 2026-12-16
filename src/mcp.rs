@@ -10,7 +10,8 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use futures_util::{stream, StreamExt};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 const PROTOCOL: &str = "2025-06-18";
@@ -23,6 +24,8 @@ A human may be watching the device live and can pause you; if a tool says the de
 Prefer read-only tools when unsure, and ask the user before destructive actions."
         .into()
 }
+
+static TOOLS: LazyLock<Value> = LazyLock::new(tools);
 
 fn tools() -> Value {
     let dev = json!({"type": "string", "description": "Device id from list_devices. May be omitted when exactly one device is available."});
@@ -39,7 +42,7 @@ fn tools() -> Value {
         })
     };
     json!([
-        t("list_devices", "List Android devices on this computer and on connected remote computers, with their ids, models and state.", json!({}), &[], true),
+        t("list_devices", "List Android, HarmonyOS and iOS devices here and on connected computers. iOS supports screenshot, coordinate tap, swipe, type_text and press_key (home/enter/backspace).", json!({}), &[], true),
         t("read_screen", "Read the current UI as a compact list of elements: [index] class \"text\" desc id @(center x,y) flags (click, scroll, edit, checked…). Coordinates match screenshot pixels. Also returns the foreground activity. Fails on games / animations / secure screens — use screenshot then.", json!({}), &[], true),
         t("screenshot", "Capture the screen as a JPEG (scaled so the long side ≤ 1568 px). Use its pixel coordinates for tap / swipe.", json!({}), &[], true),
         t("tap", "Tap (or long-press) an element from the last read_screen by index, or a point in screenshot coordinates.", json!({
@@ -119,7 +122,7 @@ fn with_device(tool: &Value) -> Value {
 
 /// 完整工具列表：内置工具 + 本机插件工具
 async fn all_tools(st: &AppState) -> Value {
-    let mut base = tools();
+    let mut base = TOOLS.clone();
     let extra = plugin_tools(st);
     if let (Some(arr), true) = (base.as_array_mut(), !extra.is_empty()) {
         arr.extend(extra);
@@ -129,9 +132,20 @@ async fn all_tools(st: &AppState) -> Value {
 
 /// 所有设备：(设备 id, 所在电脑名, 远程电脑 id, serial, model, state)
 async fn all_devices(st: &AppState) -> (Vec<(String, String, Option<String>, String, String, String)>, Vec<String>) {
+    let (local, remotes) = tokio::join!(crate::local_devices(st), async {
+        // Bound fan-out, preserve the configured order even if nodes respond out of order.
+        stream::iter(st.peers.list_all().await)
+            .map(|p| async move {
+                let result = peers::get_json(&p, "/api/devices").await;
+                (p, result)
+            })
+            .buffered(12)
+            .collect::<Vec<_>>()
+            .await
+    });
     let mut out = Vec::new();
     let mut errors = Vec::new();
-    match crate::local_devices(st).await {
+    match local {
         Ok(list) => {
             for d in list {
                 out.push((d.serial.clone(), st.cfg.name.clone(), None, d.serial, d.model, d.state));
@@ -139,9 +153,8 @@ async fn all_devices(st: &AppState) -> (Vec<(String, String, Option<String>, Str
         }
         Err(e) => errors.push(format!("{}: {e}", st.cfg.name)),
     }
-    for p in st.peers.list().await {
-        let Some(peer) = st.peers.get(&p.id).await else { continue };
-        match peers::get_json(&peer, "/api/devices").await {
+    for (p, result) in remotes {
+        match result {
             Ok(v) => {
                 for d in v.as_array().into_iter().flatten() {
                     let serial = d["serial"].as_str().unwrap_or("").to_string();
@@ -156,8 +169,41 @@ async fn all_devices(st: &AppState) -> (Vec<(String, String, Option<String>, Str
     (out, errors)
 }
 
+/// A local serial takes precedence over a remote alias. A qualified ID must only
+/// contact its owner. Unknown bare serials still need global disambiguation.
+async fn exact_device(st: &AppState, id: &str, require_ready: bool) -> Result<Option<(Option<String>, String)>, String> {
+    let check = |state: &str| {
+        if require_ready && state != "device" {
+            Err(format!("Device {id} is not ready (state: {state})."))
+        } else {
+            Ok(())
+        }
+    };
+    if let Ok(local) = crate::local_devices(st).await {
+        if let Some(d) = local.into_iter().find(|d| d.serial == id) {
+            check(&d.state)?;
+            return Ok(Some((None, d.serial)));
+        }
+    }
+    if let Some((host, serial)) = id.split_once('/') {
+        if let Some(peer) = st.peers.get(host).await {
+            let devices = peers::get_json(&peer, "/api/devices").await?;
+            let d = devices.as_array().into_iter().flatten().find(|d| d["serial"] == serial)
+                .ok_or_else(|| format!("Device {id} not found; call list_devices."))?;
+            check(d["state"].as_str().unwrap_or(""))?;
+            return Ok(Some((Some(peer.id), serial.into())));
+        }
+    }
+    Ok(None)
+}
+
 /// 设备 id → (远程电脑 id, serial)
 async fn resolve(st: &AppState, device: Option<&str>) -> Result<(Option<String>, String), String> {
+    if let Some(id) = device.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = exact_device(st, id, true).await? {
+            return Ok(v);
+        }
+    }
     let (list, _) = all_devices(st).await;
     let ready: Vec<_> = list.iter().filter(|d| d.5 == "device").collect();
     match device.map(str::trim).filter(|s| !s.is_empty()) {
@@ -183,6 +229,11 @@ async fn resolve(st: &AppState, device: Option<&str>) -> Result<(Option<String>,
 
 /// 插件工具的 `device` 参数 → SPEC 7.1 的设备标识（本机 serial，远程 `<peerId>/<serial>`）
 async fn plugin_device(st: &AppState, device: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(id) = device.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(_) = exact_device(st, id, false).await? {
+            return Ok(Some(id.to_owned()));
+        }
+    }
     let (list, _) = all_devices(st).await;
     let ready: Vec<_> = list.iter().filter(|d| d.5 == "device").collect();
     match device.map(str::trim).filter(|s| !s.is_empty()) {
@@ -222,7 +273,7 @@ async fn call(st: &AppState, name: &str, mut args: Value, manage: bool) -> Value
             None => Value::Null,
         };
         return match crate::plugins::mcp_call(st, name, &args).await {
-            Ok(content) => json!({"content": content}),
+            Ok(content) => Value::Object([("content".into(), Value::Array(content))].into_iter().collect()),
             Err(e) => err(e),
         };
     }
@@ -244,7 +295,7 @@ async fn call(st: &AppState, name: &str, mut args: Value, manage: bool) -> Value
         }
         return json!({"content": [{"type": "text", "text": lines.join("\n")}]});
     }
-    if !tools().as_array().unwrap().iter().any(|t| t["name"] == name) {
+    if !TOOLS.as_array().unwrap().iter().any(|t| t["name"] == name) {
         return err(format!("Unknown tool: {name}"));
     }
     // 传文件 / 安装工具用的是这台电脑上的路径：需要这台电脑的管理权限（本机、--token、管理级授权）
@@ -258,6 +309,7 @@ async fn call(st: &AppState, name: &str, mut args: Value, manage: bool) -> Value
     };
     args["serial"] = json!(serial);
     if needs_host_paths(name) {
+        if crate::ios::matches(&serial) { return err("iOS does not support this tool".into()); }
         return file_tool(st, peer, &serial, name, &args).await;
     }
     run_on(st, peer, name, &args).await
@@ -309,10 +361,9 @@ async fn file_tool(st: &AppState, peer: Option<String>, serial: &str, name: &str
 /// 在设备所在的电脑上执行一个 Agent 工具
 async fn run_on(st: &AppState, peer: Option<String>, name: &str, args: &Value) -> Value {
     let err = |msg: String| json!({"content": [{"type": "text", "text": msg}], "isError": true});
-    let args = args.clone();
     match peer {
-        None => match agent::exec(st, name, &args).await {
-            Ok(content) => json!({"content": content}),
+        None => match agent::exec(st, name, args).await {
+            Ok(content) => Value::Object([("content".into(), Value::Array(content))].into_iter().collect()),
             Err(e) => err(e),
         },
         Some(id) => {
@@ -333,7 +384,11 @@ async fn rpc(st: &AppState, msg: &Value, manage: bool) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     // 通知（没有 id）不需要回复
     let id = id?;
-    let ok = |result: Value| json!({"jsonrpc": "2.0", "id": id.clone(), "result": result});
+    let ok = |result: Value| {
+        let mut reply = json!({"jsonrpc": "2.0", "id": id});
+        reply["result"] = result;
+        reply
+    };
     let fail = |code: i32, m: &str| json!({"jsonrpc": "2.0", "id": id.clone(), "error": {"code": code, "message": m}});
     Some(match method {
         "initialize" => {

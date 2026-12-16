@@ -471,7 +471,7 @@ async fn serve(
     hdc: &Path,
     service: &mut DeviceService,
     opts: mirror::StreamOpts,
-    mut ctl: mpsc::UnboundedReceiver<Cmd>,
+    mut ctl: mpsc::Receiver<Cmd>,
     mut stop: oneshot::Receiver<()>,
     mut first: Option<(grpc::Client, grpc::Stream)>,
 ) -> Result<(), String> {

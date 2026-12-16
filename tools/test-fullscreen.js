@@ -35,13 +35,18 @@ const browser = process.env.BROWSER || [
 if (!browser) { console.error('未找到 Chrome / Edge / Chromium，可用 BROWSER 环境变量指定'); process.exit(2); }
 const profile = path.join(tmp.dir('db-fullscreen'), 'profile');
 const page = tmp.file('db-fullscreen-test.html', html);
-const p = spawn(browser, ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=9346', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank'], { windowsHide: true });
+const p = spawn(browser, ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank'], { windowsHide: true });
 let fails = 0;
 const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + label + (detail ? '  ' + detail : '')); if (!ok) fails++; };
 (async () => {
-  let tabs;
+  let tabs, dbg = 0;
   // 浏览器冷启动可能较慢（CI 上可能超过 10 秒），最多等 60 秒
-  for (let i = 0; i < 240; i++) { try { tabs = await (await fetch('http://127.0.0.1:9346/json')).json(); if (tabs && tabs.some(t => t.type === 'page')) break; } catch {} await sleep(250); }
+  for (let i = 0; i < 240; i++) {
+    try { dbg = +fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0] || dbg; } catch {}
+    try { if (dbg) tabs = await (await fetch(`http://127.0.0.1:${dbg}/json`)).json(); } catch {}
+    if (tabs && tabs.some(t => t.type === 'page')) break;
+    await sleep(250);
+  }
   if (!tabs || !tabs.some(t => t.type === 'page')) { console.error('浏览器没有启动（60 秒内未打开调试端口）'); await tmp.finish(3, () => srv.close()); }
   const ws = new WebSocket(tabs.find(t => t.type === 'page').webSocketDebuggerUrl);
   await new Promise(r => ws.onopen = r);

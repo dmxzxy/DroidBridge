@@ -121,7 +121,8 @@ class Viewer {
     this.host = host; this.dev = dev; this.key = host.id + '|' + dev.serial;
     // 鸿蒙设备：没有声音，不能旋转、粘贴剪贴板，插件和性能数据也只支持安卓；安装 APK 走手机上的应用兼容容器
     this.harmony = dev.kind === 'harmony';
-    this.audioOn = !this.harmony && pref.get('audio', '0') === '1'; this.fails = 0;
+    this.ios = dev.kind === 'ios' || dev.serial.startsWith('ios:');
+    this.audioOn = !this.ios && !this.harmony && pref.get('audio', '0') === '1'; this.fails = 0;
     this.vid = viewerVid(); this.forceNext = false; this.busyAt = 0;
     this.vw = 0; this.vh = 0; this.bytes = 0; this.frames = 0; this.lastKeyReq = 0;
     this.pointers = new Map();
@@ -131,6 +132,7 @@ class Viewer {
     this.recPaused = false; this.recPausedMs = 0; this.recPauseAt = 0;
     this.build();
     this.connect();
+    this.statStart = performance.now();
     this.statTimer = setInterval(() => this.updateStat(), 1000);
   }
 
@@ -209,7 +211,11 @@ class Viewer {
       ib('recent', t('最近任务'), key(AKEY.APP_SWITCH)));
     // 拖文件进来时提示“松开以安装”，松开后在同一块地方显示进度和结果
     this.dropTxt = h('span', { class: 'drop-txt' }, t('松开以安装 APK 或传到手机'));
-    const rotate = ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' }));
+    const rotate = ib('rotate', t('旋转屏幕'), () => {
+      if (!this.ios) return this.send({ t: 'cmd', name: 'rotate' });
+      this.manualTurn = ((this.manualTurn || 0) + 90) % 360;
+      this.requestKeyFrame();
+    });
     rotate.hidden = this.harmony;
     this.dropIco = h('span', { class: 'drop-ico', html: svg('check') });
     this.dropEl = h('div', { class: 'drop' }, h('span', { class: 'spin' }), this.dropIco, this.dropTxt);
@@ -236,7 +242,17 @@ class Viewer {
       this.vlog),
       this.fileInput);
     this.bindInput(pill);
-    this.bindDrop();
+    if (this.ios) {
+      this.nav.replaceChildren(this.nav.children[1]);
+      for (const item of [this.logBtn, this.filesBtn, this.perfBtn, this.plugBtn, this.plugPins,
+        this.qualityBtn, this.ccBtn, this.audioBtn, this.volSlider]) item.remove();
+      if (this.dev.device !== 'coredevice') {
+        this.vtoolsEl.firstElementChild.remove();
+        this.volKeys.remove();
+        rotate.remove();
+      }
+      for (const sep of this.vtoolsEl.querySelectorAll('.sep')) sep.remove();
+    } else this.bindDrop();
   }
 
   // ---------------- 音量滑块 ----------------
@@ -324,7 +340,7 @@ class Viewer {
 
   /** 读一次设备音量：读到就把两个音量键换成滑块 */
   async readVol() {
-    if (this.harmony || this.closed) return;
+    if (this.ios || this.harmony || this.closed) return;
     try {
       const r = await api('/api/volume?serial=' + encodeURIComponent(this.dev.serial) + '&peer=' + encodeURIComponent(this.host.id));
       if (this.closed || !r || !(r.max > 0)) return;
@@ -349,6 +365,11 @@ class Viewer {
   // ---------------- 控制中心 ----------------
   /** 低频操作：标题栏右键菜单和控制中心浮层共用。panel:false 的行不进浮层（文件面板已经在工具列里） */
   lowGroups() {
+    if (this.ios) return [{ key: 'link', title: 'iOS', rows: [
+      { icon: 'paste', label: t('粘贴电脑剪贴板 (Ctrl+V)'), fn: () => this.paste() },
+      { icon: 'refresh', label: t('重新连接'), fn: () => this.reconnect() },
+      { icon: 'x', label: t('关闭投屏'), fn: () => this.close() },
+    ] }];
     const android = item => this.harmony ? null : item;
     return [
       { key: 'device', title: t('手机屏幕'), rows: [
@@ -608,6 +629,13 @@ class Viewer {
     if (this.ws) { const w = this.ws; this.ws = null; try { w.close(); } catch {} }
     if (this.decoder && this.decoder.state !== 'closed') try { this.decoder.close(); } catch {}
     this.decoder = null; this.decoderReady = false;
+    this.iosConfig = this.nextImage = this.pendingConfig = null;
+    this.iosRotation = 0; this.iosDecodeFailed = false;
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    clearTimeout(this.blackTimer);
+    this.blackTimer = this.blackFrames = this.nextBlack = this.secureAt = 0;
+    this.frames = this.bytes = 0; this.statStart = performance.now();
     if (this.pendingFrame) { this.pendingFrame.close(); this.pendingFrame = null; }
     if (this.audioOut) { this.audioOut.close(); this.audioOut = null; }
     // 连接断开后会话信息就过期了，等新会话的 viewers 消息再显示
@@ -885,7 +913,11 @@ class Viewer {
     if (this.decoder && this.decoder.state !== 'closed') return;
     this.decoder = new VideoDecoder({
       output: f => this.onFrame(f),
-      error: () => { this.decoderReady = false; this.needKey = true; this.requestKeyFrame(); },
+      error: e => {
+        this.decoderReady = false; this.needKey = true;
+        if (this.ios) this.iosError(e);
+        else this.requestKeyFrame();
+      },
     });
   }
   requestKeyFrame() {
@@ -894,18 +926,52 @@ class Viewer {
     this.lastKeyReq = now;
     this.send({ t: 'cmd', name: 'reset_video' });
   }
+  iosError(e) {
+    this.iosDecodeFailed = true;
+    this.setDot('warn');
+    this.showOverlay(t('解码器不支持此视频：') + e.message, { retry: true });
+  }
+  configureIOS(data) {
+    try {
+      const cfg = JSON.parse(new TextDecoder().decode(data)), old = this.iosConfig;
+      this.iosConfig = cfg;
+      if (cfg.codec === 'image') return;
+      if (this.decoderReady && old?.codec === cfg.codec) return;
+      this.ensureDecoder();
+      // The native depacketizer keeps VPS/SPS/PPS in-band (HEVC Annex B).
+      this.decoder.configure({ codec: cfg.codec, optimizeForLatency: true });
+      this.decoderReady = true; this.needKey = true;
+    } catch (e) { this.iosError(e); }
+  }
+  async decodeImage(data) {
+    this.nextImage = data;
+    if (this.decodingImage) return;
+    this.decodingImage = true;
+    try {
+      while (this.nextImage) {
+        const ws = this.ws, bytes = this.nextImage;
+        this.nextImage = null;
+        const f = await createImageBitmap(new Blob([bytes]));
+        if (!this.closed && this.ws === ws) this.onFrame(f);
+        else f.close();
+      }
+    } catch (e) { this.iosError(e); }
+    finally { this.decodingImage = false; }
+  }
   onBinary(buf) {
-    if (!window.VideoDecoder) return;
+    if ((!this.ios && !window.VideoDecoder) || buf.byteLength < 9 || this.iosDecodeFailed) return;
     this.bytes += buf.byteLength;
     const dv = new DataView(buf);
     const flags = dv.getUint8(0);
     const pts = Number(dv.getBigUint64(1));
     let data = new Uint8Array(buf, 9);
     if (flags & 4) { if (this.audioOut) this.audioOut.packet(!!(flags & 1), pts, data); return; }
+    if (this.ios && (flags & 1)) return this.configureIOS(data);
     // 页面在后台超过 3 秒：视频不再解码（录屏时继续录），回前台重新要关键帧
     if (hiddenSince && !this.recording && Date.now() - hiddenSince > 3000) { this.needKey = true; return; }
+    if (this.iosConfig?.codec === 'image') return this.decodeImage(data);
     if (flags & 1) {
-      this.pendingConfig = data.slice();
+      this.pendingConfig = data;
       this.ensureDecoder();
       try { this.decoder.configure({ codec: avcCodecString(data) || 'avc1.42E01F', optimizeForLatency: true }); this.decoderReady = true; }
       catch (e) { this.showOverlay(t('解码器不支持此视频：') + e.message, { retry: true }); }
@@ -927,27 +993,60 @@ class Viewer {
   onFrame(frame) {
     if (this.pendingFrame) this.pendingFrame.close();
     this.pendingFrame = frame;
-    if (!this.raf) this.raf = requestAnimationFrame(() => this.draw());
+    // Single visible stream: submit immediately instead of waiting a whole vsync.
+    // Multiple streams keep just their newest frame for the next paint.
+    if (!this.raf && viewers.size <= 1 && !document.hidden) this.draw();
+    else if (!this.raf) this.raf = requestAnimationFrame(() => this.draw());
   }
   draw() {
     this.raf = 0;
     const f = this.pendingFrame; if (!f) return;
     this.pendingFrame = null;
-    const w = f.displayWidth, ht = f.displayHeight;
+    const fw = f.displayWidth || f.width, fh = f.displayHeight || f.height;
+    const turn = this.manualTurn || 0;
+    this.iosRotation = (360 + turn) % 360;
+    const w = turn % 180 ? fh : fw, ht = turn % 180 ? fw : fh;
     if (this.canvas.width !== w || this.canvas.height !== ht) { this.canvas.width = w; this.canvas.height = ht; this.vw = w; this.vh = ht; this.fit(); }
     if (!this.vw) { this.vw = w; this.vh = ht; }
-    this.ctx.drawImage(f, 0, 0, w, ht);
+    try {
+      if (turn) {
+        this.ctx.save();
+        this.ctx.translate(w / 2, ht / 2);
+        this.ctx.rotate(turn * Math.PI / 180);
+        this.ctx.translate(-fw / 2, -fh / 2);
+      }
+      this.ctx.drawImage(f, 0, 0, fw, fh);
+    } finally { if (turn) this.ctx.restore(); f.close(); }
     if (this.pov) pluginOverlayPaint(this);
-    f.close();
     this.frames++;
     if (!this.gotFrame) { this.gotFrame = true; this.fails = 0; this.overlay.classList.add('hide'); this.setDot('ok'); this.readVol(); }
+    if (!this.ios) this.scheduleBlackCheck();
+  }
+
+  // A readback can stall the GPU. Coalesce checks but always sample the final
+  // frame, even when the device stops encoding on a static secure surface.
+  scheduleBlackCheck() {
+    const now = performance.now();
+    if (this.nextBlack > now) {
+      if (!this.blackTimer) this.blackTimer = setTimeout(() => {
+        this.blackTimer = 0;
+        this.scheduleBlackCheck();
+      }, Math.ceil(this.nextBlack - now));
+      return;
+    }
+    clearTimeout(this.blackTimer);
+    this.blackTimer = 0;
     this.trackBlack();
+    this.nextBlack = now + (this.blackFrames && this.blackFrames < 12 ? 16 : viewers.size > 3 ? 350 : 125);
+    if (this.blackFrames && this.blackFrames < 12) {
+      this.blackTimer = setTimeout(() => { this.blackTimer = 0; this.scheduleBlackCheck(); }, 20);
+    }
   }
 
   // ---- 画面被系统隐藏时的提示 ----
   /** 画面连续全黑：问后端设备是不是停在密码、支付等安全窗口上（这类窗口系统不给投屏，画面就成了黑的） */
   trackBlack() {
-    // 只看画面本身：缩小到 32×32 再逐像素看，每帧只读约 1 KB
+    // 缩小到 32×32，单次读取 4 KiB RGBA
     if (!this.blackCv) { this.blackCv = document.createElement('canvas'); this.blackCv.width = this.blackCv.height = 32; this.blackG = this.blackCv.getContext('2d', { alpha: false, willReadFrequently: true }); }
     this.blackG.drawImage(this.canvas, 0, 0, 32, 32);
     const d = this.blackG.getImageData(0, 0, 32, 32).data;
@@ -955,7 +1054,7 @@ class Viewer {
     for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 24) { black = false; break; }
     this.blackFrames = black ? (this.blackFrames || 0) + 1 : 0;
     if (!black) { this.secureAt = 0; this.hideSecure(); return; }
-    // 连续全黑 12 帧（约 0.2–1 秒）才去问；之后每 2 秒问一次，画面恢复就停
+    // 连续全黑 12 次采样（约 0.2–1 秒）才去问；之后每 2 秒问一次，画面恢复就停
     const now = Date.now();
     if (this.blackFrames < 12 || now - (this.secureAt || 0) < 2000) return;
     this.secureAt = now;
@@ -974,16 +1073,18 @@ class Viewer {
   }
   hideSecure() { if (!this.secureEl.hidden) this.secureEl.hidden = true; }
   updateStat() {
-    if (!this.gotFrame) { this.statEl.textContent = ''; return; }
-    this.statEl.textContent = this.frames + ' fps';
-    this.statEl.title = `${this.vw}×${this.vh} · ${(this.bytes * 8 / 1e6).toFixed(1)} Mbps`;
+    const now = performance.now(), seconds = Math.max(0.001, (now - this.statStart) / 1000);
+    this.statStart = now;
+    if (!this.gotFrame) { this.statEl.textContent = ''; this.frames = this.bytes = 0; return; }
+    this.statEl.textContent = Math.round(this.frames / seconds) + ' fps';
+    this.statEl.title = `${this.vw}×${this.vh} · ${(this.bytes * 8 / seconds / 1e6).toFixed(1)} Mbps`;
     this.frames = 0; this.bytes = 0;
   }
 
   /** 把文字输入到设备：ASCII 直接注入按键，其他文字（中文、emoji…）通过剪贴板粘贴；鸿蒙没有剪贴板通道，一律直接输入 */
   typeText(text) {
     if (!text) return;
-    if (this.harmony || /^[ -~]*$/.test(text)) { this.send({ t: 'text', text }); return; }
+    if (this.ios || this.harmony || /^[ -~]*$/.test(text)) { this.send({ t: 'text', text }); return; }
     this.send({ t: 'clipboard', text, paste: true });
   }
   sendRaw(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
@@ -1182,9 +1283,17 @@ class Viewer {
     this.recFinishing = false;
     this.recFailed = false;
 
+    let queuedBytes = 0;
     this.recorder = new MediaRecorder(stream, { mimeType: mime });
     this.recorder.ondataavailable = e => {
-      if (e.data && e.data.size) {
+      if (e.data && e.data.size && !this.recFailed) {
+        // Stop a slow upload before queued blobs can exhaust the renderer heap.
+        if (queuedBytes + e.data.size > 32 * 1024 * 1024) {
+          this.recFailed = true;
+          if (this.recording) this.stopRecord();
+          return;
+        }
+        queuedBytes += e.data.size;
         const seq = this.recSeq++;
         this.recQueue = this.recQueue.then(() => this.uploadChunk(seq, e.data)).catch(err => {
           // 任一分块失败就停止，保存已上传的部分
@@ -1192,7 +1301,7 @@ class Viewer {
             this.recFailed = true;
             this.stopRecord();
           }
-        });
+        }).finally(() => { queuedBytes -= e.data.size; });
       }
     };
     this.recorder.onerror = () => { this.abortRecord(); };
@@ -1348,7 +1457,13 @@ class Viewer {
     const r = this.canvas.getBoundingClientRect();
     const x = Math.round((e.clientX - r.left) / r.width * this.vw);
     const y = Math.round((e.clientY - r.top) / r.height * this.vh);
-    return { x: Math.max(0, Math.min(this.vw - 1, x)), y: Math.max(0, Math.min(this.vh - 1, y)), w: this.vw, h: this.vh };
+    const w = this.vw, h = this.vh, u = Math.max(0, Math.min(w - 1, x)), v = Math.max(0, Math.min(h - 1, y));
+    switch (this.iosRotation) {
+      case 90: return { x: v, y: w - 1 - u, w: h, h: w };
+      case 180: return { x: w - 1 - u, y: h - 1 - v, w, h };
+      case 270: return { x: h - 1 - v, y: u, w: h, h: w };
+      default: return { x: u, y: v, w, h };
+    }
   }
   /** 导航胶囊：停手几秒后收回 */
   navRest() {
@@ -1399,6 +1514,7 @@ class Viewer {
     c.addEventListener('pointermove', e => {
       if (!this.pointers.has(e.pointerId)) return;
       e.preventDefault();
+      if (this.ws && this.ws.bufferedAmount > 65536) return;
       moves.set(e.pointerId, e);
       if (!moveRaf) moveRaf = requestAnimationFrame(flushMoves);
     });
@@ -1464,7 +1580,7 @@ function openViewer(hst, dev) {
   if (isMobile()) document.body.classList.add('viewing');
   const existing = findViewer(hst, dev);
   if (existing) { existing.root.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); return; }
-  if (!window.VideoDecoder) { showNotice(); toast(t('当前浏览器无法解码视频')); document.body.classList.remove('viewing'); return; }
+  if (!window.VideoDecoder && !(dev.kind === 'ios' && dev.device === 'wda')) { showNotice(); toast(t('当前浏览器无法解码视频')); document.body.classList.remove('viewing'); return; }
   const v = new Viewer(hst, dev);
   viewers.set(key, v);
   pluginViewerUpdate(v);

@@ -85,6 +85,7 @@ async fn run_merged(adb: &Path, args: &[&str]) -> Result<String, String> {
 pub enum DeviceKind {
     Android,
     Harmony,
+    Ios,
 }
 
 impl DeviceKind {
@@ -98,6 +99,7 @@ impl serde::Serialize for DeviceKind {
         s.serialize_str(match self {
             Self::Android => "android",
             Self::Harmony => "harmony",
+            Self::Ios => "ios",
         })
     }
 }

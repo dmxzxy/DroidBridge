@@ -633,7 +633,7 @@ pub async fn proxy_ws(socket: WebSocket, peer: Peer, path: &'static str, raw_que
 }
 
 /// 下游队列容量：积压到这么多条就丢视频帧
-const RELAY_QUEUE: usize = 32;
+const RELAY_QUEUE: usize = 16;
 /// 丢帧后请求关键帧的起始间隔
 const KEY_BACKOFF_MIN: Duration = Duration::from_secs(1);
 /// 丢帧后请求关键帧的最大间隔
