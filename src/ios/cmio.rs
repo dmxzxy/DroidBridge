@@ -180,11 +180,11 @@ mod imp {
         }
     }
 
-    pub(super) fn init() {
+    pub(crate) fn init() {
         unsafe { db_cmio_init() };
     }
 
-    pub(super) fn probe(udid: &str, name: &str, total_usb_ios: usize) -> Result<()> {
+    pub(crate) fn probe(udid: &str, name: &str, total_usb_ios: usize) -> Result<()> {
         let c_udid = CString::new(udid).unwrap_or_default();
         let c_name = CString::new(name).unwrap_or_default();
         let mut err_buf = [0 as c_char; 512];
@@ -211,7 +211,7 @@ mod imp {
         }
     }
 
-    pub(super) struct Stream {
+    pub(crate) struct Stream {
         raw: RawHandle,
         rx: mpsc::Receiver<Result<Frame>>,
     }
