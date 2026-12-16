@@ -242,6 +242,12 @@ pub trait IosBackend: Send + Sync {
     /// 取消订阅（最后一个订阅者离开时真正停止）
     fn log_stop(&self, udid: &str) -> BackendFuture<'_, ()>;
 
+    /// 通过 DVT ProcessControl 启动应用并捕获 stdout/stderr（Unity C# / Lua / printf）注入日志流
+    fn log_console(&self, udid: &str, bundle: &str, exe: &str) -> BackendFuture<'_, ()>;
+
+    /// 通用边车 JSON 调用（供性能采样、文件管理等扩展能力使用）
+    fn raw_call(&self, method: &str, params: serde_json::Value) -> BackendFuture<'_, serde_json::Value>;
+
     /// 广播通道：每台设备的日志行（与 Android 的 `/ws/logcat` 同一类数据）
     fn logs(&self) -> tokio::sync::broadcast::Receiver<LogEvent>;
 }

@@ -750,7 +750,23 @@ impl Plugins {
                 }
                 None => String::new(),
             },
-            None => adb::run(&st.cfg.adb, &["-s", serial, "shell", "pm list packages"]).await.unwrap_or_default(),
+            None => {
+                if crate::is_harmony(st, serial).await {
+                    let raw = match crate::hdc::path() {
+                        Some(hdc_path) => crate::hdc::shell(&hdc_path, serial, "bm dump -a", Duration::from_secs(15)).await.unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let v: Vec<String> = raw
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.ends_with(':') && !l.starts_with("ID:") && !l.starts_with('[') && crate::logcat::valid_pkg(l))
+                        .map(String::from)
+                        .collect();
+                    self.pkgs.lock().unwrap().insert(serial.to_string(), (Instant::now(), v.clone()));
+                    return v;
+                }
+                adb::run(&st.cfg.adb, &["-s", serial, "shell", "pm list packages"]).await.unwrap_or_default()
+            }
         };
         let v: Vec<String> = out.lines().filter_map(|l| l.trim().strip_prefix("package:")).map(String::from).collect();
         self.pkgs.lock().unwrap().insert(serial.to_string(), (Instant::now(), v.clone()));
@@ -766,7 +782,12 @@ impl Plugins {
         if let Some(sz) = self.screens.lock().unwrap().get(serial).copied() {
             return Some(sz);
         }
-        let out = adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", "wm size"], Duration::from_secs(5)).await.ok()?;
+        let out = if crate::is_harmony(st, serial).await {
+            let hdc_path = crate::hdc::path()?;
+            crate::hdc::shell(&hdc_path, serial, "hidumper -s 10 -a screen", Duration::from_secs(5)).await.ok()?
+        } else {
+            adb::run_timeout(&st.cfg.adb, &["-s", serial, "shell", "wm size"], Duration::from_secs(5)).await.ok()?
+        };
         let sz = parse_wm_size(&out)?;
         self.screens.lock().unwrap().insert(serial.to_string(), sz);
         Some(sz)

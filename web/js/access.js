@@ -386,7 +386,7 @@ async function inviteDialog() {
 }
 
 /** “谁可以连接”“允许被发现”。hst 为空表示本机；远程电脑经 ?peer= 转发（没有界面的电脑也能在这里改） */
-function accessRows(row, hst) {
+function accessRows(row, hst, onMode) {
   const remote = !!(hst && hst.remote);
   const peerQ = '?peer=' + encodeURIComponent(remote ? hst.id : 'local');
   const mk = () => { const i = h('input', { type: 'checkbox', disabled: true }); return [i, h('label', { class: 'switch' }, i, h('i'))]; };
@@ -401,6 +401,7 @@ function accessRows(row, hst) {
     mode.title = a.mode_forced ? t('已用 --open 打开') : '';
     disc.checked = a.discoverable && a.discovery; disc.disabled = !a.discovery;
     discSw.title = a.discovery ? '' : t('已用 --no-discovery 关闭');
+    if (onMode) onMode(cur);
   };
   const put = async (body, revert) => {
     try { show(await api('/api/access' + peerQ, { method: 'PUT', body: JSON.stringify(body) })); }
@@ -408,46 +409,98 @@ function accessRows(row, hst) {
   };
   api('/api/access' + peerQ).then(show).catch(() => {});
   disc.onchange = () => put({ discoverable: disc.checked }, () => { disc.checked = !disc.checked; });
+  const setMode = (v) => put({ mode: v }, () => { mode.value = cur; });
   mode.onchange = async () => {
     const v = mode.value;
     if (v === 'open' && !await confirmDialog(t('无需授权即可访问'), t('局域网内任何人都能控制它的设备'), t('打开'), true)) { mode.value = cur; return; }
     // 远程电脑改成“仅本机”后，本机就改不回来了
     if (v === 'local' && remote && !await confirmDialog(t('只允许本机访问'), t('之后只能在那台电脑上改回来'), t('确定'), true)) { mode.value = cur; return; }
-    put({ mode: v }, () => { mode.value = cur; });
+    setMode(v);
   };
-  return [
+  const rows = [
     row(t('谁可以连接'), mode),
     row(remote ? t('允许局域网内的电脑发现它') : t('允许局域网内的电脑发现本机'), discSw),
   ];
+  rows.setMode = setMode;
+  return rows;
 }
 
-/** 设置里的“安全”分组：没有管理权限时不显示 */
+/** 设置 → 连接里的“安全”与“跨网络连接（实验性）”分组：没有管理权限时不显示 */
 function securityGroup(group, row) {
-  if (ME && !ME.manage) return null;
-  return group(t('安全'),
-    ...accessRows(row, null),
-    ...linkRows(row),
+  if (ME && !ME.manage) return [];
+  let onAccessMode = null;
+  const acc = accessRows(row, null, (m) => { if (onAccessMode) onAccessMode(m); });
+  const sec = group(t('安全'),
+    ...acc,
     row(t('已授权的电脑和浏览器'), h('button', { class: 'btn sm', type: 'button', onclick: () => clientsDialog(null) }, t('管理…'))));
+  const link = linkGroup(group, row, {
+    onMode(fn) { onAccessMode = fn; },
+    setMode: acc.setMode,
+  });
+  return [sec, link];
 }
 
 // ---------------- 跨网络连接（实验性） ----------------
-/** 本机发布：开关、地址（复制 / 二维码）、状态 */
-function linkRows(row) {
+/** 跨网络连接独立设置分组：开关、与访问模式的联动提示、临时连接码（复制 / 二维码 / 确认后重新生成）、状态与说明 */
+function linkGroup(group, row, accessCtrl) {
   let st = null;
-  const sw = h('input', { type: 'checkbox', 'aria-label': t('跨网络连接（实验性）') });
+  let accessMode = 'approve';
+  const sw = h('input', { type: 'checkbox', 'aria-label': t('允许跨网络连接') });
   const swEl = h('label', { class: 'switch', title: t('通过 Tailscale 的公共中继让其他网络里的电脑连接本机。') }, sw, h('i'));
-  const addrEl = h('span', { class: 'v mono', style: 'max-width:44%' }, '…');
+  const swRow = row([t('允许跨网络连接'), h('small', {}, t('Tailscale 中继'))], swEl);
+
+  // 与“谁可以连接”模式联动提示：避免“仅本机”时静默拦截或“局域网内任何人”时无察觉开放
+  const modeWarnText = h('span', { class: 'k' });
+  const modeFixBtn = h('button', { class: 'linkbtn', type: 'button', onclick: () => accessCtrl && accessCtrl.setMode('approve') }, t('改为“需要我批准”'));
+  const modeWarnRow = h('div', { class: 'set-r set-warn', hidden: true }, modeWarnText, modeFixBtn);
+
+  // 重新生成连接码前明确提示：旧连接码将失效、远程电脑需要更新
+  async function regenerate(isRunning) {
+    const ok = await confirmDialog(
+      t('重新生成连接码？'),
+      isRunning
+        ? t('重新生成会更换当前连接码，旧连接码会立即失效，已使用旧连接码的远程电脑需要更新。')
+        : t('重新启动会生成新的连接码，旧连接码无法继续使用，已使用旧连接码的远程电脑需要更新。'),
+      t('重新生成'),
+      isRunning
+    );
+    if (!ok) return;
+    try { await api('/api/link/restart', { method: 'POST', body: '{}' }); }
+    catch (e) { toast(e.message, { kind: 'bad', ms: 6000 }); }
+    await load();
+  }
+
+  const addrEl = h('span', { class: 'v mono', style: 'max-width:40%' }, '…');
   const copyBtn = ib('copy', t('复制'), () => st && st.publish.address && copyText(st.publish.address));
   const qrBtn = h('button', { class: 'btn sm', type: 'button', onclick: () => st && linkQrDialog(st.publish.address, st.svg) }, t('二维码'));
-  const addrRow = row(t('地址'), addrEl, copyBtn, qrBtn);
-  const stateEl = h('small', {});
-  const retryBtn = h('button', { class: 'linkbtn', type: 'button', onclick: async () => {
-    try { await api('/api/link/restart', { method: 'POST', body: '{}' }); } catch (e) { toast(e.message, { kind: 'bad', ms: 6000 }); }
-    load();
-  } }, t('重试'));
-  const stateRow = row(stateEl, retryBtn);
-  const hint = h('div', { class: 'hint', style: 'padding:0 12px 8px;font-size:11px;color:var(--faint)' },
-    t('地址相当于钥匙，只能交给信任的人；关闭开关后立即失效。依赖 Tailscale 的公共中继（海外），可能较慢。'));
+  const regenBtn = ib('refresh', t('重新生成连接码'), () => regenerate(true));
+  const addrRow = row([t('连接码'), h('small', {}, t('临时'))], addrEl, copyBtn, qrBtn, regenBtn);
+  addrRow.hidden = true;
+
+  const stateEl = h('span', { class: 'k' });
+  const retryBtn = h('button', { class: 'linkbtn', type: 'button', onclick: () => regenerate(false) }, t('重新生成连接码…'));
+  const stateRow = h('div', { class: 'set-r', hidden: true }, stateEl, retryBtn);
+
+  const foot = h('div', { class: 'set-foot' });
+
+  function syncModeWarn() {
+    if (!st || !st.enabled) { modeWarnRow.hidden = true; return; }
+    if (accessMode === 'local') {
+      modeWarnText.textContent = t('当前“谁可以连接”为“仅本机”，跨网络请求会被拒绝');
+      modeFixBtn.hidden = false;
+      modeWarnRow.hidden = false;
+    } else if (accessMode === 'open') {
+      modeWarnText.textContent = t('当前“谁可以连接”为“局域网内任何人”，拿到连接码即可免批准访问');
+      modeFixBtn.hidden = true;
+      modeWarnRow.hidden = false;
+    } else {
+      modeWarnRow.hidden = true;
+    }
+  }
+  if (accessCtrl && accessCtrl.onMode) {
+    accessCtrl.onMode((m) => { accessMode = m; syncModeWarn(); });
+  }
+
   function show(a) {
     st = a;
     swEl.dataset.loaded = '1';
@@ -455,16 +508,26 @@ function linkRows(row) {
     sw.disabled = !a.available && !a.enabled;
     swEl.title = a.available ? t('通过 Tailscale 的公共中继让其他网络里的电脑连接本机。') : t('没有找到 tailcat，无法使用');
     const p = a.publish || {};
-    const running = a.enabled && p.state === 'running' && p.address;
+    const running = !!(a.enabled && p.state === 'running' && p.address);
     addrRow.hidden = !running;
-    hint.hidden = !a.enabled;
     stateRow.hidden = !(a.enabled && !running);
-    if (running) { addrEl.textContent = p.address; addrEl.title = p.address; }
-    else if (a.enabled) {
-      stateEl.textContent = p.state === 'starting' ? t('正在启动…') : (p.error || t('跨网络连接已断开'));
-      stateEl.style.color = p.state === 'starting' ? '' : 'var(--bad)';
-      retryBtn.hidden = p.state === 'starting';
+    if (running) {
+      addrEl.textContent = p.address;
+      addrEl.title = p.address;
+    } else if (a.enabled) {
+      const starting = p.state === 'starting';
+      stateRow.className = starting ? 'set-r' : 'set-r set-err';
+      stateEl.textContent = starting ? t('正在启动…') : (p.error || t('跨网络连接已断开'));
+      retryBtn.hidden = starting;
     }
+    if (!a.available && !a.enabled) {
+      foot.textContent = t('没有找到 tailcat，无法使用跨网络连接。');
+    } else if (a.enabled) {
+      foot.textContent = t('连接码为临时钥匙，关闭开关、重启程序或重新生成后都会变更；请仅交给信任的人。依赖 Tailscale 公共中继（海外），可能较慢。');
+    } else {
+      foot.textContent = t('通过 Tailscale 公共中继让其他网络里的电脑连接本机；每次开启都会生成新的临时连接码。');
+    }
+    syncModeWarn();
   }
   async function load() { try { show(await api('/api/link')); } catch {} }
   sw.onchange = async () => {
@@ -474,15 +537,17 @@ function linkRows(row) {
     await load();
   };
   load();
-  return [row(t('跨网络连接（实验性）'), swEl), addrRow, stateRow, hint];
+  const sec = group(t('跨网络连接（实验性）'), swRow, modeWarnRow, addrRow, stateRow);
+  sec.append(foot);
+  return sec;
 }
 
-/** 跨网络地址的二维码：扫出来是地址文本，粘贴到另一台电脑的“添加远程电脑”里 */
+/** 跨网络连接码的二维码：扫出来是连接码文本，粘贴到另一台电脑的“添加远程电脑”里 */
 function linkQrDialog(address, svgText) {
   const dlg = dialog({
-    title: t('跨网络地址'),
+    title: t('跨网络连接码'),
     body: [h('div', { class: 'qrbox', html: svgText || '' }),
-      h('div', { class: 'hint', style: 'text-align:center' }, t('只能交给信任的人。关闭开关后这个地址立即失效。'))],
+      h('div', { class: 'hint', style: 'text-align:center' }, t('连接码为临时钥匙，关闭开关、重启程序或重新生成后都会失效；请仅交给信任的人。'))],
     actions: [h('button', { class: 'btn', type: 'button', onclick: () => copyText(address) }, t('复制')),
       h('button', { class: 'btn primary', type: 'button', onclick: () => dlg.close() }, t('完成'))],
   });

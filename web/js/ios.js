@@ -161,10 +161,9 @@ async function iosFetchHost(hostId) {
   return st;
 }
 
-/** 定时刷新：页面在后台时跳过；容器还不存在时什么都不做 */
+/** 定时刷新：页面在后台时跳过 */
 async function iosRefresh() {
   if (document.hidden) return;
-  if (!iosBox()) return;
   const list = iosHostList();
   await Promise.all(list.map((hst) => iosFetchHost(hst.id)));
   iosRenderSide();
@@ -175,80 +174,56 @@ function iosRefreshHost(hostId) {
   iosFetchHost(hostId).then(() => iosRenderSide(), () => iosRenderSide());
 }
 
-// ---------------- 侧栏渲染 ----------------
-function iosRenderSide() {
-  const box = iosBox();
-  if (!box) return;
-  // 菜单挂在设备行上，刷新会让它指向旧元素：等菜单关掉再画
-  let menuOpen = false;
-  try { menuOpen = !!openMenu; } catch (e) { menuOpen = false; }
-  if (menuOpen) {
-    clearTimeout(iosSidePending);
-    iosSidePending = setTimeout(iosRenderSide, 400);
-    return;
-  }
-  const groups = [];
-  for (const hst of iosHostList()) {
-    const st = iosSide.get(hst.id);
-    if (!st || !st.loaded) continue;
-    const devs = st.devices || [];
-    const bad = iosNeedsSetup(st.runtime, st.errCode);
-    // 没有 iPhone 的电脑不占地方；本机在「组件缺失 / 读取失败」时留一行提示
-    if (!devs.length && !(hst.local && (bad || st.error))) continue;
-    groups.push(iosHostGroup(hst, st, devs, bad));
-  }
-  const tmp = h('div');
-  tmp.replaceChildren(...groups);
-  const sig = tmp.innerHTML;
-  if (sig === iosSideSig) return;
-  iosSideSig = sig;
-  box.replaceChildren(...[...tmp.childNodes]);
+// ---------------- 侧栏数据提供（合并进主设备列表 #lists） ----------------
+function iosDevicesFor(hostId) {
+  const st = iosSide.get(hostId);
+  return (st && Array.isArray(st.devices)) ? st.devices : [];
 }
 
-/** 一台电脑一组：标题行（phone + 名称 + 设备数，可折叠） */
-function iosHostGroup(hst, st, devs, bad) {
-  const key = 'iosfold_' + hst.id;
-  const folded = pref.get(key, '0') === '1';
-  const viewing = [...iosViewers.values()].filter((v) => v.hostId === hst.id).length;
-  const count = devs.length
-    ? h('span', {
-        class: 'cnt' + (viewing ? ' on' : ''),
-        title: t('{0} 台 iOS 设备', devs.length) + (viewing ? ' · ' + t('{0} 台投屏中', viewing) : ''),
-      }, String(devs.length))
-    : null;
-  const tip = hst.local ? t('iOS 设备') : hst.name + (hst.addr ? '\n' + hst.addr : '');
-  const head = h('div', {
-    class: 'host' + (hst.local ? ' local' : ''), title: tip,
-    onclick: () => { pref.set(key, folded ? '0' : '1'); iosRenderSide(); },
-  },
-    h('span', { class: 'chev', html: svg('chevDown') }),
-    h('span', { class: 'hi', html: svg('phone') }),
-    h('div', { class: 't' }, h('div', { class: 'nm' }, h('b', {}, hst.name), count)),
-    h('div', { class: 'acts' }, ib('refresh', t('刷新'), (e) => { e.stopPropagation(); iosRefreshHost(hst.id); })));
-  const rows = folded ? [] : iosHostRows(hst, st, devs, bad);
-  return h('div', { class: 'grp' + (folded ? ' folded' : '') }, head, ...rows);
+function iosViewingCount(hostId) {
+  if (!hostId) return iosViewers.size;
+  let n = 0;
+  for (const v of iosViewers.values()) if (v.hostId === hostId) n++;
+  return n;
 }
 
-/** 一组里的内容：组件提示 / 读取错误 / 设备行 */
-function iosHostRows(hst, st, devs, bad) {
-  const out = [];
+function iosDevMatches(hst, d, query) {
+  if (!query) return true;
+  return [iosDevName(d), d.model, d.product_type, d.udid, 'ios', hst && hst.remote ? hst.name : null]
+    .filter(Boolean).join(' ').toLowerCase().includes(query);
+}
+
+/** 本机 iOS 组件缺失 / 读取失败时的提示行 */
+function iosExtraRowsFor(hst) {
+  if (!hst || hst.remote) return [];
+  const st = iosSide.get(hst.id);
+  if (!st || !st.loaded) return [];
+  const bad = iosNeedsSetup(st.runtime, st.errCode);
   if (bad) {
     const detail = (st.runtime && (st.runtime.detail || st.runtime.state)) || st.error || '';
-    out.push(h('div', { class: 'empty ios-setup' },
-      h('div', { class: 'ios-setup-t', title: detail }, hst.local ? t('iOS 组件还没安装') : t('对方还没装好 iOS 组件')),
-      hst.local ? h('button', { class: 'linkbtn', type: 'button', onclick: () => iosSetup(hst) }, t('安装 iOS 组件')) : null));
-  } else if (st.error) {
-    out.push(h('div', { class: 'empty ios-err' },
-      h('span', { title: st.error }, st.error),
-      h('button', { class: 'linkbtn', type: 'button', onclick: () => iosRefreshHost(hst.id) }, t('重试'))));
+    return [h('div', { class: 'empty ios-setup' },
+      h('div', { class: 'ios-setup-t', title: detail }, t('iOS 组件还没安装')),
+      h('button', { class: 'linkbtn', type: 'button', onclick: () => iosSetup(hst) }, t('安装 iOS 组件')))];
   }
-  for (const d of devs) out.push(iosDevRow(hst, d));
-  if (!out.length) out.push(h('div', { class: 'empty' }, t('没有 iPhone 或 iPad')));
-  return out;
+  if (st.error) {
+    return [h('div', { class: 'empty ios-err' },
+      h('span', { title: st.error }, st.error),
+      h('button', { class: 'linkbtn', type: 'button', onclick: () => iosRefreshHost(hst.id) }, t('重试')))];
+  }
+  return [];
 }
 
-/** 设备行：手机图标 + 名称 + 型号/iOS 版本 + 状态点 */
-function iosDevRow(hst, d) {
+// ---------------- 侧栏渲染 ----------------
+function iosRenderSide() {
+  // iOS 设备已合并到主设备列表（#lists），清空旧的独立容器并触发主侧栏重绘
+  const box = iosBox();
+  if (box && box.childNodes.length) box.replaceChildren();
+  iosSideSig = '';
+  if (typeof renderSide === 'function') renderSide();
+}
+
+/** 设备行：与 Android / 鸿蒙设备行视觉一致，带 iOS 标签 */
+function iosDevRow(hst, d, showHostTag) {
   const stt = iosDevState(d);
   const open = iosViewers.has(hst.id + '|' + d.udid);
   const sub = [d.model || d.product_type || '', d.ios_version ? 'iOS ' + d.ios_version : '', d.connection === 'wifi' ? t('无线') : 'USB']
@@ -259,10 +234,12 @@ function iosDevRow(hst, d) {
     title: tip, 'data-udid': d.udid,
     onclick: () => iosOpen(hst, d),
   },
-    h('span', { class: 'ico', html: svg('phone') }),
-    h('div', { class: 't' }, h('b', {}, iosDevName(d)), h('small', {}, sub)),
     h('span', { class: 'dot ' + stt.dot, title: stt.text }),
-    h('span', { class: 'st' }, stt.text)), () => iosDevItems(hst, d, open));
+    h('div', { class: 't' }, h('b', {}, iosDevName(d))),
+    d.connection === 'wifi' ? h('span', { class: 'wl', html: svg('wifi') }) : null,
+    h('span', { class: 'meta-tag' }, 'iOS'),
+    showHostTag && hst.remote ? h('span', { class: 'meta-tag host-tag', title: hst.name }, hst.name) : null,
+    stt.blocked ? h('span', { class: 'st' }, stt.text) : null), () => iosDevItems(hst, d, open));
 }
 
 /** 设备右键菜单 */
@@ -373,6 +350,7 @@ function iosOpen(hst, dev) {
   const grid = $('#grid');
   if (grid) grid.append(v.root);
   iosSyncPlaceholder();
+  iosRenderSide();
   v.fit();
   if (isMobile()) document.body.classList.add('viewing');
   return v;
@@ -411,6 +389,8 @@ class IosViewer {
     this.transport = dev.connection === 'wifi' ? 'wifi' : 'auto';
     this.deviceName = iosDevName(dev);
     this.vw = 0; this.vh = 0; this.frames = 0; this.bytes = 0; this.ts = 0;
+    this.autoRotation = 0; this.manualRotation = 0;
+    this.dispW = 0; this.dispH = 0;
     this.needKey = true; this.lastKeyReq = 0;
     this.fails = 0; this.closed = false; this.gotFrame = false;
     this.fatal = false;
@@ -441,25 +421,39 @@ class IosViewer {
     this.c2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
     this.recBtn = ib('record', t('录屏'), () => this.toggleRecord());
     this.logBtn = ib('logs', t('日志'), () => this.toggleLog());
+    this.filesBtn = ib('folder', t('文件'), () => this.toggleFiles());
+    this.perfBtn = ib('activity', t('性能数据'), () => this.togglePerf());
+    this.perfEl = h('div', { class: 'perf', hidden: true });
+    this.perfOn = false;
+    this.perfTimer = 0;
+    this.perfHist = [];
+    this.filesPanel = null;
+    this.lastFps = 0;
     const key = (name) => () => this.pressButton(name);
+    this.nav = h('div', { class: 'nav' },
+      ib('back', t('返回'), () => this.swipeBack()),
+      ib('home', t('主页'), () => this.pressHome(1)),
+      ib('recent', t('最近任务'), () => this.pressHome(2)));
     // 根节点：class 按约定为 stage ios-stage，由 #grid 排版；fit 自己算，不走 fitAllViewers
-    // 结构：vhead / ios-body（= ios-main + 右侧的日志面板）
+    // 结构：vhead / ios-body（= ios-main + 右侧的日志/文件面板）
     this.main = h('div', { class: 'ios-main' },
       h('div', { class: 'ios-col' },
-        h('div', { class: 'screen' }, this.canvas, this.ctlBar, this.overlay)),
+        h('div', { class: 'screen' }, this.canvas, this.perfEl, this.ctlBar, this.overlay),
+        this.nav),
       h('div', { class: 'vtools' },
-        ib('home', t('Home'), key('home')),
         ib('power', t('锁屏'), key('lock')),
         ib('volUp', t('音量 +'), key('volume-up')),
         ib('volDown', t('音量 −'), key('volume-down')),
         ib('headphones', t('静音'), key('mute')),
-        ib('bot', t('Siri'), key('siri')),
+        ib('rotate', t('旋转'), () => this.rotateDisplay()),
         h('div', { class: 'sep' }),
-        ib('rotate', t('旋转'), () => this.send({ t: 'rotate' })),
-        ib('refresh', t('恢复画面'), () => this.requestKey(true)),
         ib('camera', t('截图'), () => this.screenshot()),
+        this.recBtn,
+        ib('refresh', t('恢复画面'), () => this.requestKey(true)),
+        h('div', { class: 'sep' }),
         this.logBtn,
-        this.recBtn));
+        this.filesBtn,
+        this.perfBtn));
     this.body = h('div', { class: 'ios-body' }, this.main);
     this.root = h('div', { class: 'stage ios-stage', tabindex: '-1' },
       h('div', { class: 'vhead' }, this.dot, this.nameEl, this.recEl, this.subEl, this.statEl, this.eyeEl,
@@ -554,6 +548,8 @@ class IosViewer {
     this.releaseAllKeys();
     this.teardown();
     if (document.fullscreenElement === this.root) document.exitFullscreen().catch(() => {});
+    this.togglePerf(false);
+    this.toggleFiles(false);
     this.root.remove();
     iosViewers.delete(this.key);
     iosSyncPlaceholder();
@@ -565,6 +561,7 @@ class IosViewer {
     const want = on === undefined ? !this.logPanel : !!on;
     if (want === !!this.logPanel) return;
     if (want) {
+      if (this.filesPanel) this.toggleFiles(false);
       this.logPanel = new IosLogPanel(this);
       this.body.append(this.logPanel.el);
       this.root.classList.add('with-log');
@@ -574,9 +571,94 @@ class IosViewer {
         this.logPanel.el.remove();
         this.logPanel = null;
       }
-      this.root.classList.remove('with-log');
+      if (!this.filesPanel) this.root.classList.remove('with-log');
     }
+    this.logBtn.classList.toggle('on', !!this.logPanel);
     this.fit();
+  }
+
+  /** 文件管理面板：通过 AFC / HouseArrest 浏览媒体目录和应用沙盒 */
+  toggleFiles(on) {
+    const want = on === undefined ? !this.filesPanel : !!on;
+    if (want === !!this.filesPanel) return;
+    if (want) {
+      if (this.logPanel) this.toggleLog(false);
+      this.filesPanel = new IosFilesPanel(this);
+      this.body.append(this.filesPanel.el);
+      this.root.classList.add('with-log');
+    } else {
+      if (this.filesPanel) {
+        this.filesPanel.el.remove();
+        this.filesPanel = null;
+      }
+      if (!this.logPanel) this.root.classList.remove('with-log');
+    }
+    this.filesBtn.classList.toggle('on', !!this.filesPanel);
+    this.fit();
+  }
+
+  /** 性能数据浮层（和安卓一样复用 .perf 样式，通过 DVT Sysmontap 实时采样） */
+  togglePerf(on) {
+    const want = on === undefined ? !this.perfOn : !!on;
+    if (want === this.perfOn) return;
+    this.perfOn = want;
+    this.perfBtn.classList.toggle('on', want);
+    this.perfEl.hidden = !want;
+    if (this.perfTimer) { clearInterval(this.perfTimer); this.perfTimer = 0; }
+    if (want) {
+      this.perfHist = [];
+      this.perfEl.replaceChildren(h('div', { class: 'pk' }, t('正在采样性能数据…')));
+      this.pollPerf();
+      this.perfTimer = setInterval(() => this.pollPerf(), 2000);
+    }
+  }
+
+  async pollPerf() {
+    if (!this.perfOn || this.closed || this._perfBusy) return;
+    this._perfBusy = true;
+    try {
+      const r = await api('/api/ios/perf' + iosPeerQs(this.hostId), {
+        method: 'POST',
+        body: JSON.stringify({ udid: this.udid }),
+      });
+      if (!this.perfOn || this.closed) return;
+      const fps = this.lastFps || 0;
+      const hist = this.perfHist;
+      hist.push(fps);
+      if (hist.length > 40) hist.shift();
+      const n = (v) => (v == null ? '–' : (v < 10 && v % 1 ? v.toFixed(1) : Math.round(v)));
+      const row = (k, v, cls) => h('div', { class: 'pr' + (cls ? ' ' + cls : '') }, h('span', { class: 'pl' }, k), h('span', {}, v));
+      const pair = (a, b) => [a, b].filter(Boolean).join(' · ') || '–';
+      let spark = null;
+      if (hist.length > 1) {
+        const max = Math.max(60, ...hist), w = 60, ht = 14, step = w / 39;
+        const pts = hist.map((v, i) => (w - (hist.length - 1 - i) * step).toFixed(1) + ',' + (ht - 1 - v / max * (ht - 2)).toFixed(1)).join(' ');
+        spark = h('span', { html: `<svg viewBox="0 0 ${w} ${ht}" fill="none" stroke="#7aa7ff" stroke-width="1.2" stroke-linejoin="round"><polyline points="${pts}"/></svg>` }).firstChild;
+      }
+      const app = (r && r.app) ? (r.app + (r.pid ? ' #' + r.pid : '')) : 'iOS';
+      const appCpu = r && typeof r.cpu === 'number' ? t('应用') + ' ' + n(r.cpu) + '%' : '';
+      const sysCpu = r && typeof r.sys_cpu === 'number' ? t('整机') + ' ' + n(r.sys_cpu) + '%' : '';
+      const mem = r && typeof r.mem_mb === 'number' ? t('应用') + ' ' + Math.round(r.mem_mb) + ' MB' : '–';
+      const battTemp = r && typeof r.batt_temp === 'number' ? r.batt_temp : null;
+      const tempTxt = battTemp != null ? t('电池') + ' ' + battTemp.toFixed(1) + '°C' : '–';
+      const tempCls = battTemp != null && battTemp >= 55 ? 'bad' : battTemp != null && battTemp >= 45 ? 'warn' : '';
+      const batt = r && r.level != null ? r.level + '%' + (r.charging ? ' · ' + t('充电中') : '') : '–';
+      const battCls = r && r.level != null && r.level <= 15 && !r.charging ? 'warn' : '';
+      this.perfEl.replaceChildren(
+        h('div', { class: 'pk' }, app),
+        h('div', { class: 'pr' }, h('span', { class: 'pl' }, 'FPS'), h('b', {}, n(fps)), spark),
+        row('CPU', pair(appCpu, sysCpu)),
+        row(t('内存'), mem),
+        row(t('温度'), tempTxt, tempCls),
+        row(t('电量'), batt, battCls),
+      );
+    } catch (e) {
+      if (this.perfOn && !this.closed) {
+        this.perfEl.replaceChildren(h('div', { class: 'pk err' }, t('性能采样失败：') + (e && e.message ? e.message : e)));
+      }
+    } finally {
+      this._perfBusy = false;
+    }
   }
 
   fullscreen() {
@@ -599,6 +681,9 @@ class IosViewer {
           this.nameEl.textContent = m.device_name;
         }
         if (!this.gotFrame) this.showOverlay(t('等待画面…'), { spin: true });
+        break;
+      case 'rotation':
+        this.onRotation(m && m.rotation);
         break;
       case 'viewers':
         this.onViewers(m);
@@ -646,19 +731,61 @@ class IosViewer {
     toast(t('{0} 正在操作', by), { ms: 2000 });
   }
 
+  rotationDeg() {
+    return ((this.autoRotation + this.manualRotation) % 360 + 360) % 360;
+  }
+
+  onRotation(deg) {
+    const next = ((Number(deg) || 0) % 360 + 360) % 360;
+    if (next === this.autoRotation && this.manualRotation === 0) return;
+    this.autoRotation = next;
+    this.manualRotation = 0;
+    this.applyRotationSize();
+  }
+
+  /** 手动旋转画面 90°（顺时针），适配部分锁横屏游戏未上报系统旋转事件的场景 */
+  rotateDisplay() {
+    this.manualRotation = (this.manualRotation + 90) % 360;
+    this.applyRotationSize();
+  }
+
+  applyRotationSize() {
+    if (!this.crop) return;
+    const rot = this.rotationDeg();
+    const swapped = rot === 90 || rot === 270;
+    const outW = swapped ? this.crop.h : this.crop.w;
+    const outH = swapped ? this.crop.w : this.crop.h;
+    if (this.canvas.width !== outW || this.canvas.height !== outH) {
+      this.canvas.width = outW;
+      this.canvas.height = outH;
+      this.vw = outW; this.vh = outH;
+      this.fit();
+    }
+  }
+
   // ---- 解码 ----
   async onCodec(info) {
+    if (info && info.rotation !== undefined) {
+      this.autoRotation = ((Number(info.rotation) || 0) % 360 + 360) % 360;
+    }
+    if (info && info.display_w > 0 && info.display_h > 0) {
+      this.dispW = Number(info.display_w);
+      this.dispH = Number(info.display_h);
+    }
     const codec = String((info && info.codec) || '').trim();
     if (!window.VideoDecoder) {
       this.fail(t('当前浏览器不支持视频解码，iOS 投屏需要 HEVC'));
       return;
     }
     let description;
-    try {
-      description = Uint8Array.from(atob(String((info && info.description) || '')), (c) => c.charCodeAt(0));
-    } catch (e) {
-      this.fail(t('画面参数无效：codec 描述解析失败'));
-      return;
+    const rawDesc = String((info && info.description) || '');
+    if (rawDesc) {
+      try {
+        description = Uint8Array.from(atob(rawDesc), (c) => c.charCodeAt(0));
+      } catch (e) {
+        this.fail(t('画面参数无效：codec 描述解析失败'));
+        return;
+      }
     }
     // HEVC 有两种等价写法：hev1（参数集随流）与 hvc1（参数集在 description 里）。
     // iPhone 走的是 hvcC 带外参数集，某些解码器只认 hvc1；两种都试一遍再判定不支持。
@@ -673,7 +800,8 @@ class IosViewer {
       for (const c of candidates) {
         let ok = false;
         try {
-          const r = await VideoDecoder.isConfigSupported({ codec: c, description, optimizeForLatency: true });
+          const testCfg = description ? { codec: c, description, optimizeForLatency: true } : { codec: c, optimizeForLatency: true };
+          const r = await VideoDecoder.isConfigSupported(testCfg);
           ok = !!(r && r.supported);
         } catch (e) {
           ok = false;
@@ -707,7 +835,7 @@ class IosViewer {
         return;
       }
     }
-    const cfg = { codec: chosen, description, optimizeForLatency: true };
+    const cfg = description ? { codec: chosen, description, optimizeForLatency: true } : { codec: chosen, optimizeForLatency: true };
     this.closeDecoder();
     this.ts = 0;
     try {
@@ -769,8 +897,27 @@ class IosViewer {
    */
   contentRect(f, w, h) {
     const full = { x: 0, y: 0, w, h };
+    // 1) 优先用设备真实物理分辨率（/codec 的 display_w × display_h）精确裁掉编码器宏块补齐边
+    if (this.dispW > 0 && this.dispH > 0) {
+      // 视频帧始终是物理竖屏方向，把 display 宽高也对齐到同方向
+      const dw = (w <= h) ? Math.min(this.dispW, this.dispH) : Math.max(this.dispW, this.dispH);
+      const dh = (w <= h) ? Math.max(this.dispW, this.dispH) : Math.min(this.dispW, this.dispH);
+      // 1:1 原始分辨率（常见：宏块补齐 1~64 像素在右侧/底部）
+      if (w >= dw && h >= dh && (w - dw) <= 64 && (h - dh) <= 64) {
+        return { x: 0, y: 0, w: dw, h: dh };
+      }
+      // 等比缩放后的分辨率：按真实宽高比去掉多出来的补齐边
+      const targetW = Math.floor(h * dw / dh);
+      const targetH = Math.floor(w * dh / dw);
+      if (targetW < w && (w - targetW) <= Math.max(32, Math.round(w * 0.05))) {
+        return { x: 0, y: 0, w: targetW, h };
+      }
+      if (targetH < h && (h - targetH) <= Math.max(32, Math.round(h * 0.05))) {
+        return { x: 0, y: 0, w, h: targetH };
+      }
+    }
+    // 2) 兜底：像素级黑边检测（放宽阈值并容忍少量 H.264 压缩噪点）
     try {
-      // 必须按原始分辨率判断：补齐的黑边常常只有 4–20 像素，缩略图里会不到 1 像素而漏掉
       if (!this.probe) {
         this.probe = document.createElement('canvas');
         this.probeCtx = this.probe.getContext('2d', { willReadFrequently: true });
@@ -783,13 +930,21 @@ class IosViewer {
       const d = this.probeCtx.getImageData(0, 0, w, h).data;
       const dark = (x, y) => {
         const i = (y * w + x) * 4;
-        return d[i] + d[i + 1] + d[i + 2] < 24;
+        return d[i] + d[i + 1] + d[i + 2] < 48;
       };
-      const colDark = (x) => { for (let y = 0; y < h; y += 2) if (!dark(x, y)) return false; return true; };
-      const rowDark = (y) => { for (let x = 0; x < w; x += 2) if (!dark(x, y)) return false; return true; };
+      const colDark = (x) => {
+        let bad = 0, total = 0;
+        for (let y = 0; y < h; y += 2) { total++; if (!dark(x, y)) bad++; }
+        return bad <= total * 0.02;
+      };
+      const rowDark = (y) => {
+        let bad = 0, total = 0;
+        for (let x = 0; x < w; x += 2) { total++; if (!dark(x, y)) bad++; }
+        return bad <= total * 0.02;
+      };
       let left = 0, right = 0, top = 0, bottom = 0;
-      const maxX = Math.round(w * 0.03);   // 最多裁 3%：再多就不像补齐，宁可不裁
-      const maxY = Math.round(h * 0.03);
+      const maxX = Math.round(w * 0.04);
+      const maxY = Math.round(h * 0.04);
       while (left < maxX && colDark(left)) left++;
       while (right < maxX && colDark(w - 1 - right)) right++;
       while (top < maxY && rowDark(top)) top++;
@@ -826,13 +981,35 @@ class IosViewer {
         this.cropH = ht;
       }
       const c = this.crop;
-      if (this.canvas.width !== c.w || this.canvas.height !== c.h) {
-        this.canvas.width = c.w;
-        this.canvas.height = c.h;
-        this.vw = c.w; this.vh = c.h;
+      const rot = this.rotationDeg();
+      const swapped = rot === 90 || rot === 270;
+      const outW = swapped ? c.h : c.w;
+      const outH = swapped ? c.w : c.h;
+      if (this.canvas.width !== outW || this.canvas.height !== outH) {
+        this.canvas.width = outW;
+        this.canvas.height = outH;
+        this.vw = outW; this.vh = outH;
         this.fit();
       }
-      try { this.c2d.drawImage(f, c.x, c.y, c.w, c.h, 0, 0, this.canvas.width, this.canvas.height); } catch (e) { /* 尺寸刚变 */ }
+      try {
+        if (rot === 0) {
+          this.c2d.drawImage(f, c.x, c.y, c.w, c.h, 0, 0, outW, outH);
+        } else {
+          this.c2d.save();
+          if (rot === 90) {
+            this.c2d.translate(outW, 0);
+            this.c2d.rotate(Math.PI / 2);
+          } else if (rot === 180) {
+            this.c2d.translate(outW, outH);
+            this.c2d.rotate(Math.PI);
+          } else if (rot === 270) {
+            this.c2d.translate(0, outH);
+            this.c2d.rotate(-Math.PI / 2);
+          }
+          this.c2d.drawImage(f, c.x, c.y, c.w, c.h, 0, 0, c.w, c.h);
+          this.c2d.restore();
+        }
+      } catch (e) { /* 尺寸刚变 */ }
     }
     f.close();
     this.frames++;
@@ -847,37 +1024,56 @@ class IosViewer {
 
   updateStat() {
     if (!this.gotFrame) { this.statEl.textContent = ''; return; }
+    this.lastFps = this.frames;
     this.statEl.textContent = this.frames + ' fps';
     this.statEl.title = this.vw + '×' + this.vh + ' · ' + (this.bytes * 8 / 1e6).toFixed(1) + ' Mbps';
     this.frames = 0;
     this.bytes = 0;
   }
 
-  // ---- 布局 ----
+  // ---- 布局（与安卓 Viewer.fit() 保持一致） ----
   fit() {
     // 还没收到画面时按 iPhone 的常见比例先摆好，不然日志面板会把整个宽度吃掉
     const vw = this.vw || 360;
     const vh = this.vh || 760;
     const main = $('main');
-    const availW = Math.max(220, (main ? main.clientWidth : innerWidth) - 32);
-    const availH = Math.max(220, (main ? main.clientHeight : innerHeight) - 70);
+    const availW = Math.max(240, (main ? main.clientWidth : innerWidth) - 32);
+    const sb = document.body.classList.contains('has-sb') ? 24 : 0;
+    const tb = typeof hasTitlebar === 'function' && hasTitlebar() ? 36 : 0;
+    const bar = $('#stageBar');
+    const barH = bar && !bar.hidden ? bar.offsetHeight + 8 : 0;
+    const fullH = Math.max(180, innerHeight - 150 - sb - tb - barH);
     if (isMobile()) {
       this.root.style.width = '';
       this.canvas.style.width = '100%';
       this.canvas.style.height = 'auto';
-      this.canvas.style.maxHeight = Math.round(availH) + 'px';
+      this.canvas.style.maxHeight = Math.round(fullH) + 'px';
       return;
     }
-    // 多块面板时上下各占一半
-    const n = Math.max(1, iosViewers.size);
-    // 日志面板停在右侧时要给它让出宽度（窄屏是停下面，不用让）
-    const panel = this.logPanel && innerWidth > 720 ? IOS_LOG_W : 0;
-    const maxH = n > 1 ? Math.max(200, availH / 2 - 40) : availH;
-    let w = Math.min(availW - 48 - panel, maxH * vw / vh);
-    w = Math.max(160, Math.floor(w));
+    const chromeW = 46;
+    const scale = typeof stageScale === 'function' ? stageScale() / 100 : 1;
+    const maxH = Math.round(fullH * scale);
+    let w = Math.floor(Math.min(maxH * vw / vh, availW - chromeW));
+    w = Math.max(160, w);
+    const ch = Math.round(w * vh / vw);
     this.canvas.style.width = w + 'px';
-    this.canvas.style.height = Math.round(w * vh / vw) + 'px';
-    this.root.style.width = (w + 48 + panel) + 'px';
+    this.canvas.style.height = ch + 'px';
+    this.root.style.setProperty('--ios-body-h', (ch + 36) + 'px');
+    const dock = this.logPanel || this.filesPanel;
+    if (!dock) {
+      this.root.style.width = '';
+      return;
+    }
+    // 参考安卓 Viewer.fit()：右侧面板自动适配剩余宽度（320px ~ 900px）
+    const side = availW - (w + chromeW);
+    if (innerWidth > 720) {
+      const lw = Math.round(Math.max(side >= 320 ? Math.min(side, 900) : 380, 320));
+      dock.el.style.width = lw + 'px';
+      this.root.style.width = Math.round(Math.min(availW, w + chromeW + lw)) + 'px';
+    } else {
+      dock.el.style.width = '';
+      this.root.style.width = '';
+    }
   }
 
   // ---- 消息 / 按键 ----
@@ -923,14 +1119,35 @@ class IosViewer {
     if (times > 1) setTimeout(() => { if (!this.closed) this.pressButton('home'); }, 120);
   }
 
+  /** 返回：模拟 iOS 左边缘右滑返回手势 */
+  swipeBack() {
+    const y = 16384;
+    const pts = [0, 4000, 10000, 18000, 24000];
+    this.send({ t: 'touch', action: 0, x: pts[0], y });
+    pts.slice(1).forEach((x, idx) => {
+      setTimeout(() => {
+        if (this.closed) return;
+        this.send({ t: 'touch', action: idx === pts.length - 2 ? 1 : 2, x, y });
+      }, (idx + 1) * 18);
+    });
+  }
+
   // ---- 输入 ----
-  /** 画面坐标 → 0–65535（iOS HID 原生坐标），越界时 clamp */
+  /** 画面坐标 → 0–65535（iOS HID 物理竖屏坐标），自动逆向抵消横屏/旋转角度 */
   norm(e) {
     const r = this.canvas.getBoundingClientRect();
     const w = r.width || 1, ht = r.height || 1;
-    const x = Math.round((e.clientX - r.left) / w * 65535);
-    const y = Math.round((e.clientY - r.top) / ht * 65535);
-    return { x: Math.max(0, Math.min(65535, x)), y: Math.max(0, Math.min(65535, y)) };
+    const u = Math.max(0, Math.min(1, (e.clientX - r.left) / w));
+    const v = Math.max(0, Math.min(1, (e.clientY - r.top) / ht));
+    const rot = this.rotationDeg();
+    let px = u, py = v;
+    if (rot === 90) { px = v; py = 1 - u; }
+    else if (rot === 180) { px = 1 - u; py = 1 - v; }
+    else if (rot === 270) { px = 1 - v; py = u; }
+    return {
+      x: Math.max(0, Math.min(65535, Math.round(px * 65535))),
+      y: Math.max(0, Math.min(65535, Math.round(py * 65535))),
+    };
   }
 
   flushMoves() {
@@ -1234,9 +1451,26 @@ class IosLogPanel {
     this.appExe = '';         // 正在过滤的应用可执行名
     this.appRe = null;
     this.followApp = false;
+    this.hideSysLibs = true;
     this.appSel = h('select', { class: 'select', title: t('应用'), onchange: () => this.setApp(this.appSel.value) },
       h('option', { value: '' }, t('全部应用')));
     this.followBtn = ib('target', t('只看当前前台应用'), () => this.toggleFollow());
+    this.sysBtn = h('button', {
+      type: 'button',
+      class: 'btn-xs on',
+      title: t('隐藏进程内 iOS 系统框架（如 UIKitCore、libxpc）的噪声日志，只看应用自身日志'),
+      onclick: () => {
+        this.hideSysLibs = !this.hideSysLibs;
+        this.sysBtn.classList.toggle('on', this.hideSysLibs);
+        this.rerender();
+      },
+    }, t('仅业务'));
+    this.launchBtn = h('button', {
+      type: 'button',
+      class: 'btn-xs',
+      title: t('通过调试通道重启当前选中的应用，捕获 Unity C# / Lua / printf 控制台输出'),
+      onclick: () => this.launchConsole(),
+    }, t('启动捕获'));
     this.list = h('div', { class: 'lbody' });
     this.jump = h('button', {
       class: 'ljump', type: 'button', hidden: true,
@@ -1252,7 +1486,7 @@ class IosLogPanel {
         ib('trash', t('清空'), () => this.clear()),
         ib('download', t('保存为文件'), () => this.save()),
         ib('x', t('关闭日志'), () => this.v.toggleLog(false))),
-      h('div', { class: 'lbar lbar-app' }, this.appSel, this.followBtn),
+      h('div', { class: 'lbar lbar-app' }, this.appSel, this.launchBtn, this.sysBtn, this.followBtn),
       h('div', { class: 'lbar' }, this.qInput),
       this.list, this.jump);
     this.connect();
@@ -1341,8 +1575,8 @@ class IosLogPanel {
     this.followBtn.classList.toggle('on', this.followApp);
     if (this.appSel.value !== this.appExe) this.appSel.value = this.appExe;
     const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // 只认「进程名[pid]」这种行首标记，避免误中正文里出现的同名字样
-    this.appRe = this.appExe ? new RegExp('\\b' + esc(this.appExe) + '(?:\\([^)]*\\))?\\[\\d+\\]', 'i') : null;
+    // 只认「进程名[pid]」或「进程名(模块)[pid]」这种行首标记，并捕获括号内的模块名
+    this.appRe = this.appExe ? new RegExp('\\b' + esc(this.appExe) + '(?:\\(([^)]*)\\))?\\[\\d+\\]', 'i') : null;
     this.rerender();
   }
 
@@ -1361,8 +1595,44 @@ class IosLogPanel {
     this.setApp(this.app.exe, true);
   }
 
+  /** 通过 DVT ProcessControl 启动当前选中的应用并捕获 stdout/stderr（Unity C# / Lua / printf） */
+  async launchConsole() {
+    const exe = this.appExe || (this.app && this.app.exe) || '';
+    const found = (this.apps || []).find((a) => a.exe === exe) || (this.app && this.app.exe === exe ? this.app : null);
+    const bundle = found && found.bundle ? found.bundle : '';
+    if (!bundle) {
+      toast(t('请先在下拉框选择一个具体应用（或点击 ⊙ 识别前台应用）'), { kind: 'warn' });
+      return;
+    }
+    if (!this.appExe && exe) this.setApp(exe, false);
+    this.launchBtn.disabled = true;
+    try {
+      await api('/api/ios/console' + iosPeerQs(this.v.hostId), {
+        method: 'POST',
+        body: JSON.stringify({ udid: this.v.udid, bundle, exe }),
+      });
+      toast(t('正在重启 {0} 并捕获控制台日志…', found.name || exe), { kind: 'ok' });
+    } catch (e) {
+      toast(t('启动捕获失败：') + (e && e.message ? e.message : e), { kind: 'bad', ms: 6000 });
+    } finally {
+      this.launchBtn.disabled = false;
+    }
+  }
+
   matches(line) {
-    if (this.appRe && !this.appRe.test(line)) return false;
+    if (this.appRe) {
+      const m = this.appRe.exec(line);
+      if (!m) return false;
+      if (this.hideSysLibs && m[1]) {
+        const lib = m[1];
+        if (
+          /\.dylib$/i.test(lib) ||
+          /^(?:UIKitCore|CFNetwork|QuartzCore|CoreFoundation|Foundation|RunningBoardServices|FrontBoardServices|BoardServices|BackBoardServices|GraphicsServices|SpringBoardServices|CoreAudio|AudioToolbox|AVFAudio|CoreHaptics|CoreMedia|VideoToolbox|Metal|Security|CoreMotion|CoreServices|Network|CoreTelephony|CoreLocation|UserNotifications|WebKit|JavaScriptCore|SystemConfiguration|CoreGraphics|ImageIO|Photos|MediaPlayer)$/i.test(lib)
+        ) {
+          return false;
+        }
+      }
+    }
     if (!this.words.length) return true;
     const low = line.toLowerCase();
     return this.words.every((x) => (x.neg ? !low.includes(x.w) : low.includes(x.w)));
@@ -1378,11 +1648,13 @@ class IosLogPanel {
       arr = arr.slice(-IOS_LOG_BATCH);
     }
     for (const line of arr) {
+      // 已选定某个应用时，不匹配该应用的整机 syslog 噪声不占缓冲名额，防止应用日志被系统日志冲掉
+      if (this.appRe && !this.appRe.test(line)) continue;
       this.buf.push(line);
       if (!this.paused) this.pendingLines.push(line);
     }
-    if (this.buf.length > 3000) {
-      this.buf.splice(0, this.buf.length - 3000);
+    if (this.buf.length > 5000) {
+      this.buf.splice(0, this.buf.length - 5000);
       this.stale = true;
     }
     if (this.paused) { this.pending += arr.length; this.updateState(); return; }
@@ -1414,7 +1686,7 @@ class IosLogPanel {
     }
     this.list.append(frag);
     // DOM 上限：超出就从顶上删
-    while (this.domRows > 800 && this.list.firstChild) {
+    while (this.domRows > 3000 && this.list.firstChild) {
       this.list.removeChild(this.list.firstChild);
       this.domRows--;
     }
@@ -1472,6 +1744,232 @@ class IosLogPanel {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
+}
+
+// ---------------- iOS 文件管理（复用安卓 .fb.compact UI，后端走 AFC / HouseArrest） ----------------
+class IosFilesPanel {
+  constructor(v) {
+    this.v = v;
+    this.bundle = '';
+    this.path = '/';
+    this.entries = [];
+    this.gridView = false;
+    this.crumbs = h('div', { class: 'fb-crumbs' });
+    this.filter = h('input', {
+      class: 'input',
+      type: 'search',
+      placeholder: t('筛选当前目录…'),
+      oninput: () => this.renderEntries(),
+    });
+    this.bundleInput = h('input', {
+      class: 'input',
+      type: 'text',
+      placeholder: t('留空=媒体目录(AFC)，或填包名如 com.papegames.evol'),
+      onkeydown: (e) => { if (e.key === 'Enter') { this.bundle = this.bundleInput.value.trim(); this.load('/'); } },
+    });
+    this.upInput = h('input', {
+      type: 'file',
+      multiple: true,
+      hidden: true,
+      onchange: async () => {
+        for (const f of [...this.upInput.files]) await this.uploadFile(f);
+        this.upInput.value = '';
+      },
+    });
+    this.list = h('div', { class: 'fb-list', tabindex: '0' });
+    this.status = h('div', { class: 'fb-status' });
+    this.head = h('div', { class: 'fb-head' },
+      ib('back', t('上一级'), () => this.goUp()),
+      this.crumbs,
+      ib('upload', t('上传文件'), () => this.upInput.click()),
+      ib('refresh', t('刷新'), () => this.load(this.path)),
+      ib('x', t('关闭'), () => this.v.toggleFiles(false)));
+    this.viewBtn = ib('grid', t('切换网格/列表视图'), () => {
+      this.gridView = !this.gridView;
+      this.list.classList.toggle('grid', this.gridView);
+      this.viewBtn.innerHTML = svg(this.gridView ? 'list' : 'grid');
+    });
+    this.bar = h('div', { class: 'fb-bar' },
+      this.bundleInput,
+      h('button', { type: 'button', class: 'btn-xs', onclick: () => { this.bundle = this.bundleInput.value.trim(); this.load('/'); } }, t('打开')),
+      this.filter,
+      this.viewBtn,
+      ib('target', t('定位当前前台应用目录'), () => this.jumpForeground()));
+    this.el = h('div', { class: 'lpanel fb compact ios-fb' },
+      this.head,
+      this.bar,
+      this.list,
+      this.status,
+      this.upInput);
+    this.load('/');
+  }
+
+  goUp() {
+    if (this.path === '/' || !this.path) return;
+    const parts = this.path.replace(/\/+$/, '').split('/');
+    parts.pop();
+    this.load(parts.length <= 1 ? '/' : parts.join('/'));
+  }
+
+  async jumpForeground() {
+    const tt = toast(t('正在定位当前前台应用…'), { sticky: true });
+    try {
+      const r = await api('/api/ios/foreground' + iosPeerQs(this.v.hostId), {
+        method: 'POST',
+        body: JSON.stringify({ udid: this.v.udid }),
+      });
+      if (r && r.bundle) {
+        this.bundle = r.bundle;
+        this.bundleInput.value = r.bundle;
+        tt.set(t('已定位：{0}', r.name || r.bundle), 'ok');
+        this.load('/');
+      } else {
+        tt.set(t('未识别到前台应用的包名'), 'warn');
+      }
+    } catch (e) {
+      tt.set(t('定位失败：') + (e && e.message ? e.message : e), 'bad');
+    }
+    tt.close(3000);
+  }
+
+  renderCrumbs() {
+    const out = [];
+    const rootLabel = this.bundle ? this.bundle : t('媒体目录');
+    const segs = this.path.split('/').filter(Boolean);
+    out.push(h('button', {
+      class: 'fb-crumb' + (segs.length === 0 ? ' cur' : ''),
+      type: 'button',
+      title: '/',
+      onclick: () => this.load('/'),
+    }, rootLabel));
+    let cur = '';
+    segs.forEach((seg, i) => {
+      cur += '/' + seg;
+      const target = cur;
+      out.push(h('span', { class: 'fb-sep' }, '›'));
+      out.push(h('button', {
+        class: 'fb-crumb' + (i === segs.length - 1 ? ' cur' : ''),
+        type: 'button',
+        title: target,
+        onclick: () => this.load(target),
+      }, seg));
+    });
+    this.crumbs.replaceChildren(...out);
+  }
+
+  async load(path) {
+    this.path = path || '/';
+    this.renderCrumbs();
+    this.list.replaceChildren(h('div', { class: 'fb-empty' }, h('span', { class: 'spin' }), t('正在读取…')));
+    try {
+      const r = await api('/api/ios/fs/list' + iosPeerQs(this.v.hostId), {
+        method: 'POST',
+        body: JSON.stringify({ udid: this.v.udid, bundle: this.bundle, path: this.path }),
+      });
+      this.entries = (r && r.entries) || [];
+      this.renderEntries();
+    } catch (e) {
+      this.entries = [];
+      this.status.textContent = '';
+      this.list.replaceChildren(h('div', { class: 'fb-empty' },
+        h('span', {}, e && e.message ? e.message : String(e)),
+        h('button', { class: 'btn', type: 'button', onclick: () => this.load(this.path) }, t('重试'))));
+    }
+  }
+
+  renderEntries() {
+    const q = (this.filter.value || '').trim().toLowerCase();
+    const list = q ? this.entries.filter((e) => e.name.toLowerCase().includes(q)) : this.entries;
+    this.status.replaceChildren(h('span', {}, t('{0} 项', list.length)));
+    if (!list.length) {
+      this.list.replaceChildren(h('div', { class: 'fb-empty' }, q ? t('没有匹配的文件') : t('这个文件夹是空的')));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const e of list) {
+      const full = (this.path === '/' ? '' : this.path.replace(/\/+$/, '')) + '/' + e.name;
+      const kind = typeof fileKind === 'function' ? fileKind(e) : (e.dir ? 'dir' : 'file');
+      const iconName = (typeof KIND_ICON !== 'undefined' && KIND_ICON[kind]) || (e.dir ? 'folder' : 'file');
+      const sizeTxt = e.dir ? '' : (typeof fmtSize === 'function' ? fmtSize(e.size) : (e.size + ' B'));
+      const timeTxt = e.mtime && typeof fmtTime === 'function' ? fmtTime(e.mtime) : '';
+      const meta = [sizeTxt, timeTxt].filter(Boolean).join(' · ');
+      const row = h('div', {
+        class: 'fb-row' + (e.dir ? ' dir' : ''),
+        title: full,
+        onclick: () => { if (e.dir) this.load(full); else this.downloadFile(full, e.name); },
+      },
+      h('span', { class: 'fb-ico k-' + kind, html: svg(iconName) }),
+      h('div', { class: 'fb-t' }, h('b', {}, e.name), meta ? h('small', {}, meta) : null),
+      h('div', { class: 'fb-acts' },
+        e.dir ? null : ib('download', t('下载'), (ev) => { ev.stopPropagation(); this.downloadFile(full, e.name); }),
+        ib('trash', t('删除'), (ev) => { ev.stopPropagation(); this.removePath(full, e.name); })));
+      frag.append(row);
+    }
+    this.list.replaceChildren(frag);
+  }
+
+  async downloadFile(path, name) {
+    const tt = toast(t('正在下载 {0}…', name), { sticky: true });
+    try {
+      // 桌面本机直接保存到系统下载目录并自动打开资源管理器选中该文件
+      if (!this.v.hostId || this.v.hostId === 'local') {
+        const r = await api('/api/ios/fs/save', {
+          method: 'POST',
+          body: JSON.stringify({ udid: this.v.udid, bundle: this.bundle, path, name }),
+        });
+        tt.set(t('已保存到下载目录：{0}', (r && r.path) || name), 'ok');
+        tt.close(4000);
+        return;
+      }
+      const r = await api('/api/ios/fs/read' + iosPeerQs(this.v.hostId), {
+        method: 'POST',
+        body: JSON.stringify({ udid: this.v.udid, bundle: this.bundle, path }),
+      });
+      const bytes = Uint8Array.from(atob(r.data || ''), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes]));
+      const a = h('a', { href: url, download: name });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      tt.set(t('已下载 {0}', name), 'ok');
+    } catch (e) {
+      tt.set(t('下载失败：') + (e && e.message ? e.message : e), 'bad');
+    }
+    tt.close(3000);
+  }
+
+  async uploadFile(file) {
+    const tt = toast(t('正在上传 {0}…', file.name), { sticky: true });
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      const full = (this.path === '/' ? '' : this.path.replace(/\/+$/, '')) + '/' + file.name;
+      await api('/api/ios/fs/write' + iosPeerQs(this.v.hostId), {
+        method: 'POST',
+        body: JSON.stringify({ udid: this.v.udid, bundle: this.bundle, path: full, data: btoa(bin) }),
+      });
+      tt.set(t('上传成功'), 'ok');
+      this.load(this.path);
+    } catch (e) {
+      tt.set(t('上传失败：') + (e && e.message ? e.message : e), 'bad');
+    }
+    tt.close(3000);
+  }
+
+  async removePath(path, name) {
+    if (!confirm(t('确定删除「{0}」吗？', name))) return;
+    try {
+      await api('/api/ios/fs/rm' + iosPeerQs(this.v.hostId), {
+        method: 'POST',
+        body: JSON.stringify({ udid: this.v.udid, bundle: this.bundle, path }),
+      });
+      this.load(this.path);
+    } catch (e) {
+      toast(t('删除失败：') + (e && e.message ? e.message : e), { kind: 'bad' });
+    }
   }
 }
 

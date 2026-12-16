@@ -56,7 +56,7 @@ function peerDialog(p, opts = {}) {
   const addrHint = h('div', { class: 'hint' });
   const addrField = h('div', { class: 'field' }, h('label', {}, t('地址')), addr, addrHint);
   const linkField = h('div', { class: 'field' }, h('label', {}, t('跨网络地址（实验性）')), linkAddr,
-    h('div', { class: 'hint' }, t('对方在“设置 → 连接 → 安全”里打开“跨网络连接（实验性）”后显示的地址。粘贴到这里即可通过中继连接对方，无需在同一网络。')));
+    h('div', { class: 'hint' }, t('对方在“设置 → 连接 → 跨网络连接（实验性）”里开启后显示的连接码。粘贴到这里即可通过中继连接对方，无需在同一网络。')));
   const nameSlot = h('div'), tokenSlot = h('div');
   const nameField = field(t('名称'), nameSlot);
   const tokenField = field(t('访问令牌'), tokenSlot, t('对方启动时用 --token 设置的令牌'));
@@ -400,7 +400,10 @@ async function wirelessAction(v, path, label) {
 /** 设置：左侧页签（常规 / 连接 / 插件）；tab 可指定打开哪一页 */
 function settingsDialog(tab) {
   let note = null;
-  const changed = () => { if (viewers.size && note) note.hidden = false; };
+  const changed = () => {
+    if (viewers.size && note) note.hidden = false;
+    for (const v of viewers.values()) if (v.syncQualityBtn) v.syncQualityBtn();
+  };
   const row = (label, ...right) => h('div', { class: 'set-r' }, h('span', { class: 'k' }, label), ...right);
   const sw = (key, def, onChange) => {
     const i = h('input', { type: 'checkbox', onchange: () => { pref.set(key, i.checked ? '1' : '0'); if (onChange) onChange(); } });
@@ -500,7 +503,7 @@ function settingsDialog(tab) {
       note,
     ] },
     connect: { icon: 'link', label: t('连接'), build: () => [
-      securityGroup(group, row),
+      ...(securityGroup(group, row) || []),
       group(t('AI 接入（MCP）'),
         row(t('地址'), h('span', { class: 'v mono' }, mcpUrl), ib('copy', t('复制'), () => copyText(mcpUrl)))),
       group(t('本机'),

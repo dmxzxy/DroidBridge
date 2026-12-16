@@ -20,10 +20,12 @@ fn main() {
         return;
     }
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    // `--webview` 只影响窗口用哪个壳，不进入 Config 的解析
-    let force_webview = raw.iter().any(|a| a == "--webview")
-        || std::env::var("DROIDBRIDGE_WEBVIEW").map(|v| v == "1").unwrap_or(false);
-    let args: Vec<String> = raw.into_iter().filter(|a| a != "--webview").collect();
+    // 默认使用内置 WebView2 窗口（和原始工程一致：白屏启动、无黑边、有托盘）；
+    // iOS 投屏在 WebView2 无法解码 HEVC 时会自动通过 `openios:` 调用 Chrome 打开。
+    // `--chrome`（或 DROIDBRIDGE_CHROME=1）可强制用 Chrome app 窗口。
+    let force_chrome = raw.iter().any(|a| a == "--chrome")
+        || std::env::var("DROIDBRIDGE_CHROME").map(|v| v == "1").unwrap_or(false);
+    let args: Vec<String> = raw.into_iter().filter(|a| a != "--webview" && a != "--chrome").collect();
     let cfg = match Config::from_args(args.clone()) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(droidbridge::help().to_string()),
@@ -50,17 +52,14 @@ fn main() {
         tracing::error!("startup failed: {e}");
     }
 
-    // 有 Chrome / Edge 就用它的 app 窗口（和 Pane 同一套做法）：WebView2 解不了 iPhone 的
-    // HEVC，而 Chrome / Edge 可以。没有可用的浏览器时退回内置的 WebView2 窗口。
-    // `--webview`（或 DROIDBRIDGE_WEBVIEW=1）强制使用 WebView2（有托盘、自绘标题栏）。
-    if let (Ok(url), false) = (&target, force_webview) {
+    // 默认使用内置 WebView2 窗口；仅当显式指定 `--chrome` / DROIDBRIDGE_CHROME=1 时用 Chrome app 窗口
+    if let (Ok(url), true) = (&target, force_chrome) {
         if let Some(browser) = find_chromium() {
             // Chrome 窗口里没有 window.ipc：窗口控制改走本机 HTTP（网页据此画自己的标题栏）
             #[cfg(windows)]
             {
-                droidbridge::set_window_hook(win_command);
                 let url = format!("{url}&shell=chrome");
-                let code = run_chrome_shell(&browser, &url, &data_dir);
+                let code = run_chrome_shell_win(&browser, &url, &data_dir);
                 drop(rt);
                 std::process::exit(code);
             }
@@ -83,32 +82,98 @@ fn main() {
 
 // ---------------------------------------------------------------- Chrome app 窗口
 
-/// 接管到的 Chrome 窗口句柄（0 = 还没找到）
-static APP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-/// 等 Chrome 把窗口建出来，去掉系统标题栏（保留可缩放边框），记下句柄。
-///
-/// **持续看守**：Chrome 在窗口初始化/激活/最大化之后可能把 WS_CAPTION 加回来，
-/// 只剥一次不够，所以这里一直循环（300ms 一次，代价可以忽略）。
-///
-/// 两种找法：
-/// 1. 按子进程 pid —— 正常情况，窗口就是这个进程画的；
-/// 2. 按标题 + 窗口类名兜底 —— 同一份 `--user-data-dir` 已有 Chrome 在跑时，
-///    新窗口由**已有的**进程创建，pid 就不再是我们的子进程了。
+/// Windows 下 Chrome --app 窗口四边非客户区/标题栏内边距（相对 `Chrome_RenderWidgetHostHWND`）
 #[cfg(windows)]
-fn adopt_window(pid: u32) {
-    use std::sync::atomic::Ordering;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChromeInsets {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Windows 下宿主窗口事件（用于在无边框宿主窗口内嵌 Chrome --app 窗口，彻底裁掉 Chrome 自绘标题栏和黑边）
+#[cfg(windows)]
+#[derive(Debug)]
+enum ChromeHostEvent {
+    Adopted { hwnd: isize, insets: ChromeInsets },
+    CalibrateInsets,
+    Minimize,
+    ToggleMaximize,
+    Close,
+    Drag,
+    Resize(ResizeDirection),
+    BrowserExited,
+}
+
+/// Windows 下探测 Chrome --app 窗口四边内边距（顶部标题栏 + 左右下边框）：
+/// 查找 `Chrome_RenderWidgetHostHWND` 子窗口相对父窗口四边的偏移量。
+#[cfg(windows)]
+unsafe fn measure_chrome_insets(chrome_hwnd: windows_sys::Win32::Foundation::HWND) -> Option<ChromeInsets> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowRect};
+
+    unsafe extern "system" fn cb_child(h: HWND, l: LPARAM) -> i32 {
+        unsafe {
+            let out = &mut *(l as *mut Option<RECT>);
+            let mut cls = [0u16; 64];
+            let got = GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32);
+            if got > 0 {
+                let name = String::from_utf16_lossy(&cls[..got as usize]);
+                if name == "Chrome_RenderWidgetHostHWND" {
+                    let mut r = std::mem::zeroed::<RECT>();
+                    if GetWindowRect(h, &mut r) != 0 {
+                        *out = Some(r);
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    unsafe {
+        let mut parent_rect = std::mem::zeroed::<RECT>();
+        if GetWindowRect(chrome_hwnd, &mut parent_rect) == 0 {
+            return None;
+        }
+        let mut child_rect: Option<RECT> = None;
+        EnumChildWindows(chrome_hwnd, Some(cb_child), &mut child_rect as *mut _ as LPARAM);
+        let cr = child_rect?;
+        let left = (cr.left - parent_rect.left).max(0);
+        let top = (cr.top - parent_rect.top).max(0);
+        let right = (parent_rect.right - cr.right).max(0);
+        let bottom = (parent_rect.bottom - cr.bottom).max(0);
+        if top > 0 && top < 120 && left < 40 && right < 40 && bottom < 40 {
+            Some(ChromeInsets { left, top, right, bottom })
+        } else {
+            None
+        }
+    }
+}
+
+/// 等 Chrome 把窗口建出来，通知主线程嵌入无边框宿主窗口，并持续校准四边内边距。
+#[cfg(windows)]
+fn adopt_chrome_window(pid: u32, host_hwnd: isize, fallback_insets: ChromeInsets, proxy: tao::event_loop::EventLoopProxy<ChromeHostEvent>) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     unsafe extern "system" fn cb_pid(h: HWND, l: LPARAM) -> i32 {
         unsafe {
-            let ctx = &mut *(l as *mut (u32, Option<HWND>));
+            let ctx = &mut *(l as *mut (u32, isize, Option<HWND>));
+            if h as isize == ctx.1 {
+                return 1;
+            }
             let mut wpid = 0u32;
             GetWindowThreadProcessId(h, &mut wpid);
             if wpid == ctx.0 && IsWindowVisible(h) != 0 && GetWindowTextLengthW(h) > 0 {
-                ctx.1 = Some(h);
-                return 0;
+                let mut cls = [0u16; 64];
+                let cgot = GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32);
+                let class = String::from_utf16_lossy(&cls[..cgot.max(0) as usize]);
+                if class == "Chrome_WidgetWin_1" || class == "Chrome_WidgetWin_0" {
+                    ctx.2 = Some(h);
+                    return 0;
+                }
             }
             1
         }
@@ -116,14 +181,13 @@ fn adopt_window(pid: u32) {
 
     unsafe extern "system" fn cb_title(h: HWND, l: LPARAM) -> i32 {
         unsafe {
-            let ctx = &mut *(l as *mut Option<HWND>);
-            if IsWindowVisible(h) == 0 || GetWindowTextLengthW(h) <= 0 {
+            let ctx = &mut *(l as *mut (isize, Option<HWND>));
+            if h as isize == ctx.0 || IsWindowVisible(h) == 0 || GetWindowTextLengthW(h) <= 0 {
                 return 1;
             }
             let mut cls = [0u16; 64];
             let cgot = GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32);
             let class = String::from_utf16_lossy(&cls[..cgot.max(0) as usize]);
-            // 只认 Chromium 的窗口类，避免把资源管理器等同样叫 DroidBridge 的窗口当成目标
             if class != "Chrome_WidgetWin_1" && class != "Chrome_WidgetWin_0" {
                 return 1;
             }
@@ -134,7 +198,7 @@ fn adopt_window(pid: u32) {
                 return 1;
             }
             if String::from_utf16_lossy(&buf[..got as usize]).to_ascii_lowercase().starts_with("droidbridge") {
-                *ctx = Some(h);
+                ctx.1 = Some(h);
                 return 0;
             }
             1
@@ -142,94 +206,247 @@ fn adopt_window(pid: u32) {
     }
 
     loop {
-        let mut ctx: (u32, Option<HWND>) = (pid, None);
+        let mut ctx: (u32, isize, Option<HWND>) = (pid, host_hwnd, None);
         unsafe { EnumWindows(Some(cb_pid), &mut ctx as *mut _ as LPARAM) };
-        let mut found = ctx.1;
+        let mut found = ctx.2;
         if found.is_none() {
-            let mut t: Option<HWND> = None;
+            let mut t: (isize, Option<HWND>) = (host_hwnd, None);
             unsafe { EnumWindows(Some(cb_title), &mut t as *mut _ as LPARAM) };
-            found = t;
+            found = t.1;
         }
         if let Some(h) = found {
-            let style = unsafe { GetWindowLongW(h, GWL_STYLE) as u32 };
-            if style & WS_CAPTION != 0 {
-                unsafe {
-                    // 只去掉标题栏，保留 WS_THICKFRAME —— 这样系统仍然处理边缘缩放，
-                    // 网页只需要补上边那条（见 titlebar.js 的 tb-edge）
-                    SetWindowLongW(h, GWL_STYLE, (style & !WS_CAPTION) as i32);
-                    SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            // 等待 Chrome_RenderWidgetHostHWND 就绪后测量一次精确的四边内边距，之后不再反复抖动
+            let mut insets = fallback_insets;
+            for _ in 0..40 {
+                if let Some(ins) = unsafe { measure_chrome_insets(h) } {
+                    insets = ins;
+                    break;
                 }
-                tracing::info!("chrome title bar removed: {h:?}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            if APP_HWND.swap(h as isize, Ordering::Relaxed) != h as isize {
-                tracing::info!("chrome window adopted: {h:?}");
-            }
+            tracing::info!("chrome window found: {h:?}, insets={insets:?}");
+            let _ = proxy.send_event(ChromeHostEvent::Adopted { hwnd: h as isize, insets });
+            return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
-/// 窗口控制（网页的标题栏通过 /api/app/window 调进来）
+/// Windows 下：用 tao 创建无边框宿主窗口，再把 Chrome `--app` 窗口作为子窗口嵌入并上移
+/// 负的标题栏高度，从而彻底裁剪掉 Chrome 顶部自绘的黑色标题栏，同时保留圆角阴影与边缘缩放。
 #[cfg(windows)]
-fn win_command(cmd: &str) -> Option<serde_json::Value> {
+fn run_chrome_shell_win(browser: &std::path::Path, url: &str, data_dir: &std::path::Path) -> i32 {
     use serde_json::json;
-    use std::sync::atomic::Ordering;
+    use std::os::windows::process::CommandExt;
+    use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    let raw = APP_HWND.load(Ordering::Relaxed);
-    if raw == 0 {
-        return Some(json!({"ok": false}));
-    }
-    let h = raw as HWND;
-    unsafe {
-        match cmd {
-            "min" => {
-                ShowWindow(h, SW_MINIMIZE);
-                Some(json!({"ok": true}))
-            }
-            "max" => {
-                if IsZoomed(h) != 0 {
-                    ShowWindow(h, SW_RESTORE);
-                } else {
-                    ShowWindow(h, SW_MAXIMIZE);
-                }
-                Some(json!({"ok": true, "max": IsZoomed(h) != 0}))
-            }
-            "close" => {
-                PostMessageW(h, WM_CLOSE, 0, 0);
-                Some(json!({"ok": true}))
-            }
-            "drag" => {
-                ReleaseCapture();
-                SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-                Some(json!({"ok": true}))
-            }
-            "state" => Some(json!({
-                "ok": true,
-                "max": IsZoomed(h) != 0,
-                "focus": GetForegroundWindow() == h,
-            })),
-            c if c.starts_with("resize:") => {
-                let hit = match &c["resize:".len()..] {
-                    "n" => HTTOP,
-                    "s" => HTBOTTOM,
-                    "e" => HTRIGHT,
-                    "w" => HTLEFT,
-                    "nw" => HTTOPLEFT,
-                    "ne" => HTTOPRIGHT,
-                    "sw" => HTBOTTOMLEFT,
-                    "se" => HTBOTTOMRIGHT,
-                    _ => return None,
-                };
-                ReleaseCapture();
-                SendMessageW(h, WM_NCLBUTTONDOWN, hit as usize, 0);
-                Some(json!({"ok": true}))
-            }
-            _ => None,
+    let event_loop = EventLoopBuilder::<ChromeHostEvent>::with_user_event().build();
+    let window = match WindowBuilder::new()
+        .with_title("DroidBridge")
+        .with_inner_size(LogicalSize::new(1280.0, 880.0))
+        .with_min_inner_size(LogicalSize::new(640.0, 480.0))
+        .with_window_icon(app_icon())
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .with_visible(false)
+        .build(&event_loop)
+    {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!("cannot create host window: {e}");
+            return 1;
         }
+    };
+
+    let host_hwnd = window.hwnd() as isize;
+    let fallback_insets = ChromeInsets {
+        left: 0,
+        top: (32.0 * window.scale_factor()).round() as i32,
+        right: 0,
+        bottom: 0,
+    };
+
+    // 注册网页标题栏的 HTTP 窗口控制钩子，直接驱动宿主窗口
+    {
+        let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+        droidbridge::set_window_hook(move |cmd: &str| {
+            let send = |ev: ChromeHostEvent| {
+                let _ = proxy.lock().unwrap().send_event(ev);
+            };
+            match cmd {
+                "min" => {
+                    send(ChromeHostEvent::Minimize);
+                    Some(json!({"ok": true}))
+                }
+                "max" => {
+                    send(ChromeHostEvent::ToggleMaximize);
+                    let max = unsafe { IsZoomed(host_hwnd as HWND) != 0 };
+                    Some(json!({"ok": true, "max": !max}))
+                }
+                "close" => {
+                    send(ChromeHostEvent::Close);
+                    Some(json!({"ok": true}))
+                }
+                "drag" => {
+                    send(ChromeHostEvent::Drag);
+                    Some(json!({"ok": true}))
+                }
+                "state" => unsafe {
+                    let fg = GetForegroundWindow();
+                    let focused = fg == host_hwnd as HWND || IsChild(host_hwnd as HWND, fg) != 0;
+                    Some(json!({
+                        "ok": true,
+                        "max": IsZoomed(host_hwnd as HWND) != 0,
+                        "focus": focused,
+                    }))
+                },
+                c if c.starts_with("resize:") => {
+                    let dir = match &c["resize:".len()..] {
+                        "n" => ResizeDirection::North,
+                        "s" => ResizeDirection::South,
+                        "e" => ResizeDirection::East,
+                        "w" => ResizeDirection::West,
+                        "nw" => ResizeDirection::NorthWest,
+                        "ne" => ResizeDirection::NorthEast,
+                        "sw" => ResizeDirection::SouthWest,
+                        "se" => ResizeDirection::SouthEast,
+                        _ => return None,
+                    };
+                    send(ChromeHostEvent::Resize(dir));
+                    Some(json!({"ok": true}))
+                }
+                _ => None,
+            }
+        });
     }
+
+    let profile = data_dir.join("chrome-app");
+    let _ = std::fs::create_dir_all(&profile);
+    let mut cmd = std::process::Command::new(browser);
+    cmd.arg(format!("--app={url}"))
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--window-size=1280,880")
+        .arg("--window-position=-32000,-32000")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-features=ThirdPartyStoragePartitioning,PartitionedCookies")
+        .creation_flags(0x0800_0000);
+    if cfg!(debug_assertions) {
+        cmd.arg("--remote-debugging-port=9333");
+    }
+
+    tracing::info!("opening {} --app={url} (hosted)", browser.display());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("cannot start {}: {e}", browser.display());
+            eprintln!("{}", tr!("无法启动浏览器：{e}", "Cannot start the browser: {e}", e = e));
+            return 1;
+        }
+    };
+
+    let pid = child.id();
+    let adopt_proxy = event_loop.create_proxy();
+    if pid != 0 {
+        std::thread::spawn(move || adopt_chrome_window(pid, host_hwnd, fallback_insets, adopt_proxy));
+    }
+
+    let exit_proxy = event_loop.create_proxy();
+    std::thread::spawn(move || {
+        let status = child.wait();
+        tracing::info!("browser window closed: {status:?}");
+        let _ = exit_proxy.send_event(ChromeHostEvent::BrowserExited);
+    });
+
+    let mut chrome_hwnd: Option<HWND> = None;
+    let mut insets = fallback_insets;
+    let calib_proxy = event_loop.create_proxy();
+
+    let layout_chrome = move |ch: HWND, ins: ChromeInsets| {
+        unsafe {
+            let mut rc = std::mem::zeroed::<windows_sys::Win32::Foundation::RECT>();
+            if GetClientRect(host_hwnd as HWND, &mut rc) != 0 {
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                MoveWindow(ch, -ins.left, -ins.top, w + ins.left + ins.right, h + ins.top + ins.bottom, 1);
+            }
+        }
+    };
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(ev) => match ev {
+                ChromeHostEvent::Adopted { hwnd, insets: ins } => {
+                    let h = hwnd as HWND;
+                    insets = ins;
+                    chrome_hwnd = Some(h);
+                    unsafe {
+                        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                        let new_style = (style & !(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) | WS_CHILD;
+                        SetWindowLongW(h, GWL_STYLE, new_style as i32);
+                        SetParent(h, host_hwnd as HWND);
+                        ShowWindow(h, SW_SHOW);
+                    }
+                    layout_chrome(h, insets);
+                    tracing::info!("chrome window embedded into host: {h:?}, insets={insets:?}");
+                    // 嵌入后等 Chrome 完成首帧渲染与子窗口重排，再校准四边并显示宿主窗口，
+                    // 避免启动时先闪一下灰黑底色
+                    let p = calib_proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let _ = p.send_event(ChromeHostEvent::CalibrateInsets);
+                    });
+                }
+                ChromeHostEvent::CalibrateInsets => {
+                    if let Some(h) = chrome_hwnd {
+                        if let Some(ins) = unsafe { measure_chrome_insets(h) } {
+                            if ins != insets {
+                                insets = ins;
+                                layout_chrome(h, insets);
+                                tracing::info!("chrome insets calibrated: {insets:?}");
+                            }
+                        }
+                    }
+                    window.set_visible(true);
+                }
+                ChromeHostEvent::Minimize => window.set_minimized(true),
+                ChromeHostEvent::ToggleMaximize => window.set_maximized(!window.is_maximized()),
+                ChromeHostEvent::Close => {
+                    window.set_visible(false);
+                    if let Some(h) = chrome_hwnd {
+                        unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+                ChromeHostEvent::Drag => {
+                    let _ = window.drag_window();
+                }
+                ChromeHostEvent::Resize(dir) => {
+                    let _ = window.drag_resize_window(dir);
+                }
+                ChromeHostEvent::BrowserExited => {
+                    window.set_visible(false);
+                    *control_flow = ControlFlow::Exit;
+                }
+            },
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                if let Some(h) = chrome_hwnd {
+                    layout_chrome(h, insets);
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                window.set_visible(false);
+                if let Some(h) = chrome_hwnd {
+                    unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
 }
 
 /// 找 Chrome（其次 Edge）。
@@ -282,6 +499,7 @@ fn find_chromium() -> Option<std::path::PathBuf> {
 ///
 /// 好处：iOS 投屏的 HEVC 能解（WebView2 不能），界面和浏览器里完全一样。
 /// 代价：窗口是浏览器的，所以没有托盘图标，也没有自绘标题栏——需要这些就用 `--webview`。
+#[cfg(not(windows))]
 fn run_chrome_shell(browser: &std::path::Path, url: &str, data_dir: &std::path::Path) -> i32 {
     let profile = data_dir.join("chrome-app");
     let _ = std::fs::create_dir_all(&profile);
@@ -297,22 +515,9 @@ fn run_chrome_shell(browser: &std::path::Path, url: &str, data_dir: &std::path::
     if cfg!(debug_assertions) {
         cmd.arg("--remote-debugging-port=9333");
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     tracing::info!("opening {} --app={url}", browser.display());
     match cmd.spawn() {
         Ok(mut child) => {
-            // 去掉系统标题栏（网页会用自绘标题栏）
-            #[cfg(windows)]
-            {
-                let pid = child.id();
-                if pid != 0 {
-                    std::thread::spawn(move || adopt_window(pid));
-                }
-            }
             let status = child.wait();
             tracing::info!("browser window closed: {status:?}");
             0
@@ -988,7 +1193,10 @@ fn open_ios_browser(url: &str) {
     }
     if let Some(browser) = find_chromium() {
         let mut cmd = std::process::Command::new(&browser);
-        cmd.arg(url);
+        cmd.arg(format!("--app={url}"))
+            .arg("--window-size=1100,860")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

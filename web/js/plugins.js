@@ -1221,11 +1221,13 @@ function pluginSettingsPane() {
     root,
     reload,
     onConsole(pluginId) { if (con && conKey === pluginId) paint(); },
+    onSources() { if (!selected) render(); },
     select(id) { selected = id; render(); },
     destroy() { for (const v of views) v.destroy(); views = []; if (pluginManager === self) pluginManager = null; },
   };
   pluginManager = self;
-  root.append(h('div', { class: 'plug-console-e' }, '…'));
+  if (info) render();
+  else root.append(h('div', { class: 'plug-console-e' }, '…'));
   reload();
   return root;
 }
@@ -1549,6 +1551,11 @@ function pluginOnEvent(m) {
       if (typeof pluginSrcChanged === 'function') pluginSrcChanged();
       for (const v of viewers.values()) pluginViewerUpdate(v);
       break;
+    case 'sources':
+      if (typeof pluginSrcLoad === 'function') {
+        pluginSrcLoad(false).then((changed) => { if (changed && pluginManager && pluginManager.onSources) pluginManager.onSources(); });
+      }
+      break;
     case 'open': {
       pluginOpenUrl(pluginTxt(m.plugin), m.url, { name: m.name, title: m.title, mode: m.mode });
       break;
@@ -1767,13 +1774,6 @@ function pluginToolbarEntries(devId, pinned) {
 
 function pluginViewerUpdate(v) {
   if (!v || !v.plugBtn) return;
-  // 插件通过 adb 操作设备，鸿蒙设备上不显示插件入口
-  if (v.harmony) {
-    v.plugPins.replaceChildren();
-    v.plugBtn.hidden = true;
-    pluginDockClose(v);
-    return;
-  }
   const devId = pluginDevId(v.host, v.dev.serial);
   const panels = pluginPanelsFor(devId, 'device');
   const menus = pluginToolbarEntries(devId, false);
@@ -1814,7 +1814,8 @@ function pluginDockGroups(panels) {
   return out;
 }
 
-function pluginDockMenu(v) {
+/** 插件按钮的菜单；anchor 可指定别的锚点（手机上按钮被收进控制中心时用） */
+function pluginDockMenu(v, anchor) {
   const devId = pluginDevId(v.host, v.dev.serial);
   const items = [];
   for (const g of pluginDockGroups(pluginPanelsFor(devId, 'device'))) {
@@ -1826,7 +1827,7 @@ function pluginDockMenu(v) {
     if (items.length) items.push('-');
     items.push(...pluginMenuTree(menus, { serial: devId }));
   }
-  if (items.length) menu(v.plugBtn, items);
+  if (items.length) menu(anchor || v.plugBtn, items);
 }
 
 function pluginDockInit(v) {

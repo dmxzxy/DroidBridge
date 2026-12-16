@@ -448,9 +448,13 @@ pub async fn upload(st: &AppState, serial: &str, dir: &str, name: &str, body: &[
 /// 安装设备上的 APK（直接读设备上的文件，不用先下载）。`job` 是鸿蒙设备安装时界面查询进度用的记录
 pub(crate) async fn install(st: &AppState, r: TwoReq, job: Option<crate::harmony::install::Job>) -> Result<serde_json::Value, String> {
     if crate::is_harmony(st, &r.serial).await {
-        // 鸿蒙设备：经手机上的安卓应用兼容容器安装
         let name = r.path.rsplit('/').next().unwrap_or("").to_string();
-        let msg = crate::harmony::install::install(st, job, &r.serial, crate::harmony::install::Apk::Device(&r.path), &name, crate::harmony::install::By::User).await?;
+        let msg = if crate::harmony::install::is_hap_name(&name) {
+            crate::harmony::install::install_device_hap(&r.serial, &r.path, &name).await?
+        } else {
+            // 鸿蒙设备：经手机上的安卓应用兼容容器安装
+            crate::harmony::install::install(st, job, &r.serial, crate::harmony::install::Apk::Device(&r.path), &name, crate::harmony::install::By::User).await?
+        };
         return Ok(json!({"ok": true, "msg": msg}));
     }
     let path = check_path(&r.path, false)?;

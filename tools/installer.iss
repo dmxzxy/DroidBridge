@@ -13,6 +13,19 @@
 #define AppExe "DroidBridge.exe"
 #define SourceDir "..\dist\DroidBridge"
 
+; 正式打包必须带 tailcat（跨网络连接）：源目录里没有就编译失败，不要静默打出一个缺文件的安装包
+; 本地开发没有下载 tailcat 时用 /DALLOW_MISSING_TAILCAT=1 跳过
+#ifdef ALLOW_MISSING_TAILCAT
+  #if ALLOW_MISSING_TAILCAT == "1"
+    #define TAILCAT_OPTIONAL
+  #endif
+#endif
+#ifndef TAILCAT_OPTIONAL
+  #if !FileExists(SourceDir + "\tailcat\tailcat.exe")
+    #error Update the build first: ..\dist\DroidBridge\tailcat\tailcat.exe is missing (run tools\fetch-deps.ps1), or compile with /DALLOW_MISSING_TAILCAT=1
+  #endif
+#endif
+
 [Setup]
 AppId={{8E1F4C2A-2B7D-4B57-9E36-6B1D2F5C7A11}
 AppName={#AppName}
@@ -53,7 +66,7 @@ Source: "{#SourceDir}\hosscrcpy-LICENSE.txt"; DestDir: "{app}"; Flags: ignorever
 Source: "{#SourceDir}\start.bat"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\start-server.bat"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\platform-tools\*"; DestDir: "{app}\platform-tools"; Flags: ignoreversion recursesubdirs createallsubdirs
-; tailcat（跨网络连接，实验性）：开发机没有下载时不打进安装包
+; tailcat（跨网络连接，实验性）：正常编译时上面已确认源文件存在；只有 ALLOW_MISSING_TAILCAT=1 才允许缺（本地开发）
 Source: "{#SourceDir}\tailcat\*"; DestDir: "{app}\tailcat"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 ; data 目录由程序运行时创建（设备列表、相册、更新缓存），不随安装包分发，卸载时也不删除
 

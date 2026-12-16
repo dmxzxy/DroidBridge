@@ -22,7 +22,7 @@
 .ios-err>span{min-width:0}
 
 /* ---------------- 投屏面板 ---------------- */
-.ios-stage{position:relative;width:320px;max-width:100%;display:flex;flex-direction:column;
+.ios-stage{position:relative;width:fit-content;max-width:100%;display:flex;flex-direction:column;
   background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;outline:none}
 .ios-stage .vhead{flex:none}
 .ios-stage .vhead .name{flex:none;max-width:45%}
@@ -31,22 +31,26 @@
 .ios-col{flex:1;min-width:0;display:flex;flex-direction:column}
 
 .ios-stage .screen{position:relative;display:flex;align-items:center;justify-content:center;
-  min-height:160px;padding:0;background:#000;overflow:hidden}
-.ios-stage .screen canvas{display:block;width:auto;height:auto;max-width:100%;max-height:none;background:#000;
+  min-height:160px;padding:0;background:var(--surface);overflow:hidden}
+.ios-stage .screen canvas{display:block;width:auto;height:auto;max-width:100%;max-height:none!important;background:var(--surface);
   touch-action:none;outline:none;cursor:default;user-select:none;-webkit-user-select:none}
 .ios-stage .ctlbar{z-index:3}
 .ios-stage .overlay .ovtext{white-space:pre-line;line-height:1.6}
+.ios-stage .vtools{position:static;top:auto;right:auto;bottom:auto;flex:none;width:44px;background:var(--surface)}
 .ios-stage .vtools .ib{width:32px;height:30px}
 
-/* 日志面板：停靠在画面右侧（和安卓的 logcat 面板一样），窄屏落到下面 */
-.ios-stage .lpanel{position:static;inset:auto;flex:none;width:520px;min-width:260px;height:auto;
-  border-left:1px solid var(--line)}
+/* 日志/文件面板：停靠在画面右侧（和安卓的 logcat/files 面板一样），高度由 --ios-body-h 严格对齐左侧画面、内部滚动，窄屏落到下面 */
+.ios-stage .lpanel{position:static;inset:auto;flex:none;width:520px;min-width:260px;height:var(--ios-body-h,600px);
+  display:flex;flex-direction:column;overflow:hidden;border-left:1px solid var(--line)}
+.ios-stage .lpanel .lbody,.ios-stage .ios-fb .fb-list{flex:1;min-height:0;overflow:auto}
 .ios-stage .lpanel .lbody{font-size:11px}
 /* 应用筛选行：下拉框 + ⊙ 跟随当前前台应用 */
 .ios-stage .lbar-app{display:flex;gap:6px;align-items:center}
 .ios-stage .lbar-app .select{flex:1;min-width:0}
 .ios-stage .lbar-app .ib{width:28px;height:28px;flex:none;border-radius:7px}
 .ios-stage .lbar-app .ib.on{background:var(--hover);color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
+.ios-stage .lbar-app .btn-xs,.ios-fb .fb-bar .btn-xs{height:28px;padding:0 8px;flex:none;white-space:nowrap;border:1px solid var(--line);border-radius:7px;background:transparent;color:var(--sub);font-size:11px;cursor:pointer}
+.ios-stage .lbar-app .btn-xs.on,.ios-fb .fb-bar .btn-xs.on{background:var(--hover);color:var(--text);border-color:var(--line2)}
 .ios-stage.with-log .vtools{overflow:auto}
 @media (max-width:720px){
   .ios-body{flex-direction:column}
@@ -57,6 +61,7 @@
 .ios-stage:fullscreen{width:100vw!important;border:0;border-radius:0;background:#000}
 .ios-stage:fullscreen .vhead,
 .ios-stage:fullscreen .vtools,
+.ios-stage:fullscreen .nav,
 .ios-stage:fullscreen .lpanel{display:none}
 .ios-stage:fullscreen .ios-body,
 .ios-stage:fullscreen .ios-main,

@@ -1,7 +1,7 @@
 //! 无线 adb：IP 直连、配对码配对、二维码配对（Android 11+）、USB 设备切换为无线，
 //! 以及后台自动重连（保存过的地址与 mDNS 发现的已配对设备）。
 
-use crate::{adb, util, AppState};
+use crate::{adb, hdc, util, AppState};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -86,17 +86,56 @@ async fn connect_addr_timeout(adb_path: &Path, addr: &str, timeout: Duration) ->
     }
 }
 
+/// `hdc tconn` 连接成功判断
+fn hdc_connect_ok(out: &str) -> bool {
+    let o = out.to_ascii_lowercase();
+    (o.contains("connect ok") || o.contains("already connected")) && !o.contains("[fail]") && !o.contains("failed")
+}
+
+async fn hdc_connect_addr(hdc_path: &Path, addr: &str) -> Result<String, String> {
+    let out = hdc::run_timeout(hdc_path, &["tconn", addr], Duration::from_secs(10)).await.unwrap_or_else(|e| e);
+    if hdc_connect_ok(&out) {
+        Ok(addr.to_string())
+    } else {
+        let msg = out.trim().to_string();
+        Err(tr!("连接 {addr} 失败：{msg}", "Failed to connect to {addr}: {msg}"))
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ConnectReq {
     pub addr: String,
+    /// 可选：`"harmony"` 时直接走 `hdc tconn`；留空时先试 adb，失败且本机有 hdc 时自动回退 `hdc tconn`
+    #[serde(default)]
+    pub kind: String,
 }
 
 pub async fn connect(st: &AppState, r: ConnectReq) -> Result<serde_json::Value, String> {
     let addr = normalize(&r.addr, 5555)?;
-    let serial = connect_addr(&st.cfg.adb, &addr).await?;
-    st.wireless.remember(&addr);
-    crate::invalidate_devices();
-    Ok(json!({"ok": true, "serial": serial, "msg": tr!("已连接 {serial}", "Connected {serial}")}))
+    if r.kind == "harmony" {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        let serial = hdc_connect_addr(&hdc_path, &addr).await?;
+        st.wireless.remember(&format!("hdc:{addr}"));
+        crate::invalidate_devices();
+        return Ok(json!({"ok": true, "serial": serial, "msg": tr!("已连接鸿蒙设备 {serial}", "Connected HarmonyOS device {serial}")}));
+    }
+    match connect_addr(&st.cfg.adb, &addr).await {
+        Ok(serial) => {
+            st.wireless.remember(&addr);
+            crate::invalidate_devices();
+            Ok(json!({"ok": true, "serial": serial, "msg": tr!("已连接 {serial}", "Connected {serial}")}))
+        }
+        Err(adb_err) => {
+            if let Some(hdc_path) = hdc::path() {
+                if let Ok(serial) = hdc_connect_addr(&hdc_path, &addr).await {
+                    st.wireless.remember(&format!("hdc:{addr}"));
+                    crate::invalidate_devices();
+                    return Ok(json!({"ok": true, "serial": serial, "msg": tr!("已连接鸿蒙设备 {serial}", "Connected HarmonyOS device {serial}")}));
+                }
+            }
+            Err(adb_err)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -218,16 +257,43 @@ pub async fn disconnect(st: &AppState, r: SerialReq) -> Result<serde_json::Value
         return Err(tr!("设备序列号不正确", "Invalid serial"));
     }
     st.wireless.forget(&r.serial);
-    adb::run_timeout(&st.cfg.adb, &["disconnect", &r.serial], Duration::from_secs(8)).await?;
+    st.wireless.forget(&format!("hdc:{}", r.serial));
+    if crate::is_harmony(st, &r.serial).await {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        hdc::run_timeout(&hdc_path, &["tconn", &r.serial, "-remove"], Duration::from_secs(8)).await?;
+    } else {
+        adb::run_timeout(&st.cfg.adb, &["disconnect", &r.serial], Duration::from_secs(8)).await?;
+    }
     crate::invalidate_devices();
     Ok(json!({"ok": true, "msg": tr!("已断开 {}", "Disconnected {}", r.serial)}))
 }
 
-/// USB 设备切换为无线：读取 Wi-Fi IP，adb tcpip 5555，然后连接
+/// USB 设备切换为无线：读取 Wi-Fi IP，adb tcpip / hdc tmode port 5555，然后连接
 pub async fn tcpip(st: &AppState, r: SerialReq) -> Result<serde_json::Value, String> {
     let serial = r.serial.trim();
     if !valid_endpoint(serial) {
         return Err(tr!("设备序列号不正确", "Invalid serial"));
+    }
+    if crate::is_harmony(st, serial).await {
+        let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+        let ip = device_ip_harmony(&hdc_path, serial)
+            .await
+            .ok_or_else(|| tr!("没有获取到设备的 Wi-Fi IP，请确认手机已连接 Wi-Fi", "Cannot get the device Wi-Fi IP; make sure it is on Wi-Fi"))?;
+        hdc::run_timeout(&hdc_path, &["-t", serial, "tmode", "port", "5555"], Duration::from_secs(10)).await?;
+        let addr = format!("{ip}:5555");
+        let mut last = String::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            match hdc_connect_addr(&hdc_path, &addr).await {
+                Ok(_) => {
+                    st.wireless.remember(&format!("hdc:{addr}"));
+                    crate::invalidate_devices();
+                    return Ok(json!({"ok": true, "serial": addr, "msg": tr!("已切换为无线连接 {addr}，可以拔掉数据线了", "Switched to wireless {addr}; you can unplug the cable")}));
+                }
+                Err(e) => last = e,
+            }
+        }
+        return Err(last);
     }
     let a = &st.cfg.adb;
     let ip = device_ip(a, serial).await.ok_or_else(|| tr!("没有获取到设备的 Wi-Fi IP，请确认手机已连接 Wi-Fi", "Cannot get the device Wi-Fi IP; make sure it is on Wi-Fi"))?;
@@ -246,6 +312,31 @@ pub async fn tcpip(st: &AppState, r: SerialReq) -> Result<serde_json::Value, Str
         }
     }
     Err(last)
+}
+
+/// 从 `ip addr` 或 `ifconfig` 输出里解析 IPv4 地址
+fn parse_ipv4(o: &str) -> Option<String> {
+    for tok in o.split_whitespace() {
+        let cand = tok.strip_prefix("addr:").unwrap_or(tok);
+        let cand = cand.split('/').next().unwrap_or("");
+        if let Ok(ip) = cand.parse::<std::net::Ipv4Addr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_broadcast() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn device_ip_harmony(hdc_path: &Path, serial: &str) -> Option<String> {
+    for iface in ["wlan0", "wlan1", "eth0"] {
+        if let Ok(o) = hdc::shell(hdc_path, serial, &format!("ip -f inet addr show {iface} 2>/dev/null || ifconfig {iface} 2>/dev/null"), Duration::from_secs(5)).await {
+            if let Some(ip) = parse_ipv4(&o) {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 async fn device_ip(a: &Path, serial: &str) -> Option<String> {
@@ -407,15 +498,30 @@ pub async fn keeper(st: Arc<AppState>) {
     loop {
         tick.tick().await;
         let Ok(list) = adb::list_devices(&a).await else { continue };
+        let hdc_path = hdc::path();
+        let hdc_targets = match &hdc_path {
+            Some(p) => hdc::list_targets(p).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
         let online = |addr: &str| list.iter().any(|d| d.serial == addr && d.state == "device");
-        let mut targets: Vec<(String, Duration)> =
-            st.wireless.saved.lock().unwrap().iter().filter(|x| !online(x)).map(|x| (x.clone(), Duration::from_secs(20))).collect();
-        for s in discover(&a).await {
-            if s.kind.contains("adb-tls-connect") && !online(&s.addr) && !list.iter().any(|d| d.serial.contains(&s.name) && d.state == "device") {
-                targets.push((s.addr, Duration::from_secs(60)));
+        let hdc_online = |addr: &str| hdc_targets.iter().any(|t| t.key == addr && t.state == "Connected");
+        let saved: Vec<String> = st.wireless.saved.lock().unwrap().clone();
+        let mut targets: Vec<(String, bool, Duration)> = Vec::new();
+        for x in saved {
+            if let Some(addr) = x.strip_prefix("hdc:") {
+                if !hdc_online(addr) {
+                    targets.push((addr.to_string(), true, Duration::from_secs(20)));
+                }
+            } else if !online(&x) {
+                targets.push((x, false, Duration::from_secs(20)));
             }
         }
-        for (addr, every) in targets {
+        for s in discover(&a).await {
+            if s.kind.contains("adb-tls-connect") && !online(&s.addr) && !list.iter().any(|d| d.serial.contains(&s.name) && d.state == "device") {
+                targets.push((s.addr, false, Duration::from_secs(60)));
+            }
+        }
+        for (addr, is_hdc, every) in targets {
             {
                 let mut tried = st.wireless.tried.lock().unwrap();
                 if tried.get(&addr).is_some_and(|t| t.elapsed() < every) {
@@ -423,7 +529,13 @@ pub async fn keeper(st: Arc<AppState>) {
                 }
                 tried.insert(addr.clone(), Instant::now());
             }
-            if connect_addr(&a, &addr).await.is_ok() {
+            if is_hdc {
+                if let Some(p) = &hdc_path {
+                    if hdc_connect_addr(p, &addr).await.is_ok() {
+                        tracing::info!("wireless HarmonyOS device reconnected: {addr}");
+                    }
+                }
+            } else if connect_addr(&a, &addr).await.is_ok() {
                 tracing::info!("wireless device reconnected: {addr}");
             }
         }
@@ -444,5 +556,10 @@ mod tests {
         assert!(adb_ok("Successfully paired to 1.2.3.4:37000 [guid=adb-x]"));
         assert_eq!(pair_guid("Successfully paired to 1.2.3.4:37000 [guid=adb-R5CX-Ab12]\r\n").as_deref(), Some("adb-R5CX-Ab12"));
         assert_eq!(pair_guid("Successfully paired to 1.2.3.4:37000"), None);
+        assert!(hdc_connect_ok("Connect OK\n"));
+        assert!(hdc_connect_ok("Already connected"));
+        assert!(!hdc_connect_ok("[Fail]Connect failed"));
+        assert_eq!(parse_ipv4("    inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0").as_deref(), Some("192.168.1.42"));
+        assert_eq!(parse_ipv4("          inet addr:10.0.0.15  Bcast:10.0.0.255  Mask:255.255.255.0").as_deref(), Some("10.0.0.15"));
     }
 }

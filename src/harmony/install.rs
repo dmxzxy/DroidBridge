@@ -345,6 +345,40 @@ pub(crate) async fn install(st: &AppState, mut job: Option<Job>, serial: &str, a
     result
 }
 
+/// 是否为鸿蒙原生安装包（.hap / .hsp）
+pub(crate) fn is_hap_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".hap") || low.ends_with(".hsp")
+}
+
+/// 直接通过 `hdc install -r` 安装本机上的 .hap / .hsp 原生鸿蒙包
+pub(crate) async fn install_hap(serial: &str, local: &Path, name: &str) -> Result<String, String> {
+    if !is_hap_name(name) {
+        return Err(tr!("只能安装 .hap 或 .hsp 文件", "Only .hap or .hsp files can be installed"));
+    }
+    let hdc = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+    let local_s = local.to_string_lossy().into_owned();
+    let out = hdc::run_timeout(&hdc, &["-t", serial, "install", "-r", &local_s], Duration::from_secs(300)).await?;
+    let low = out.to_ascii_lowercase();
+    if low.contains("error:") || low.contains("failed") || low.contains("fail:") {
+        let msg = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("；");
+        return Err(tr!("安装失败：{msg}", "Install failed: {msg}"));
+    }
+    Ok(tr!("已安装 {name}", "Installed {name}"))
+}
+
+/// 安装鸿蒙设备“文档”目录里的 .hap / .hsp（先拉到临时目录再用 `hdc install -r` 安装）
+pub(crate) async fn install_device_hap(serial: &str, remote_path: &str, name: &str) -> Result<String, String> {
+    let remote_path = super::files::check_path(remote_path, false)?;
+    let hdc = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+    let ext = if name.to_ascii_lowercase().ends_with(".hsp") { "hsp" } else { "hap" };
+    let tmp = TempFile(std::env::temp_dir().join(format!("droidbridge-{}.{ext}", random_hex(8))));
+    hdc::file_recv(&hdc, serial, &remote_path, &tmp.0.to_string_lossy(), Duration::from_secs(600))
+        .await
+        .map_err(|e| tr!("无法从手机取出 {name}：{e}", "Could not copy {name} from the device: {e}"))?;
+    install_hap(serial, &tmp.0, name).await
+}
+
 /// 安装结束的方式
 enum End {
     Done,

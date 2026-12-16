@@ -33,9 +33,15 @@
 
    示例和测试里用通用写法（`example.com`、`mytool`、`tool:x`）。
 
-## 2. 提交和标签
+## 2. 写发布说明、提交和标签
 
-一次发布一个提交，提交信息就是发布说明的英文版（第一行之后的内容会原样出现在 GitHub 的提交记录里）：
+1. **先写发布说明**：新增 `docs/releases/v<版本号>.md`（格式见第 3 节），并用脚本校验：
+
+   ```bash
+   sh tools/check-release-notes.sh docs/releases/v0.9.3.md
+   ```
+
+2. **一次发布一个提交**：把 `Cargo.toml`、`Cargo.lock`、`docs/releases/v<版本号>.md` 以及本次发布的改动一起提交。提交信息是发布说明的英文版（第一行之后的内容会原样出现在 GitHub 的提交记录里）：
 
 ```
 v0.9.3: <一句话概要，英文，逗号分隔几个要点>
@@ -47,7 +53,7 @@ v0.9.3: <一句话概要，英文，逗号分隔几个要点>
 - ...
 ```
 
-然后打标签并推送：
+3. **打标签并推送**：
 
 ```bash
 git tag v0.9.3
@@ -55,15 +61,13 @@ git push origin main
 git push origin v0.9.3
 ```
 
-推送 `v*` 标签会触发 `.github/workflows/release.yml`：构建各平台安装包，并创建 **Release 草稿**（7 个附件：Windows 安装包和 zip、macOS、Linux 桌面版、两个服务端包、`SHA256SUMS.txt`）。在 Actions 页面确认 **Release** 和 **CI** 都成功。
+推送 `v*` 标签会触发 `.github/workflows/release.yml`：构建各平台安装包，自动把标题设为 `DroidBridge <版本号>`、正文读取自 `docs/releases/v<版本号>.md`（同时再跑一次格式校验），并创建 **Release 草稿**（7 个附件：Windows 安装包和 zip、macOS、Linux 桌面版、两个服务端包、`SHA256SUMS.txt`）。在 Actions 页面确认 **Release** 和 **CI** 都成功。
 
 ## 3. Release 页面的标题和说明
 
-GitHub 自动生成的草稿只有一行 Full Changelog，**必须按下面的格式改写后再发布**。
+**标题**：`DroidBridge 0.9.3`（不是 `v0.9.3`；由 `.github/workflows/release.yml` 自动设置）
 
-**标题**：`DroidBridge 0.9.3`（不是 `v0.9.3`）
-
-**说明**：
+**说明**（写入 `docs/releases/v0.9.3.md`）：
 
 ```markdown
 v0.9.3: <一句话概要，和提交信息第一行相同>
@@ -89,23 +93,12 @@ v0.9.3: <一句话概要，和提交信息第一行相同>
 - **测试、重构这类用户感知不到的改动**最多在 `Other / 其他` 里提一句，或者不写。
 - **最后一行**是 Full Changelog 链接，比较上一版和这一版的标签。
 
-可参考的范例：[0.9.1](https://github.com/dmxzxy/DroidBridge/releases/tag/v0.9.1)、[0.9.2](https://github.com/dmxzxy/DroidBridge/releases/tag/v0.9.2)、[0.9.3](https://github.com/dmxzxy/DroidBridge/releases/tag/v0.9.3)。
+可参考的范例：[v0.12.2.md](releases/v0.12.2.md)、[0.9.1](https://github.com/dmxzxy/DroidBridge/releases/tag/v0.9.1)、[0.9.2](https://github.com/dmxzxy/DroidBridge/releases/tag/v0.9.2)、[0.9.3](https://github.com/dmxzxy/DroidBridge/releases/tag/v0.9.3)。
 
-## 4. 改草稿并发布
+## 4. 修改草稿与发布
 
-可以在 GitHub 网页上编辑草稿，也可以用 API（需要有仓库写权限的令牌）：
-
-```bash
-# 改标题和说明（notes.md 是按第 3 节写好的说明）
-curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
-  https://api.github.com/repos/dmxzxy/DroidBridge/releases/<release id> \
-  -d "$(jq -n --rawfile body notes.md '{name: "DroidBridge 0.9.3", tag_name: "v0.9.3", body: $body}')"
-
-# 确认无误后发布，并设为最新版本
-curl -X PATCH ... -d '{"draft": false, "make_latest": "true", "tag_name": "v0.9.3"}'
-```
-
-> **注意**：通过 API 修改草稿时**每次都要带上 `tag_name`**。不带的话草稿会和标签脱钩，变成 `untagged-…`，发布出去就不对了。改完用 GET 再看一眼 `tag_name` 是不是 `v0.9.3`。
+- 如果发版后需要修改标题或说明，直接修改 `docs/releases/v<版本号>.md` 并推送到 `main`，`.github/workflows/release-notes.yml` 会先校验格式，通过后自动同步更新对应的 GitHub Release（草稿和已发布版本都支持）。
+- 确认草稿无误后，在 GitHub Releases 页面点 **Publish release**（或在 API 里 `PATCH {"draft": false, "make_latest": "true", "tag_name": "v0.9.3"}`；用 API 修改草稿时**每次都要带上 `tag_name`**，否则草稿会脱钩成 `untagged-…`）。
 
 ## 5. 发布后检查
 

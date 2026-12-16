@@ -266,12 +266,28 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   })()`));
   check('指针：连发 6 次移动先攒着，抬起前只补发最后一个位置', pm.immediate === 0 && pm.moves === 1 && pm.x === pm.want && String(pm.order) === '2,1', JSON.stringify(pm));
 
-  // 7. 侧栏电脑标题行：连着这台电脑的其他人
+  // 7. 侧栏视图切换（默认纯设备平铺，可一键切到按电脑分组）+ 连着这台电脑的其他人
+  const flatState = JSON.parse(await ev(`(() => {
+    const ppl = document.querySelector('.side-bar .ppl');
+    return JSON.stringify({
+      hosts: document.querySelectorAll('#lists .host').length,
+      devs: document.querySelectorAll('#lists .dev').length,
+      tags: [...document.querySelectorAll('#lists .dev .host-tag')].map(e => e.textContent),
+      foot: document.querySelector('#sideFoot').children.length,
+      n: ppl ? ppl.textContent.trim() : '',
+      title: ppl ? ppl.title : '',
+    });
+  })()`));
+  check('默认平铺模式：无电脑分组头且隐藏添加远程电脑', flatState.hosts === 0 && flatState.devs >= 1 && flatState.foot === 0, flatState);
+  check('平铺模式：顶部显示本机连着的其他人数（不含自己）', flatState.n === '2', flatState);
+  check('平铺模式：悬停提示：名字 · 在看的设备', flatState.title === ['Lab-Mac · SM S9180', 'OPD2407 上的浏览器'].join(String.fromCharCode(10)), flatState);
+  await ev(`setSideView('hosts'); 1`);
   const ppl = await ev(`(() => { const b = document.querySelector('.host.local .ppl'); return b ? JSON.stringify({ n: b.textContent.trim(), title: b.title }) : ''; })()`);
   const pp = ppl ? JSON.parse(ppl) : null;
-  check('本机标题行显示连着的其他人数（不含自己）', pp && pp.n === '2', ppl);
-  check('悬停提示：名字 · 在看的设备', pp && pp.title === ['Lab-Mac · SM S9180', 'OPD2407 上的浏览器'].join(String.fromCharCode(10)), ppl);
+  check('电脑分组模式：本机标题行显示连着的其他人数（不含自己）', pp && pp.n === '2', ppl);
+  check('电脑分组模式：悬停提示：名字 · 在看的设备', pp && pp.title === ['Lab-Mac · SM S9180', 'OPD2407 上的浏览器'].join(String.fromCharCode(10)), ppl);
   check('只有自己连着的远程电脑不显示标记', (await ev(`[...document.querySelectorAll('.host:not(.local) .ppl')].length`)) === 0);
+  await ev(`setSideView('devices'); 1`);
 
   // 8. 鸿蒙设备拖入 APK：安装要操作手机界面，过程中显示进行到哪一步（传输 → 打开 → 安装），安装接口带上进度编号；
   //    出错时原因里已经写了接下来该怎么做，原样显示
@@ -364,7 +380,7 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   await sleep(400);
   check('上传请求带上了目标目录', (await ev(`JSON.stringify(window.__pushed)`)) === JSON.stringify([{ name: 'a.txt', dir: '/sdcard/DCIM' }]), await ev(`JSON.stringify(window.__pushed)`));
   await ev(`[...viewers.values()][0].toggleFiles(false); [...viewers.values()][0].harmony = true; 1`);
-  check('鸿蒙设备：只传到“文档”，提示里不带目录', (await dv()) === JSON.stringify(['', '松开以安装 APK 或传到手机']), await dv());
+  check('鸿蒙设备：只传到“文档”，提示里不带目录', (await dv()) === JSON.stringify(['', '松开以安装 APK / HAP 或传到手机']), await dv());
   await ev(`[...viewers.values()][0].harmony = false; 1`);
   // 手机剪贴板同步到电脑：默认不提示；设置里开了“剪贴板同步时提示”才提示
   const clipToasts = () => ev(`JSON.stringify([...document.querySelectorAll('#toasts .toast')].map(e => e.textContent))`);
@@ -401,16 +417,18 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   // N. 每台设备的画面设置：存在服务端（设备所在的电脑），单独设置覆盖全局默认，清除后回到默认；
   //    菜单显示当前生效值和来源；中继上限；鸿蒙不显示分辨率；没有权限 / 旧版本时退回为只存在浏览器里；迁移旧的本地设置
   const params = () => q(`const u = new URL(v.wsUrl()); return JSON.stringify({ size: u.searchParams.get('max_size'), rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps') });`);
- const saveDialog = async (useDefault, values) => {
-    await q(`v.qualityDialog(); 1`); await sleep(200);
+  const saveDialog = async (useDefault, values) => {
+    await q(`v.root.querySelector('.vhead .vqual').click(); 1`); await sleep(200);
     await ev(`(() => { const d = [...document.querySelectorAll('dialog')].pop(); if (${useDefault} !== d.querySelector('.check input').checked) d.querySelector('.check input').click(); const s = d.querySelectorAll('select'); ${values || ''} d.querySelector('button[type=submit]').click(); return 1; })()`);
     await sleep(400);
   };
   await loadPage('lang=zh');
   const globals = JSON.parse(await params());
   check('默认使用全局设置', globals.rate === '8000000' && globals.fps === '60', JSON.stringify(globals));
+  const btn0 = JSON.parse(await q(`const b = v.root.querySelector('.vhead .vqual'); return JSON.stringify({ inHead: !!b, on: !!(b && b.classList.contains('on')), title: b ? b.title : '', inMore: v.moreItems().some(it => it !== '-' && String(it.label || '').includes('画面设置')) });`));
+  check('画面设置按钮在标题栏（不在更多菜单）且提示当前生效值', btn0.inHead && !btn0.on && !btn0.inMore && btn0.title.includes('8 Mbps · 60 fps'), JSON.stringify(btn0));
   const label0 = JSON.parse(await q(`return JSON.stringify([v.qualityLabel(), v.qualitySummary()]);`));
-  check('菜单项显示当前生效值和来源（全局默认）', label0[0].includes('8 Mbps · 60 fps') && label0[1].includes('全局默认'), JSON.stringify(label0));
+  check('提示与摘要显示当前生效值和来源（全局默认）', label0[0].includes('8 Mbps · 60 fps') && label0[1].includes('全局默认'), JSON.stringify(label0));
   // 保存：写到服务端（按设备标识），并按新参数重连
   await saveDialog(false, "s[1].value = '4000000'; s[2].value = '30';");
   const after = JSON.parse(await params());
@@ -421,12 +439,20 @@ const check = (label, ok, detail) => { console.log((ok ? '✓ ' : '✗ ') + labe
   check('重连用了 force（重启共享会话）', (await q(`return v.ws.url;`)).includes('force=1'));
   const label1 = JSON.parse(await q(`return JSON.stringify([v.qualityLabel(), v.qualitySummary()]);`));
   check('来源变为“此设备”，不注明仅此浏览器', label1[1].includes('此设备') && !label1[1].includes('仅在此浏览器生效'), JSON.stringify(label1));
+  const btn1 = JSON.parse(await q(`const b = v.root.querySelector('.vhead .vqual'); return JSON.stringify({ on: b.classList.contains('on'), title: b.title });`));
+  check('单独设置后标题栏按钮高亮并更新提示', btn1.on && btn1.title.includes('4 Mbps · 30 fps'), JSON.stringify(btn1));
+  // 再次打开弹窗：勾选状态应反映已单独设置（未勾选使用全局默认）
+  await q(`v.root.querySelector('.vhead .vqual').click(); 1`); await sleep(200);
+  const reopenChecked = await ev(`(() => { const d = [...document.querySelectorAll('dialog')].pop(); const c = d.querySelector('.check input').checked; d.close(); return c; })()`);
+  check('再次打开弹窗时不误勾选“使用全局默认”', reopenChecked === false, String(reopenChecked));
   // 另一处读取一致：换一个 Viewer 看到同样的值
   check('设备列表与投屏窗口读取同一处', (await ev(`JSON.stringify(hosts.get('local').devq['R5CT20ABCDE'])`)) === JSON.stringify(stored));
   // 清除后回到全局默认
   await saveDialog(true);
   const back = JSON.parse(await params());
   check('清除单独设置后跟随全局默认', back.rate === '8000000' && back.fps === '60' && (await ev(`JSON.stringify(window.__devq['R5CT20ABCDE'] || null)`)) === 'null', JSON.stringify(back));
+  const btn2 = JSON.parse(await q(`const b = v.root.querySelector('.vhead .vqual'); return JSON.stringify({ on: b.classList.contains('on'), title: b.title });`));
+  check('清除单独设置后取消按钮高亮', !btn2.on && btn2.title.includes('8 Mbps · 60 fps'), JSON.stringify(btn2));
   // 走中继：按上限执行，并显示限制
   await q(`v.host.link = { kind: 'tailcat', path: 'relay', relay_limits: [2000000, 15] }; 1`);
   const relay = JSON.parse(await q(`const u = new URL(v.wsUrl()); return JSON.stringify({ rate: u.searchParams.get('bit_rate'), fps: u.searchParams.get('max_fps'), label: v.qualityLabel(), summary: v.qualitySummary() });`));

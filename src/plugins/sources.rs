@@ -15,6 +15,8 @@ const CHECK_EVERY: u64 = 6 * 3600;
 
 /// 插件源的安装、更新、卸载依次进行
 static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// 插件源清单刷新依次进行，避免并发重复拉取
+static REFRESHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub(crate) struct Source {
@@ -236,7 +238,7 @@ fn index_location(url: &str) -> String {
 pub(crate) fn fetch_index(src: &Source) -> Result<Index, String> {
     let loc = index_location(&src.url);
     let data = if is_http(&loc) {
-        let mut resp = get(src, &loc, Duration::from_secs(30))?;
+        let mut resp = get(src, &loc, Duration::from_secs(15))?;
         resp.body_mut().with_config().limit(INDEX_LIMIT).read_to_vec().map_err(|e| tr!("读取清单失败：{e}", "Failed to read the index: {e}"))?
     } else {
         std::fs::read(&loc).map_err(|e| tr!("读取清单失败：{e}", "Failed to read the index: {e}"))?
@@ -487,19 +489,24 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
-/// 刷新一个或全部插件源的清单（only_stale 时只刷新超过 max_age 秒没检查的）；返回是否真的刷新了
+/// 刷新一个或全部插件源的清单（max_age > 0 时只刷新超过 max_age 秒没检查的）；返回是否真的刷新了
 pub(crate) async fn refresh(st: &Arc<AppState>, url: Option<&str>, max_age: u64) -> Result<bool, String> {
+    let _rg = REFRESHING.lock().await;
     let root = st.plugins.root().to_path_buf();
     let list = load(&root);
-    let mut fresh = Vec::new();
-    for s in list.iter().filter(|s| url.is_none_or(|u| s.url == u) && now().saturating_sub(s.checked) >= max_age) {
-        let s2 = s.clone();
-        let r = blocking(move || fetch_index(&s2)).await;
-        fresh.push((s.url.clone(), r));
-    }
-    if fresh.is_empty() {
+    let targets: Vec<Source> = list
+        .into_iter()
+        .filter(|s| url.is_none_or(|u| s.url == u) && now().saturating_sub(s.checked) >= max_age)
+        .collect();
+    if targets.is_empty() {
         return Ok(false);
     }
+    let fresh = futures_util::future::join_all(targets.into_iter().map(|s| async move {
+        let u = s.url.clone();
+        let r = blocking(move || fetch_index(&s)).await;
+        (u, r)
+    }))
+    .await;
     let _g = BUSY.lock().await;
     let mut list = load(&root);
     for (u, r) in fresh {
@@ -713,6 +720,7 @@ pub async fn run(st: Arc<AppState>) {
     loop {
         if refresh(&st, None, CHECK_EVERY).await.unwrap_or(false) {
             auto_update(&st).await;
+            st.plugins.emit(None, json!({"type": "sources"}));
         }
         tokio::time::sleep(Duration::from_secs(600)).await;
     }
@@ -831,7 +839,7 @@ fn deny(st: &AppState, headers: &HeaderMap, addr: SocketAddr, q: &HashMap<String
     Some((StatusCode::FORBIDDEN, Json(json!({"error": tr!("只能在这台电脑上管理插件", "Plugins can only be managed on this computer")}))).into_response())
 }
 
-/// GET `/api/plugins/sources[?refresh=1]`：refresh 时先刷新 5 分钟内没检查过的源
+/// GET `/api/plugins/sources[?refresh=1]`：立即返回当前缓存；refresh 时在后台刷新 5 分钟内没检查过的源，完成后通过 WS 通知界面
 pub async fn sources_get(
     State(st): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -842,7 +850,12 @@ pub async fn sources_get(
         return r;
     }
     if q.get("refresh").is_some_and(|v| v == "1") {
-        let _ = refresh(&st, None, 300).await;
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            if refresh(&st2, None, 300).await.unwrap_or(false) {
+                st2.plugins.emit(None, json!({"type": "sources"}));
+            }
+        });
     }
     Json(view(&st)).into_response()
 }

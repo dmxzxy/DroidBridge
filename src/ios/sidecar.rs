@@ -632,6 +632,23 @@ impl IosBackend for Sidecar {
         })
     }
 
+    fn log_console(&self, udid: &str, bundle: &str, exe: &str) -> BackendFuture<'_, ()> {
+        let udid = udid.to_string();
+        let bundle = bundle.to_string();
+        let exe = exe.to_string();
+        Box::pin(async move {
+            let _ = self
+                .call("log_console", json!({"udid": udid, "bundle": bundle, "exe": exe}), CALL_TIMEOUT)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn raw_call(&self, method: &str, params: serde_json::Value) -> BackendFuture<'_, serde_json::Value> {
+        let method = method.to_string();
+        Box::pin(async move { self.call(&method, params, Duration::from_secs(60)).await })
+    }
+
     fn logs(&self) -> tokio::sync::broadcast::Receiver<LogEvent> {
         self.logs_tx.subscribe()
     }

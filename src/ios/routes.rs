@@ -33,6 +33,14 @@ pub fn router() -> Router<Shared> {
         .route("/api/ios/session/{serial}", delete(ios_session_stop))
         .route("/api/ios/pair-wifi", post(ios_pair_wifi))
         .route("/api/ios/button", post(ios_button))
+        .route("/api/ios/console", post(ios_console))
+        .route("/api/ios/perf", post(ios_perf))
+        .route("/api/ios/foreground", post(ios_foreground))
+        .route("/api/ios/fs/list", post(ios_fs_list))
+        .route("/api/ios/fs/read", post(ios_fs_read))
+        .route("/api/ios/fs/save", post(ios_fs_save))
+        .route("/api/ios/fs/write", post(ios_fs_write))
+        .route("/api/ios/fs/rm", post(ios_fs_rm))
         .route("/api/ios/screenshot", post(ios_screenshot))
         .route("/ws/ios/stream", get(ws_ios_stream))
         .route("/ws/ios/logs", get(ws_ios_logs))
@@ -234,6 +242,99 @@ struct ButtonReq {
     name: String,
     #[serde(default)]
     state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConsoleReq {
+    #[serde(default)]
+    udid: String,
+    #[serde(default)]
+    bundle: String,
+    #[serde(default)]
+    exe: String,
+}
+
+async fn ios_console(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    let b = body.clone();
+    forward_or_local(&st, &q, "POST", "/api/ios/console", &body, || async move {
+        let req: ConsoleReq = serde_json::from_slice(&b).map_err(|e| IosError::internal(e.to_string()))?;
+        let ios = ios_or_500()?;
+        ios.backend.log_console(&req.udid, &req.bundle, &req.exe).await?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn ios_raw_post(
+    st: &Shared,
+    q: &HashMap<String, String>,
+    route: &str,
+    method: &str,
+    body: &Bytes,
+) -> Response {
+    let b = body.clone();
+    let method = method.to_string();
+    forward_or_local(st, q, "POST", route, body, || async move {
+        let params: serde_json::Value = serde_json::from_slice(&b).map_err(|e| IosError::internal(e.to_string()))?;
+        let ios = ios_or_500()?;
+        ios.backend.raw_call(&method, params).await
+    })
+    .await
+}
+
+async fn ios_perf(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    ios_raw_post(&st, &q, "/api/ios/perf", "perf", &body).await
+}
+
+async fn ios_foreground(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    ios_raw_post(&st, &q, "/api/ios/foreground", "foreground", &body).await
+}
+
+async fn ios_fs_list(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    ios_raw_post(&st, &q, "/api/ios/fs/list", "fs_list", &body).await
+}
+
+async fn ios_fs_read(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    ios_raw_post(&st, &q, "/api/ios/fs/read", "fs_read", &body).await
+}
+
+/// 下载 iOS 文件到本机系统下载目录，并自动在资源管理器中打开选中该文件。
+async fn ios_fs_save(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    let b = body.clone();
+    forward_or_local(&st, &q, "POST", "/api/ios/fs/save", &body, || async move {
+        use base64::Engine;
+        let params: serde_json::Value = serde_json::from_slice(&b).map_err(|e| IosError::internal(e.to_string()))?;
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or("download.bin")
+            .to_string();
+        let ios = ios_or_500()?;
+        let res = ios.backend.raw_call("fs_read", params).await?;
+        let b64 = res.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| IosError::internal(format!("decode file: {e}")))?;
+        let dl_dir = crate::files::download_dir()
+            .ok_or_else(|| IosError::internal("cannot locate Downloads folder".to_string()))?;
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let dest = dl_dir.join(&name);
+        std::fs::write(&dest, &bytes).map_err(|e| IosError::internal(format!("save file: {e}")))?;
+        let dest_str = dest.to_string_lossy().to_string();
+        let _ = crate::media::reveal_path(&dest_str);
+        Ok(json!({"ok": true, "path": dest_str, "size": bytes.len()}))
+    })
+    .await
+}
+
+async fn ios_fs_write(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    ios_raw_post(&st, &q, "/api/ios/fs/write", "fs_write", &body).await
+}
+
+async fn ios_fs_rm(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    ios_raw_post(&st, &q, "/api/ios/fs/rm", "fs_rm", &body).await
 }
 
 async fn ios_button(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {

@@ -561,10 +561,22 @@ impl Session {
             match client::request(started.port, "GET", "/codec", &[], Duration::from_secs(8)).await {
                 Ok(r) if r.status == 200 => {
                     if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                        let disp = v.get("display");
+                        let rot = disp
+                            .and_then(|d| d.get("rotation"))
+                            .or_else(|| v.get("rotation"))
+                            .and_then(Value::as_i64)
+                            .map(|n| n.rem_euclid(360))
+                            .unwrap_or(0);
+                        let dw = disp.and_then(|d| d.get("width")).and_then(Value::as_u64).unwrap_or(0);
+                        let dh = disp.and_then(|d| d.get("height")).and_then(Value::as_u64).unwrap_or(0);
                         codec = Some(json!({
                             "type": "codec",
                             "codec": v.get("codec").cloned().unwrap_or(Value::Null),
                             "description": v.get("description").cloned().unwrap_or(Value::Null),
+                            "rotation": rot,
+                            "display_w": dw,
+                            "display_h": dh,
                         }));
                         break;
                     }
@@ -822,6 +834,20 @@ async fn pump_task(session: Arc<Session>, port: u16, mut stop: oneshot::Receiver
                 acc.extend_from_slice(&bytes);
                 loop {
                     match take_frame(&mut acc) {
+                        Ok(Some((4, payload))) => {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                                if let Some(rot) = v.get("rotation").and_then(Value::as_i64) {
+                                    let deg = rot.rem_euclid(360);
+                                    {
+                                        let mut st = session.st.lock().unwrap();
+                                        if let Some(c) = st.codec.as_mut().and_then(Value::as_object_mut) {
+                                            c.insert("rotation".to_string(), json!(deg));
+                                        }
+                                    }
+                                    session.broadcast(&text(json!({"type": "rotation", "rotation": deg})));
+                                }
+                            }
+                        }
                         Ok(Some((ty, payload))) => {
                             pts += 16_666;
                             session.publish(payload, ty, pts);

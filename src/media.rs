@@ -549,7 +549,56 @@ pub async fn copy_many(st: &AppState, names: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
-/// Windows：直接写 CF_HDROP（和在资源管理器里“复制”文件一样），比起 PowerShell 快得多。
+/// 把 PNG 字节解码为 Windows `CF_DIB`（40 字节 `BITMAPINFOHEADER` + 24 位自底向上 BGR 像素，每行 4 字节对齐）。
+/// 用于让 Excel、Word、画图等只认位图格式的应用也能直接 Ctrl+V 粘贴截图。
+#[cfg(any(windows, test))]
+fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let row_bytes = (w as usize).checked_mul(3)?;
+    let stride = (row_bytes + 3) & !3;
+    let image_size = stride.checked_mul(h as usize)?;
+    let image_size_u32 = u32::try_from(image_size).ok()?;
+    let w_i32 = i32::try_from(w).ok()?;
+    let h_i32 = i32::try_from(h).ok()?;
+
+    let mut dib = Vec::with_capacity(40 + image_size);
+    // BITMAPINFOHEADER (40 bytes)
+    dib.extend_from_slice(&40u32.to_le_bytes());          // biSize
+    dib.extend_from_slice(&w_i32.to_le_bytes());          // biWidth
+    dib.extend_from_slice(&h_i32.to_le_bytes());          // biHeight (>0 表示自底向上)
+    dib.extend_from_slice(&1u16.to_le_bytes());           // biPlanes
+    dib.extend_from_slice(&24u16.to_le_bytes());          // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes());           // biCompression = BI_RGB
+    dib.extend_from_slice(&image_size_u32.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes());           // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes());           // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes());           // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes());           // biClrImportant
+
+    let pad = stride - row_bytes;
+    let raw = img.as_raw();
+    for y in (0..h as usize).rev() {
+        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(3) {
+            dib.push(px[2]); // B
+            dib.push(px[1]); // G
+            dib.push(px[0]); // R
+        }
+        dib.resize(dib.len() + pad, 0);
+    }
+    Some(dib)
+}
+
+/// Windows：单张 PNG 截图直接写入图片数据（CF_DIB + PNG），不附带 CF_HDROP，
+/// 避免 Excel / WPS 等表格软件优先识别 CF_HDROP 而把截图粘贴成一串文件路径；
+/// 微信 / 飞书 / Word / 画图 / 浏览器等均可直接粘贴 CF_DIB / PNG 图片。
+/// 录屏文件或多选文件时仍写 CF_HDROP（和资源管理器里“复制”文件一样）。
 #[cfg(windows)]
 fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{
@@ -558,8 +607,95 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
     use windows_sys::Win32::UI::Shell::DROPFILES;
+    const CF_DIB: u32 = 8;
     const CF_HDROP: u32 = 15;
     const DROPEFFECT_COPY: u32 = 1;
+
+    // 在占用剪贴板前先读取并解码单张 PNG，避免长时间锁住系统剪贴板
+    let image_data: Option<(Vec<u8>, Vec<u8>)> = match paths {
+        [p] if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) => {
+            match std::fs::read(p) {
+                Ok(png) => match png_to_dib(&png) {
+                    Some(dib) => Some((png, dib)),
+                    None => {
+                        tracing::warn!("clipboard: failed to decode PNG to DIB: {}", p.display());
+                        None
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("clipboard: failed to read PNG {}: {e}", p.display());
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let fail = |what: &str| {
+        let e = std::io::Error::last_os_error();
+        tr!("无法复制到剪贴板（{what}）：{e}", "Cannot copy to clipboard ({what}): {e}")
+    };
+
+    unsafe fn set_bytes(fmt: u32, label: &str, data: &[u8]) -> bool {
+        if fmt == 0 {
+            tracing::warn!("clipboard: failed to register format {label}: {}", std::io::Error::last_os_error());
+            return false;
+        }
+        if data.is_empty() {
+            return false;
+        }
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            if h.is_null() {
+                tracing::warn!("clipboard: GlobalAlloc failed for {label}: {}", std::io::Error::last_os_error());
+                return false;
+            }
+            let ptr = GlobalLock(h) as *mut u8;
+            if ptr.is_null() {
+                tracing::warn!("clipboard: GlobalLock failed for {label}: {}", std::io::Error::last_os_error());
+                GlobalFree(h);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            GlobalUnlock(h);
+            if SetClipboardData(fmt, h).is_null() {
+                tracing::warn!("clipboard: SetClipboardData failed for {label}: {}", std::io::Error::last_os_error());
+                GlobalFree(h);
+                return false;
+            }
+            true
+        }
+    }
+
+    unsafe fn open_clipboard_retry() -> bool {
+        // 剪贴板可能正被别的程序占用，稍等重试
+        for _ in 0..20 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
+    // 单张 PNG 截图：仅写入图片数据（CF_DIB + PNG），不写 CF_HDROP
+    if let Some((png, dib)) = &image_data {
+        unsafe {
+            if !open_clipboard_retry() {
+                return Err(fail("OpenClipboard"));
+            }
+            EmptyClipboard();
+            let dib_ok = set_bytes(CF_DIB, "CF_DIB", dib);
+            let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+            let png_fmt = RegisterClipboardFormatW(png_name.as_ptr());
+            let png_ok = set_bytes(png_fmt, "PNG", png);
+            CloseClipboard();
+            if !dib_ok && !png_ok {
+                return Err(fail("SetClipboardData"));
+            }
+        }
+        return Ok(());
+    }
 
     // canonicalize 在 Windows 上返回 \\?\ 前缀，粘贴目标不一定认
     let plain = |p: &FsPath| {
@@ -578,10 +714,6 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
         wide.push(0);
     }
     wide.push(0);
-    let fail = |what: &str| {
-        let e = std::io::Error::last_os_error();
-        tr!("无法复制到剪贴板（{what}）：{e}", "Cannot copy to clipboard ({what}): {e}")
-    };
 
     unsafe {
         let head = std::mem::size_of::<DROPFILES>();
@@ -601,16 +733,7 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
         std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(head), wide.len() * 2);
         GlobalUnlock(h);
 
-        // 剪贴板可能正被别的程序占用，稍等重试
-        let mut opened = false;
-        for _ in 0..20 {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        if !opened {
+        if !open_clipboard_retry() {
             GlobalFree(h);
             return Err(fail("OpenClipboard"));
         }
@@ -624,21 +747,7 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
         // 告诉资源管理器这是“复制”而不是“剪切”
         let name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
         let fmt = RegisterClipboardFormatW(name.as_ptr());
-        if fmt != 0 {
-            let he = GlobalAlloc(GMEM_MOVEABLE, 4);
-            if !he.is_null() {
-                let pe = GlobalLock(he) as *mut u32;
-                if !pe.is_null() {
-                    *pe = DROPEFFECT_COPY;
-                    GlobalUnlock(he);
-                    if SetClipboardData(fmt, he).is_null() {
-                        GlobalFree(he);
-                    }
-                } else {
-                    GlobalFree(he);
-                }
-            }
-        }
+        set_bytes(fmt, "Preferred DropEffect", &DROPEFFECT_COPY.to_le_bytes());
         CloseClipboard();
     }
     Ok(())
@@ -651,40 +760,56 @@ fn copy_files_blocking(paths: &[PathBuf]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let (mut cmd, input) = {
         let mut c = Command::new("osascript");
+        // 单张 PNG 仅写入图片数据（public.png），避免 Excel 等表格软件因同时存在 file-url 而粘贴成文件路径
         c.args([
             "-l",
             "JavaScript",
             "-e",
-            "function run(a){ObjC.import('AppKit');var pb=$.NSPasteboard.generalPasteboard;pb.clearContents;pb.writeObjects(a.map(function(x){return $.NSURL.fileURLWithPath(x)}));}",
+            "function run(a){ObjC.import('AppKit');var pb=$.NSPasteboard.generalPasteboard;pb.clearContents;if(a.length===1&&/\\.png$/i.test(a[0])){var d=$.NSData.dataWithContentsOfFile(a[0]);if(d){pb.setDataForType(d,'public.png');return;}}pb.writeObjects(a.map(function(x){return $.NSURL.fileURLWithPath(x)}));}",
         ]);
         for p in paths {
             c.arg(p.to_string_lossy().to_string());
         }
-        (c, None::<String>)
+        (c, None::<Vec<u8>>)
     };
     #[cfg(not(target_os = "macos"))]
     let (mut cmd, input) = {
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let single_png = match paths {
+            [p] if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) => {
+                std::fs::read(p).ok()
+            }
+            _ => None,
+        };
         let mut c = if wayland { Command::new("wl-copy") } else { Command::new("xclip") };
-        if wayland {
-            c.args(["--type", "text/uri-list"]);
+        if let Some(png) = single_png {
+            if wayland {
+                c.args(["--type", "image/png"]);
+            } else {
+                c.args(["-selection", "clipboard", "-t", "image/png", "-i"]);
+            }
+            (c, Some(png))
         } else {
-            c.args(["-selection", "clipboard", "-t", "text/uri-list", "-i"]);
+            if wayland {
+                c.args(["--type", "text/uri-list"]);
+            } else {
+                c.args(["-selection", "clipboard", "-t", "text/uri-list", "-i"]);
+            }
+            let list = paths
+                .iter()
+                .map(|p| format!("file://{}\r\n", crate::util::url_encode(&p.to_string_lossy()).replace("%2F", "/")))
+                .collect::<String>();
+            (c, Some(list.into_bytes()))
         }
-        let list = paths
-            .iter()
-            .map(|p| format!("file://{}\r\n", crate::util::url_encode(&p.to_string_lossy()).replace("%2F", "/")))
-            .collect::<String>();
-        (c, Some(list))
     };
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd
         .spawn()
         .map_err(|e| tr!("无法复制到剪贴板：{e}", "Cannot copy to clipboard: {e}"))?;
-    if let (Some(text), Some(mut si)) = (input, child.stdin.take()) {
+    if let (Some(bytes), Some(mut si)) = (input, child.stdin.take()) {
         use std::io::Write;
-        let _ = si.write_all(text.as_bytes());
+        let _ = si.write_all(&bytes);
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -1244,5 +1369,46 @@ mod tests {
         assert!(tokio::fs::metadata(dir.join(format!("{name2}.part"))).await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_to_dib_encodes_bottom_up_bgr_with_padding() {
+        // 构造一张 3x2 的 PNG（每行 9 字节，4 字节对齐后 stride = 12，需补 3 字节 0）
+        let mut img = image::RgbImage::new(3, 2);
+        // 顶行 (y=0)
+        img.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        img.put_pixel(1, 0, image::Rgb([40, 50, 60]));
+        img.put_pixel(2, 0, image::Rgb([70, 80, 90]));
+        // 底行 (y=1)
+        img.put_pixel(0, 1, image::Rgb([100, 110, 120]));
+        img.put_pixel(1, 1, image::Rgb([130, 140, 150]));
+        img.put_pixel(2, 1, image::Rgb([160, 170, 180]));
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let dib = png_to_dib(&png).expect("应成功编码 DIB");
+        assert_eq!(dib.len(), 40 + 12 * 2);
+
+        // 检查 BITMAPINFOHEADER
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 24);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 24);
+
+        // 第一行应是原图底行 (y=1) 的 BGR + 3 字节 0 填充
+        assert_eq!(&dib[40..52], &[120, 110, 100, 150, 140, 130, 180, 170, 160, 0, 0, 0]);
+        // 第二行应是原图顶行 (y=0) 的 BGR + 3 字节 0 填充
+        assert_eq!(&dib[52..64], &[30, 20, 10, 60, 50, 40, 90, 80, 70, 0, 0, 0]);
+    }
+
+    #[test]
+    fn png_to_dib_rejects_invalid_bytes() {
+        assert!(png_to_dib(b"not a png").is_none());
     }
 }

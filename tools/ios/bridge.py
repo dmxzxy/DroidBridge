@@ -28,6 +28,7 @@ import os
 import platform
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -217,6 +218,11 @@ async def _device_info(udid: str) -> tuple[dict[str, Any], Optional[bool]]:
     values, dev_mode = await _lockdown_values(udid)
     if values:
         INFO_CACHE[udid] = (now, values, dev_mode)
+        return values, dev_mode
+    # 刚关闭投屏或 lockdown 临时忙/超时时，若之前已成功读到过该设备信息，
+    # 说明设备早已信任本机，沿用旧缓存，避免误报「需要信任」。
+    if hit is not None and hit[1]:
+        return hit[1], hit[2]
     return values, dev_mode
 
 
@@ -300,6 +306,7 @@ class Session:
         self.error: Optional[str] = None
         self.ready = asyncio.Event()
         self.task: Optional[asyncio.Task[None]] = None
+        self.proc: Optional[subprocess.Popen[str]] = None
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -350,6 +357,542 @@ def _patch_eager(server: Any) -> None:
     server._eager_stream_start = eager_video_only  # noqa: SLF001
 
 
+def _patch_hid_reconnect(server: Any) -> None:
+    """pymobiledevice3 的 `_hid_worker` 在 HID RemoteXPC 连接断开（空闲超时 / 锁屏等）后
+    只打印异常、不清理已失效的 `_uhs` / `_indigo` 句柄，导致后续所有 `/touch` `/key` `/button`
+    都复用死连接而永久无响应。这里在分发失败时自动重置 HID 句柄并重试一次。
+    """
+    import contextlib
+
+    async def _reset_hid_handles() -> None:
+        async with server._hid_lock:  # noqa: SLF001
+            if server._uhs is not None:  # noqa: SLF001
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(server._uhs.close(), timeout=2.0)  # noqa: SLF001
+                server._uhs = None  # noqa: SLF001
+            server._touch_service_id = None  # noqa: SLF001
+            if server._indigo is not None:  # noqa: SLF001
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(server._indigo.close(), timeout=2.0)  # noqa: SLF001
+                server._indigo = None  # noqa: SLF001
+            server._kb_service_id = None  # noqa: SLF001
+
+    async def hid_worker_with_reconnect() -> None:
+        log.info("hid worker started (auto-reconnect enabled)")
+        try:
+            while True:
+                path, body = await server._hid_queue.get()  # noqa: SLF001
+                if path == "/touch":
+                    handler = server._handle_touch  # noqa: SLF001
+                elif path == "/button":
+                    handler = server._handle_button  # noqa: SLF001
+                else:
+                    handler = server._handle_key  # noqa: SLF001
+                try:
+                    if server._uhs is None or server._indigo is None:  # noqa: SLF001
+                        await asyncio.wait_for(server._ensure_hid(), timeout=10.0)  # noqa: SLF001
+                    code, msg = await asyncio.wait_for(handler(body), timeout=5.0)
+                    if code != 200:
+                        log.warning("queued %s -> %d %s", path, code, msg.decode("utf-8", "replace"))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("HID dispatch failed (%s), reconnecting HID: %s", path, exc)
+                    await _reset_hid_handles()
+                    try:
+                        await asyncio.wait_for(server._ensure_hid(), timeout=10.0)  # noqa: SLF001
+                        code, msg = await asyncio.wait_for(handler(body), timeout=5.0)
+                        if code != 200:
+                            log.warning("queued %s retry -> %d %s", path, code, msg.decode("utf-8", "replace"))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as retry_exc:  # noqa: BLE001
+                        log.warning("HID retry failed (%s): %s", path, retry_exc)
+                        await _reset_hid_handles()
+        except asyncio.CancelledError:
+            log.info("hid worker cancelled")
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("hid worker crashed")
+            raise
+
+    server._hid_worker = hid_worker_with_reconnect  # noqa: SLF001
+
+
+def _fetch_codec_json(inner_port: int) -> dict[str, Any]:
+    """从内部 ScreenStreamServer 的 /codec 取完整 JSON（含 description 和 display.rotation）。"""
+    conn = http.client.HTTPConnection("127.0.0.1", inner_port, timeout=10)
+    try:
+        conn.request("GET", "/codec")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            return {}
+        data = json.loads(body.decode("utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        conn.close()
+
+
+def _fetch_hvcc(inner_port: int) -> bytes:
+    """从内部 ScreenStreamServer 的 /codec 取原始 hvcC extradata。"""
+    import base64
+
+    data = _fetch_codec_json(inner_port)
+    desc = data.get("description") or ""
+    return base64.b64decode(desc) if desc else b""
+
+
+async def _query_foreground_rsd(rsd: Any) -> dict[str, Any]:
+    """通过已建立的 RSD 隧道用 DVT DeviceInfo + Sysmontap 主动查询当前处于前台的应用进程。"""
+    from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
+
+    async def _run() -> dict[str, Any]:
+        async with DvtProvider(rsd) as dvt:
+            app_by_pid: dict[int, dict[str, Any]] = {}
+            async with DeviceInfo(dvt) as di:
+                procs = await di.proclist()
+                for p in procs or []:
+                    if not p.get("isApplication"):
+                        continue
+                    name = str(p.get("name") or "")
+                    pid = p.get("pid")
+                    if not name or name.lower() == "springboard" or pid is None:
+                        continue
+                    app_by_pid[int(pid)] = p
+            if not app_by_pid:
+                return {}
+            # 先尝试 Sysmontap 拿精确的 foregroundRunning / 活跃进程
+            try:
+                async with await Sysmontap.create(dvt) as sysmon:
+                    seen = 0
+                    async for s_procs in sysmon.iter_processes():
+                        seen += 1
+                        for sp in s_procs:
+                            spid = sp.get("pid")
+                            if spid is None or int(spid) not in app_by_pid:
+                                continue
+                            if sp.get("foregroundRunning") or sp.get("isForeground"):
+                                ap = app_by_pid[int(spid)]
+                                return {"exe": str(ap.get("name") or ""), "pid": int(spid)}
+                        if seen >= 2:
+                            break
+            except Exception as exc:  # noqa: BLE001
+                log.debug("sysmontap foreground check failed: %s", exc)
+            # 兜底：取 isApplication 列表中最近启动的应用（通常就是当前打开的前台应用）
+            best = max(
+                app_by_pid.values(),
+                key=lambda x: str(x.get("startDate") or ""),
+            )
+            return {"exe": str(best.get("name") or ""), "pid": int(best["pid"])}
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=8.0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("query foreground via DVT failed: %s", exc)
+        return {}
+
+
+async def _query_perf_rsd(rsd: Any) -> dict[str, Any]:
+    """通过已建立的 RSD 隧道用 DVT Sysmontap 采样 1 帧性能数据（前台应用 CPU、内存及整机 CPU）。"""
+    from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
+
+    async def _run() -> dict[str, Any]:
+        async with DvtProvider(rsd) as dvt:
+            app_by_pid: dict[int, dict[str, Any]] = {}
+            async with DeviceInfo(dvt) as di:
+                for p in (await di.proclist()) or []:
+                    if p.get("isApplication") and p.get("pid") is not None:
+                        name = str(p.get("name") or "")
+                        if name and name.lower() != "springboard":
+                            app_by_pid[int(p["pid"])] = p
+            async with await Sysmontap.create(dvt) as sysmon:
+                seen = 0
+                async for s_procs in sysmon.iter_processes():
+                    seen += 1
+                    # Sysmontap 第 1 帧没有上一帧差值，cpuUsage 恒为 0；等第 2 帧才有真实 CPU 占用
+                    if seen < 2:
+                        continue
+                    total_cpu = 0.0
+                    fg_proc = None
+                    best_app = None
+                    best_cpu = -1.0
+                    for sp in s_procs:
+                        cpu = float(sp.get("cpuUsage") or 0.0)
+                        total_cpu += cpu
+                        spid = sp.get("pid")
+                        if spid is None or int(spid) not in app_by_pid:
+                            continue
+                        if sp.get("foregroundRunning") or sp.get("isForeground"):
+                            fg_proc = sp
+                        if cpu > best_cpu:
+                            best_cpu = cpu
+                            best_app = sp
+                    target = fg_proc or best_app
+                    if target is not None:
+                        tpid = int(target["pid"])
+                        mem_bytes = float(target.get("physFootprint") or target.get("memResidentSize") or 0.0)
+                        return {
+                            "app": str(app_by_pid[tpid].get("name") or target.get("name") or ""),
+                            "pid": tpid,
+                            "cpu": round(float(target.get("cpuUsage") or 0.0), 1),
+                            "mem_mb": round(mem_bytes / (1024.0 * 1024.0), 1),
+                            "sys_cpu": round(total_cpu, 1),
+                        }
+                    return {"app": "", "pid": 0, "cpu": 0.0, "mem_mb": 0.0, "sys_cpu": round(total_cpu, 1)}
+        return {}
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=8.0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("query perf via DVT failed: %s", exc)
+        return {}
+
+
+class _H264TranscodeProxy:
+    """本地透明代理：把 ScreenStreamServer 的 HEVC 流实时转码为 H.264 Annex-B，
+    让 Windows WebView2 无需安装 HEVC 扩展即可在应用内直接流畅解码显示；
+    同时暴露 `/foreground` 复用已建立的 RSD 隧道查询当前前台应用；
+    其他接口（/touch、/key、/reset_video 等）原样透传。
+    """
+
+    def __init__(self, inner_port: int, outer_port: int, rsd: Any = None) -> None:
+        self.inner_port = inner_port
+        self.outer_port = outer_port
+        self.rsd = rsd
+        self._server: Optional[asyncio.AbstractServer] = None
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", self.outer_port)
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            try:
+                await self._server.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+            self._server = None
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except Exception:  # noqa: BLE001
+            writer.close()
+            return
+        first_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        parts = first_line.split(" ")
+        method = parts[0] if len(parts) >= 1 else "GET"
+        path = parts[1].split("?", 1)[0] if len(parts) >= 2 else "/"
+
+        if method == "GET" and path == "/codec":
+            # 先确认内部流已就绪（触发 eager start），再返回 H.264 Annex-B codec（保留 display.rotation）
+            inner_cfg = await asyncio.to_thread(_fetch_codec_json, self.inner_port)
+            out_cfg: dict[str, Any] = {"codec": "avc1.42001f", "description": ""}
+            if isinstance(inner_cfg.get("display"), dict):
+                out_cfg["display"] = inner_cfg["display"]
+            payload = json.dumps(out_cfg).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + payload
+            )
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
+
+        if method == "GET" and path == "/foreground":
+            info = await _query_foreground_rsd(self.rsd) if self.rsd is not None else {}
+            payload = json.dumps(info).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + payload
+            )
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
+
+        if method == "GET" and path == "/perf":
+            info = await _query_perf_rsd(self.rsd) if self.rsd is not None else {}
+            payload = json.dumps(info).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + payload
+            )
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
+
+        if method == "GET" and path == "/console":
+            from urllib.parse import parse_qs, urlsplit
+
+            qs = parse_qs(urlsplit(parts[1]).query)
+            bundle = (qs.get("bundle") or [""])[0].strip()
+            exe = (qs.get("exe") or [""])[0].strip() or bundle.rsplit(".", 1)[-1]
+            await self._proxy_console(writer, bundle, exe)
+            return
+
+        if method == "GET" and path == "/stream.bin":
+            await self._proxy_stream(writer)
+            return
+
+        # 其他所有路径（/touch、/key、/reset_video 等）：替换 Host 端口后原样 TCP 透传
+        try:
+            up_r, up_w = await asyncio.open_connection("127.0.0.1", self.inner_port)
+        except Exception:  # noqa: BLE001
+            writer.close()
+            return
+        patched_head = re.sub(
+            rb"(?im)^(Host:\s*127\.0\.0\.1:)\d+",
+            rf"\g<1>{self.inner_port}".encode("ascii"),
+            head,
+        )
+        patched_head = re.sub(
+            rb"(?im)^(Origin:\s*https?://127\.0\.0\.1:)\d+",
+            rf"\g<1>{self.inner_port}".encode("ascii"),
+            patched_head,
+        )
+        up_w.write(patched_head)
+        await up_w.drain()
+
+        async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    chunk = await src.read(65536)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    await dst.drain()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    dst.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        await asyncio.gather(_pipe(reader, up_w), _pipe(up_r, writer), return_exceptions=True)
+
+    async def _proxy_console(self, writer: asyncio.StreamWriter, bundle: str, exe: str) -> None:
+        """通过 DVT ProcessControl 启动应用并实时流式输出 stdout/stderr（Unity C# / Lua / printf）。"""
+        if not bundle or self.rsd is None:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+        from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
+
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"Cache-Control: no-cache\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        await writer.drain()
+        try:
+            async with DvtProvider(self.rsd) as dvt:
+                async with ProcessControl(dvt) as pc:
+                    pid = await pc.launch(bundle, kill_existing=True, start_suspended=False)
+                    ts = time.strftime("%b %e %H:%M:%S")
+                    writer.write(f"{ts} iPhone {exe}[{pid}] <Console>: [DroidBridge] 已通过调试通道启动 {bundle} (PID {pid})，正在捕获 stdout/stderr…\n".encode("utf-8"))
+                    await writer.drain()
+                    async for ev in pc:
+                        msg = str(ev.message or "")
+                        if not msg:
+                            continue
+                        ts = time.strftime("%b %e %H:%M:%S")
+                        for ln in msg.splitlines():
+                            if ln:
+                                writer.write(f"{ts} iPhone {exe}[{ev.pid}] <Console>: {ln}\n".encode("utf-8", errors="replace"))
+                        await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            ts = time.strftime("%b %e %H:%M:%S")
+            try:
+                writer.write(f"{ts} iPhone {exe}[0] <Console>: [DroidBridge] 启动捕获失败：{exc}\n".encode("utf-8", errors="replace"))
+                await writer.drain()
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _proxy_stream(self, writer: asyncio.StreamWriter) -> None:
+        import av
+
+        hvcc = await asyncio.to_thread(_fetch_hvcc, self.inner_port)
+        try:
+            up_r, up_w = await asyncio.open_connection("127.0.0.1", self.inner_port)
+        except Exception:  # noqa: BLE001
+            writer.close()
+            return
+
+        up_w.write(
+            f"GET /stream.bin HTTP/1.1\r\nHost: 127.0.0.1:{self.inner_port}\r\nAccept: */*\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        await up_w.drain()
+        try:
+            up_head = await up_r.readuntil(b"\r\n\r\n")
+        except Exception:  # noqa: BLE001
+            up_w.close()
+            writer.close()
+            return
+        if b"200" not in up_head.split(b"\r\n", 1)[0]:
+            writer.write(up_head)
+            await writer.drain()
+            up_w.close()
+            writer.close()
+            return
+
+        is_chunked = b"transfer-encoding: chunked" in up_head.lower()
+        buf = bytearray()
+
+        async def _read_exact(n: int) -> bytes:
+            while len(buf) < n:
+                if is_chunked:
+                    line = await up_r.readuntil(b"\r\n")
+                    csize = int(line.split(b";", 1)[0].strip(), 16)
+                    if csize == 0:
+                        raise asyncio.IncompleteReadError(bytes(buf), n)
+                    data = await up_r.readexactly(csize)
+                    await up_r.readexactly(2)  # \r\n
+                    buf.extend(data)
+                else:
+                    data = await up_r.read(max(65536, n - len(buf)))
+                    if not data:
+                        raise asyncio.IncompleteReadError(bytes(buf), n)
+                    buf.extend(data)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Cache-Control: no-cache\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        await writer.drain()
+
+        dec = av.CodecContext.create("hevc", "r")
+        if hvcc:
+            dec.extradata = hvcc
+        dec.open()
+
+        enc: Any = None
+        enc_size = (0, 0)
+
+        def _transcode(au_data: bytes) -> list[tuple[bool, bytes]]:
+            nonlocal enc, enc_size
+            out: list[tuple[bool, bytes]] = []
+            try:
+                frames = dec.decode(av.Packet(au_data))
+            except Exception:  # noqa: BLE001
+                return out
+            for frame in frames:
+                w, h = frame.width, frame.height
+                if w <= 0 or h <= 0:
+                    continue
+                # libx264 要求宽高为偶数
+                w2, h2 = w & ~1, h & ~1
+                if enc is None or enc_size != (w2, h2):
+                    enc = av.CodecContext.create("libx264", "w")
+                    enc.width = w2
+                    enc.height = h2
+                    enc.pix_fmt = "yuv420p"
+                    enc.options = {
+                        "preset": "ultrafast",
+                        "tune": "zerolatency",
+                        "profile": "baseline",
+                        "g": "60",
+                        "crf": "23",
+                    }
+                    enc.open()
+                    enc_size = (w2, h2)
+                if frame.format.name != "yuv420p" or frame.width != w2 or frame.height != h2:
+                    frame = frame.reformat(width=w2, height=h2, format="yuv420p")
+                frame.pts = None
+                for pkt in enc.encode(frame):
+                    out.append((bool(pkt.is_keyframe), bytes(pkt)))
+            return out
+
+        try:
+            while True:
+                hdr = await _read_exact(4)
+                size = int.from_bytes(hdr, "big")
+                if size <= 0 or size > 32 * 1024 * 1024:
+                    break
+                body = await _read_exact(size)
+                ftype = body[0]
+                if ftype == 3:
+                    # 新的 decoder config（hvcC），更新解码器 extradata
+                    new_hvcc = body[1:]
+                    if new_hvcc and new_hvcc != hvcc:
+                        hvcc = new_hvcc
+                        dec = av.CodecContext.create("hevc", "r")
+                        dec.extradata = hvcc
+                        dec.open()
+                    continue
+                if ftype == 4:
+                    # 屏幕旋转事件（{"rotation": degrees}），原样透传给 Rust 侧
+                    frame_msg = len(body).to_bytes(4, "big") + body
+                    writer.write(f"{len(frame_msg):x}\r\n".encode("ascii") + frame_msg + b"\r\n")
+                    await writer.drain()
+                    continue
+                if ftype not in (0, 1, 2):
+                    continue
+                pkts = await asyncio.to_thread(_transcode, body[1:])
+                for is_key, data in pkts:
+                    tb = b"\x00" if is_key else b"\x01"
+                    frame_msg = (len(data) + 1).to_bytes(4, "big") + tb + data
+                    writer.write(f"{len(frame_msg):x}\r\n".encode("ascii") + frame_msg + b"\r\n")
+                if pkts:
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("h264 transcode proxy ended: %s", exc)
+        finally:
+            try:
+                up_w.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _has_pyav() -> bool:
+    try:
+        import av  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def _run_session(sess: Session) -> None:
     try:
         async with _open_tunnel(sess.udid, sess.transport) as rsd:
@@ -369,19 +912,26 @@ async def _run_session(sess: Session) -> None:
 
             from pymobiledevice3.remote.core_device.screen_stream import ScreenStreamServer
 
+            use_h264 = _has_pyav()
+            inner_port = _free_port() if use_h264 else sess.port
+            proxy = _H264TranscodeProxy(inner_port, sess.port, rsd=rsd) if use_h264 else None
+            if proxy is not None:
+                await proxy.start()
+
             server = ScreenStreamServer(
                 rsd,
                 bind="127.0.0.1",
-                http_port=sess.port,
+                http_port=inner_port,
                 audio_default_on=False,
             )
             _patch_eager(server)
+            _patch_hid_reconnect(server)
             serve_task = asyncio.create_task(server.serve())
             try:
-                if not await _wait_http(sess.port, STREAM_READY_TIMEOUT):
+                if not await _wait_http(inner_port, STREAM_READY_TIMEOUT):
                     raise BridgeError("tunnel", "iPhone 的投屏端口没有起来，请重插数据线后重试")
                 sess.phase = "running"
-                log.info("%s: streaming on 127.0.0.1:%d", sess.udid, sess.port)
+                log.info("%s: streaming on 127.0.0.1:%d (h264=%s)", sess.udid, sess.port, use_h264)
                 sess.ready.set()
                 await serve_task
             finally:
@@ -390,6 +940,8 @@ async def _run_session(sess: Session) -> None:
                     await serve_task
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
+                if proxy is not None:
+                    await proxy.close()
     except asyncio.CancelledError:
         sess.phase = "stopped"
         raise
@@ -405,21 +957,108 @@ async def _run_session(sess: Session) -> None:
             sess.phase = "stopped"
 
 
+def _kill_proc(proc: Optional[subprocess.Popen[str]]) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except Exception:  # noqa: BLE001
+        pass
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _run_session_worker(sess: Session) -> None:
+    """在独立子进程里运行单台 iPhone 的用户态隧道 + 投屏服务，突破 PyTCP 进程级单例限制。"""
+    loop = asyncio.get_running_loop()
+    cmd = [sys.executable, "-u", os.path.abspath(__file__), "--session-worker", sess.udid, sess.transport, str(sess.port)]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    proc = subprocess.Popen(cmd, **kwargs)
+    sess.proc = proc
+
+    def _pipe_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            line = line.rstrip()
+            if line:
+                log.info("[%s] %s", sess.udid[-8:], line)
+
+    threading.Thread(target=_pipe_stderr, name=f"ios-err-{sess.id}", daemon=True).start()
+
+    def _read_stdout() -> Optional[dict[str, Any]]:
+        assert proc.stdout is not None
+        last_err: Optional[dict[str, Any]] = None
+        for raw in proc.stdout:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            state = ev.get("state")
+            if state == "running":
+                def _mark_running() -> None:
+                    sess.phase = "running"
+                    sess.ready.set()
+
+                loop.call_soon_threadsafe(_mark_running)
+            elif state == "error":
+                last_err = ev
+                msg = str(ev.get("msg") or TUNNEL_MSG)
+
+                def _mark_err(m: str = msg) -> None:
+                    sess.phase = "error"
+                    sess.error = m
+                    sess.ready.set()
+
+                loop.call_soon_threadsafe(_mark_err)
+        proc.wait()
+        return last_err
+
+    try:
+        last_err = await asyncio.to_thread(_read_stdout)
+        if sess.phase == "starting":
+            sess.phase = "error"
+            sess.error = str((last_err or {}).get("msg") or "iPhone 的投屏子进程已退出")
+    except asyncio.CancelledError:
+        await asyncio.to_thread(_kill_proc, proc)
+        sess.phase = "stopped"
+        raise
+    finally:
+        sess.proc = None
+        sess.ready.set()
+        if sess.phase != "error":
+            sess.phase = "stopped"
+
+
 async def start_session(udid: str, transport: str) -> dict[str, Any]:
     global _SEQ
     async with _SESSION_LOCK:
         for sess in SESSIONS.values():
             if sess.udid == udid and sess.phase in {"starting", "running"}:
                 return sess.payload()
-        # pymobiledevice3 的用户态隧道是**进程级**的（PyTCP 全局栈，一个进程只能开一条），
-        # 所以这里同时只允许一台 iPhone。第二台要投屏时给一句人话，而不是让它神秘失败。
-        active = [s for s in SESSIONS.values() if s.phase in {"starting", "running"}]
-        if active:
-            raise BridgeError(
-                "busy",
-                "同一时间只支持一台 iPhone 投屏（当前正在投另一台）。"
-                "请先断开那一台——pymobiledevice3 的用户态隧道是进程级的。",
-            )
         if transport == "auto":
             mux = await _mux_devices()
             on_usb = any(d.is_usb and d.serial.lower() == udid.lower() for d in mux)
@@ -427,7 +1066,7 @@ async def start_session(udid: str, transport: str) -> dict[str, Any]:
         _SEQ += 1
         sess = Session(f"s{_SEQ}", udid, transport, _free_port())
         SESSIONS[sess.id] = sess
-        sess.task = asyncio.create_task(_run_session(sess), name=f"ios-{udid}")
+        sess.task = asyncio.create_task(_run_session_worker(sess), name=f"ios-{udid}")
 
     try:
         await asyncio.wait_for(sess.ready.wait(), timeout=STREAM_READY_TIMEOUT + 15)
@@ -448,6 +1087,8 @@ async def stop_session(sid: str) -> bool:
     sess = SESSIONS.pop(sid, None)
     if sess is None:
         return False
+    if sess.proc is not None:
+        await asyncio.to_thread(_kill_proc, sess.proc)
     if sess.task is not None:
         sess.task.cancel()
         try:
@@ -483,9 +1124,14 @@ APPS_CACHE: dict[str, dict[str, dict[str, str]]] = {}
 
 # 一行 syslog 里的进程标记：`Preferences[1234]` 或 `lockdownd(libxpc.dylib)[10547]`
 PROC_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9._+-]*)(?:\([^)]*\))?\[(\d+)\]")
-# SpringBoard / FrontBoard 的"前台应用"提示：措辞随版本变化（"frontmost application changed to
-# com.x.y"、"foreground app: com.x.y"…），所以只要求关键字后面出现一个包名形状的 token。
-BUNDLE_RE = re.compile(r"(?:frontmost|foreground)[^\n]*?\b([a-zA-Z][\w-]*(?:\.[\w-]+){2,})", re.I)
+# SpringBoard / FrontBoard / runningboardd 的前台切换提示（兼容 iOS 16/17/18）：
+# 1) "frontmost application changed to com.x.y" / "foreground app: com.x.y"
+# 2) "sceneID:com.x.y-default" / "application<com.x.y>"（伴随 foreground/active/focused/frontmost）
+BUNDLE_RE = re.compile(
+    r"(?:(?:frontmost|foreground)[^\n]*?\b|sceneID:|application<)([a-zA-Z][\w-]*(?:\.[\w-]+){2,})",
+    re.I,
+)
+FG_HINT_RE = re.compile(r"\b(?:frontmost|foreground|focused|activating|became\s+active|sceneID:)\b", re.I)
 BUNDLE_ID_RE = re.compile(r"\b([a-zA-Z][\w-]*(?:\.[\w-]+){2,})\b")
 
 
@@ -577,8 +1223,54 @@ async def log_start(udid: str) -> dict[str, Any]:
     return {"logging": True}
 
 
+def _fetch_foreground_http(port: int) -> dict[str, Any]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    try:
+        conn.request("GET", "/foreground")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status == 200:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        conn.close()
+    return {}
+
+
+async def _probe_initial_foreground(udid: str) -> None:
+    """打开日志面板时主动查一次当前前台应用，无需手动切换应用。"""
+    sess = LOGS.get(udid)
+    if sess is None or sess.current is not None:
+        return
+    port = None
+    for s in SESSIONS.values():
+        if s.udid == udid and s.phase == "running":
+            port = s.port
+            break
+    if port is None:
+        return
+    info = await asyncio.to_thread(_fetch_foreground_http, port)
+    exe = str(info.get("exe") or "")
+    if not exe:
+        return
+    sess = LOGS.get(udid)
+    if sess is None or sess.current is not None:
+        return
+    table = APPS_CACHE.get(udid) or {}
+    entry = table.get(exe.lower())
+    found = (
+        {"bundle": entry["bundle"], "name": entry["name"], "exe": entry["exe"], "pid": info.get("pid")}
+        if entry is not None
+        else {"bundle": "", "name": exe, "exe": exe, "pid": info.get("pid")}
+    )
+    sess.current = found
+    emit({"ev": "app", "udid": udid, **found})
+
+
 async def _emit_apps(udid: str) -> None:
-    """先推用户应用（1-2 秒就能用），再补系统应用（Safari / 设置在里面）。"""
+    """先推用户应用（1-2 秒就能用），再补系统应用（Safari / 设置在里面），并主动探测当前前台应用。"""
     if not APPS_CACHE.get(udid):
         await _merge_apps(udid, "User")
         if APPS_CACHE.get(udid):
@@ -586,44 +1278,311 @@ async def _emit_apps(udid: str) -> None:
         await _merge_apps(udid, "System")
     if APPS_CACHE.get(udid):
         emit(_apps_payload(udid))
+    await _probe_initial_foreground(udid)
 
 
 def _note_app(sess: LogSession, line: str) -> None:
-    """从一行日志里推断当前应用：优先 SpringBoard 的提示，其次"最近在打日志的应用进程"。
-
-    只认**能落到具体应用**的行——系统服务（如 `com.apple.frontboard.systemappservices`）
-    也会出现包名形状的 token，但它没有可执行名、没法过滤，忽略掉，免得把当前应用覆盖掉。
+    """只从 SpringBoard / runningboardd / FrontBoard 的前台切换日志里识别当前前台应用，
+    不再因后台应用输出日志而误抢前台。
     """
+    if not FG_HINT_RE.search(line):
+        return
     table = APPS_CACHE.get(sess.udid) or {}
+    if not table:
+        return
     found: Optional[dict[str, Any]] = None
-
-    m = BUNDLE_RE.search(line)
-    if m is not None:
+    for m in BUNDLE_RE.finditer(line):
         bundle = m.group(1)
+        if bundle.lower() == "com.apple.springboard":
+            continue
         for entry in table.values():
             if entry["bundle"] == bundle:
                 found = {"bundle": bundle, "name": entry["name"], "exe": entry["exe"], "pid": None}
                 break
-
-    if found is None:
-        pm = PROC_RE.search(line)
-        if pm is not None:
-            exe, pid = pm.group(1), int(pm.group(2))
-            entry = table.get(exe.lower())
-            if entry is not None:
-                found = {"bundle": entry["bundle"], "name": entry["name"], "exe": entry["exe"], "pid": pid}
+        if found is not None:
+            break
 
     if found is None or not found.get("exe"):
         return
     cur = sess.current
-    same = cur is not None and cur.get("bundle") == found.get("bundle")
-    if same and (cur.get("pid") or found.get("pid")) == (found.get("pid") or cur.get("pid")):
+    if cur is not None and cur.get("bundle") == found.get("bundle"):
         return
     sess.current = found
     emit({"ev": "app", "udid": sess.udid, **found})
 
 
+CONSOLE_TASKS: dict[str, asyncio.Task[None]] = {}
+
+
+async def _run_console_stream(udid: str, port: int, bundle: str, exe: str) -> None:
+    from urllib.parse import quote
+
+    reader: Optional[asyncio.StreamReader] = None
+    writer: Optional[asyncio.StreamWriter] = None
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        req = (
+            f"GET /console?bundle={quote(bundle)}&exe={quote(exe)} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        writer.write(req.encode("ascii"))
+        await writer.drain()
+        await reader.readuntil(b"\r\n\r\n")
+        while True:
+            raw = await reader.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line:
+                emit({"ev": "syslog", "udid": udid, "lines": [line], "d": 0})
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("console stream %s failed: %s", udid, exc)
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        CONSOLE_TASKS.pop(udid, None)
+
+
+async def log_console(udid: str, bundle: str, exe: str) -> dict[str, Any]:
+    """通过已建立的投屏 worker 启动指定应用并捕获其 stdout/stderr 注入日志面板。"""
+    if not udid or not bundle:
+        raise BridgeError("not_found", "请先选择一个具体应用再启动捕获")
+    port = None
+    for s in SESSIONS.values():
+        if s.udid == udid and s.phase == "running":
+            port = s.port
+            break
+    if port is None:
+        raise BridgeError("no_session", "请先打开这台 iPhone 的投屏，再启动控制台捕获")
+    old = CONSOLE_TASKS.pop(udid, None)
+    if old is not None and not old.done():
+        old.cancel()
+        try:
+            await old
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+    CONSOLE_TASKS[udid] = asyncio.create_task(_run_console_stream(udid, port, bundle, exe), name=f"console-{udid}")
+    return {"ok": True}
+
+
+async def _open_afc(udid: str, bundle: str):
+    """打开 AFC（媒体目录）或 HouseArrest（应用沙盒）。"""
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.services.afc import AfcService
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+
+    lockdown = await asyncio.wait_for(create_using_usbmux(serial=udid, autopair=False), timeout=15)
+    try:
+        if bundle:
+            try:
+                svc = await HouseArrestService.create(lockdown, bundle_id=bundle, documents_only=False)
+                return lockdown, svc
+            except Exception:  # noqa: BLE001
+                svc = await HouseArrestService.create(lockdown, bundle_id=bundle, documents_only=True)
+                return lockdown, svc
+        svc = AfcService(lockdown)
+        await svc.connect()
+        return lockdown, svc
+    except Exception:
+        await lockdown.close()
+        raise
+
+
+async def fs_list(udid: str, bundle: str, path: str) -> dict[str, Any]:
+    path = path or "/"
+    lockdown = None
+    try:
+        lockdown, afc = await _open_afc(udid, bundle)
+        names = await afc.listdir(path)
+        entries: list[dict[str, Any]] = []
+        for name in sorted(names):
+            if name in (".", ".."):
+                continue
+            full = f"{path.rstrip('/')}/{name}" if path != "/" else f"/{name}"
+            is_dir = False
+            size = 0
+            mtime = 0
+            try:
+                st = await afc.stat(full)
+                is_dir = st.get("st_ifmt") == "S_IFDIR"
+                size = int(st.get("st_size") or 0)
+                mtime = int(st.get("st_mtime") or 0)
+            except Exception:  # noqa: BLE001
+                pass
+            entries.append({"name": name, "dir": is_dir, "size": size, "mtime": mtime})
+        entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+        return {"path": path, "entries": entries}
+    except Exception as exc:  # noqa: BLE001
+        raise BridgeError("fs", f"读取目录失败：{exc}") from exc
+    finally:
+        if lockdown is not None:
+            try:
+                await lockdown.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def fs_read(udid: str, bundle: str, path: str) -> dict[str, Any]:
+    import base64
+
+    lockdown = None
+    try:
+        lockdown, afc = await _open_afc(udid, bundle)
+        data = await afc.get_file_contents(path)
+        return {"data": base64.b64encode(data).decode("ascii"), "size": len(data)}
+    except Exception as exc:  # noqa: BLE001
+        raise BridgeError("fs", f"读取文件失败：{exc}") from exc
+    finally:
+        if lockdown is not None:
+            try:
+                await lockdown.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def fs_write(udid: str, bundle: str, path: str, data_b64: str) -> dict[str, Any]:
+    import base64
+
+    lockdown = None
+    try:
+        raw = base64.b64decode(data_b64)
+        lockdown, afc = await _open_afc(udid, bundle)
+        await afc.set_file_contents(path, raw)
+        return {"ok": True, "size": len(raw)}
+    except Exception as exc:  # noqa: BLE001
+        raise BridgeError("fs", f"写入文件失败：{exc}") from exc
+    finally:
+        if lockdown is not None:
+            try:
+                await lockdown.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def fs_rm(udid: str, bundle: str, path: str) -> dict[str, Any]:
+    lockdown = None
+    try:
+        lockdown, afc = await _open_afc(udid, bundle)
+        await afc.rm(path, force=True)
+        return {"ok": True}
+    except Exception as exc:  # noqa: BLE001
+        raise BridgeError("fs", f"删除失败：{exc}") from exc
+    finally:
+        if lockdown is not None:
+            try:
+                await lockdown.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _fetch_perf_http(port: int) -> dict[str, Any]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", "/perf")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status == 200:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        conn.close()
+    return {}
+
+
+BATT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+async def _battery_info(udid: str) -> dict[str, Any]:
+    now = time.monotonic()
+    hit = BATT_CACHE.get(udid)
+    if hit is not None and now - hit[0] < 10.0:
+        return hit[1]
+    from pymobiledevice3.lockdown import create_using_usbmux
+
+    lockdown = None
+    out: dict[str, Any] = {}
+    try:
+        lockdown = await asyncio.wait_for(create_using_usbmux(serial=udid, autopair=False), timeout=5)
+        raw = await asyncio.wait_for(lockdown.get_value(domain="com.apple.mobile.battery"), timeout=5)
+        if isinstance(raw, dict):
+            cap = raw.get("BatteryCurrentCapacity")
+            if cap is not None:
+                out["level"] = int(cap)
+            if "BatteryIsCharging" in raw:
+                out["charging"] = bool(raw.get("BatteryIsCharging"))
+        try:
+            from pymobiledevice3.services.diagnostics import DiagnosticsService
+
+            async with DiagnosticsService(lockdown) as diag:
+                binfo = await asyncio.wait_for(diag.get_battery(), timeout=5)
+                if isinstance(binfo, dict):
+                    temp = binfo.get("Temperature")
+                    if isinstance(temp, (int, float)) and temp > 0:
+                        # IOPMPowerSource Temperature 单位通常是 0.01°C（如 3310 -> 33.1°C）
+                        out["batt_temp"] = round(temp / 100.0 if temp > 200 else float(temp), 1)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        if lockdown is not None:
+            try:
+                await lockdown.close()
+            except Exception:  # noqa: BLE001
+                pass
+    BATT_CACHE[udid] = (now, out)
+    return out
+
+
+async def foreground_app(udid: str) -> dict[str, Any]:
+    """主动查询当前前台应用，返回 {bundle, name, exe, pid}。"""
+    port = None
+    for s in SESSIONS.values():
+        if s.udid == udid and s.phase == "running":
+            port = s.port
+            break
+    if port is None:
+        raise BridgeError("no_session", "请先打开这台 iPhone 的投屏")
+    info = await asyncio.to_thread(_fetch_foreground_http, port)
+    exe = str(info.get("exe") or "")
+    if not exe:
+        return {}
+    table = await load_apps(udid)
+    entry = table.get(exe.lower())
+    if entry is not None:
+        return {"bundle": entry["bundle"], "name": entry["name"], "exe": entry["exe"], "pid": info.get("pid")}
+    return {"bundle": "", "name": exe, "exe": exe, "pid": info.get("pid")}
+
+
+async def perf_sample(udid: str) -> dict[str, Any]:
+    port = None
+    for s in SESSIONS.values():
+        if s.udid == udid and s.phase == "running":
+            port = s.port
+            break
+    if port is None:
+        raise BridgeError("no_session", "请先打开这台 iPhone 的投屏")
+    perf, batt = await asyncio.gather(
+        asyncio.to_thread(_fetch_perf_http, port),
+        _battery_info(udid),
+    )
+    if batt:
+        perf.update(batt)
+    return perf
+
+
 async def log_stop(udid: str) -> dict[str, Any]:
+    ct = CONSOLE_TASKS.pop(udid, None)
+    if ct is not None and not ct.done():
+        ct.cancel()
     sess = LOGS.pop(udid, None)
     if sess is not None and sess.task is not None:
         sess.task.cancel()
@@ -651,10 +1610,10 @@ async def _run_log(sess: LogSession) -> None:
         last = loop.time()
         async for line in service.watch():
             text = line if isinstance(line, str) else line.decode("utf-8", "replace")
-            # 认应用不需要逐行做：80ms 采样一次就够，正则和查表才是这里最贵的开销
+            # 只对 SpringBoard / runningboardd / FrontBoard 的日志逐行检测前台切换，
+            # 既不漏掉切换事件，也不会被后台应用日志误抢前台
             now = loop.time()
-            if now - sess.last_scan >= LOG_SCAN:
-                sess.last_scan = now
+            if "SpringBoard" in text or "runningboardd" in text or "FrontBoard" in text:
                 _note_app(sess, text)
             buf.append(text)
             if len(buf) > LOG_BATCH:
@@ -784,6 +1743,41 @@ async def dispatch(method: str, msg: dict[str, Any]) -> dict[str, Any]:
         return await screenshot(str(msg.get("session") or ""))
     if method == "log_start":
         return await log_start(str(msg.get("udid") or "").strip())
+    if method == "log_console":
+        return await log_console(
+            str(msg.get("udid") or "").strip(),
+            str(msg.get("bundle") or "").strip(),
+            str(msg.get("exe") or "").strip(),
+        )
+    if method == "perf":
+        return await perf_sample(str(msg.get("udid") or "").strip())
+    if method == "foreground":
+        return await foreground_app(str(msg.get("udid") or "").strip())
+    if method == "fs_list":
+        return await fs_list(
+            str(msg.get("udid") or "").strip(),
+            str(msg.get("bundle") or "").strip(),
+            str(msg.get("path") or "/").strip(),
+        )
+    if method == "fs_read":
+        return await fs_read(
+            str(msg.get("udid") or "").strip(),
+            str(msg.get("bundle") or "").strip(),
+            str(msg.get("path") or "").strip(),
+        )
+    if method == "fs_write":
+        return await fs_write(
+            str(msg.get("udid") or "").strip(),
+            str(msg.get("bundle") or "").strip(),
+            str(msg.get("path") or "").strip(),
+            str(msg.get("data") or ""),
+        )
+    if method == "fs_rm":
+        return await fs_rm(
+            str(msg.get("udid") or "").strip(),
+            str(msg.get("bundle") or "").strip(),
+            str(msg.get("path") or "").strip(),
+        )
     if method == "log_stop":
         return await log_stop(str(msg.get("udid") or "").strip())
     if method == "fg_app":
@@ -889,6 +1883,33 @@ def probe() -> tuple[Optional[str], Optional[str]]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
+async def _worker_run(udid: str, transport: str, port: int) -> None:
+    sess = Session("worker", udid, transport, port)
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(_run_session(sess))
+
+    # 父进程退出或关闭 stdin 时自动结束 worker，避免孤儿进程
+    def _watch_stdin() -> None:
+        try:
+            sys.stdin.read()
+        except Exception:  # noqa: BLE001
+            pass
+        loop.call_soon_threadsafe(task.cancel)
+
+    threading.Thread(target=_watch_stdin, name="worker-stdin", daemon=True).start()
+
+    await sess.ready.wait()
+    if sess.phase == "running":
+        emit({"state": "running"})
+    else:
+        emit({"state": "error", "msg": sess.error or TUNNEL_MSG})
+        return
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
 def main() -> None:
     if sys.platform == "win32":
         try:
@@ -896,6 +1917,15 @@ def main() -> None:
         except Exception:
             pass
     install_shims()
+    if len(sys.argv) >= 5 and sys.argv[1] == "--session-worker":
+        try:
+            asyncio.run(_worker_run(sys.argv[2], sys.argv[3], int(sys.argv[4])))
+        except KeyboardInterrupt:
+            pass
+        except Exception:  # noqa: BLE001
+            emit({"state": "error", "msg": str(sys.exc_info()[1] or TUNNEL_MSG)})
+            log.error("%s", traceback.format_exc())
+        return
     version, error = probe()
     ready: dict[str, Any] = {
         "ev": "ready",

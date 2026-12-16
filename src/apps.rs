@@ -1,9 +1,10 @@
 //! 应用管理：列出已安装应用，启动、强制停止、清除数据、卸载。
 //!
-//! 应用名称由 scrcpy-server 的 list_apps 在设备上读取（adb 本身拿不到应用名称）；
+//! 安卓：应用名称由 scrcpy-server 的 list_apps 在设备上读取（adb 本身拿不到应用名称）；
 //! 失败时（如很旧的系统）退回 pm list packages，只显示包名。
+//! 鸿蒙：通过 hdc 调用 bm / aa 管理已安装应用。
 
-use crate::{adb, logcat::valid_pkg, AppState};
+use crate::{adb, hdc, logcat::valid_pkg, AppState};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -81,6 +82,9 @@ async fn versions(adb_path: &std::path::Path, s: &str) -> HashMap<String, String
 }
 
 pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String> {
+    if crate::is_harmony(st, &r.serial).await {
+        return list_harmony(&r.serial).await;
+    }
     let adb_path = &st.cfg.adb;
     let s = r.serial.as_str();
     let jar = st.cfg.server_jar.to_string_lossy().into_owned();
@@ -122,11 +126,14 @@ fn first_line(s: &str) -> String {
 }
 
 pub async fn action(st: &AppState, r: ActionReq) -> Result<serde_json::Value, String> {
-    let adb_path = &st.cfg.adb;
     let (s, pkg) = (r.serial.as_str(), r.pkg.trim());
     if !valid_pkg(pkg) || pkg.contains(':') {
         return Err(tr!("包名格式不正确", "Invalid package name"));
     }
+    if crate::is_harmony(st, s).await {
+        return action_harmony(st, s, pkg, &r.action).await;
+    }
+    let adb_path = &st.cfg.adb;
     // 包名已校验只含 [A-Za-z0-9._]，可以安全拼进设备端 shell
     let sh = |cmd: String| async move { adb::run_timeout(adb_path, &["-s", s, "shell", &cmd], Duration::from_secs(30)).await };
     let ok = |out: &str| out.contains("Success");
@@ -187,6 +194,178 @@ pub async fn action(st: &AppState, r: ActionReq) -> Result<serde_json::Value, St
     Ok(json!({"ok": true, "msg": msg}))
 }
 
+// ---------------------------------------------------------------- 鸿蒙应用管理
+
+/// 解析 `bm dump -a` 的输出，返回所有合法包名
+fn parse_bm_list(out: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.ends_with(':') || t.starts_with("ID:") || t.starts_with('[') {
+            continue;
+        }
+        if valid_pkg(t) && seen.insert(t.to_string()) {
+            list.push(t.to_string());
+        }
+    }
+    list
+}
+
+/// 解析批量查询脚本输出的 `包名|系统标志|版本号`
+fn parse_bm_summary(out: &str) -> Vec<(String, bool, String)> {
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    for line in out.lines() {
+        let mut parts = line.trim().splitn(3, '|');
+        let Some(pkg) = parts.next().map(str::trim).filter(|p| valid_pkg(p)) else { continue };
+        let Some(sys) = parts.next().map(str::trim) else { continue };
+        let ver = parts.next().map(str::trim).unwrap_or("");
+        if seen.insert(pkg.to_string()) {
+            list.push((pkg.to_string(), sys == "1" || sys.eq_ignore_ascii_case("true"), ver.to_string()));
+        }
+    }
+    list
+}
+
+/// 从 `bm dump -n <pkg>` 的 JSON 输出中提取可启动的主 Ability 名称
+pub(crate) fn parse_bm_main_ability(out: &str) -> Option<String> {
+    let start = out.find('{')?;
+    let v: serde_json::Value = serde_json::from_str(&out[start..]).ok()?;
+    let pick = |s: &str| {
+        let s = s.trim();
+        (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._$".contains(c))).then(|| s.to_string())
+    };
+    if let Some(mods) = v.get("hapModuleInfos").and_then(|x| x.as_array()) {
+        for m in mods {
+            for key in ["mainElementName", "mainAbility"] {
+                if let Some(a) = m.get(key).and_then(|x| x.as_str()).and_then(pick) {
+                    return Some(a);
+                }
+            }
+            if let Some(abis) = m.get("abilityInfos").and_then(|x| x.as_array()) {
+                for a in abis {
+                    if let Some(name) = a.get("name").and_then(|x| x.as_str()).and_then(pick) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(abis) = v.get("abilityInfos").and_then(|x| x.as_array()) {
+        for a in abis {
+            if let Some(name) = a.get("name").and_then(|x| x.as_str()).and_then(pick) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// 没有 `bm dump -n` 详情时，按包名前缀粗略判断是否为系统应用
+fn guess_harmony_system(pkg: &str) -> bool {
+    pkg.starts_with("com.ohos.") || pkg.starts_with("ohos.") || pkg.starts_with("com.huawei.hmos.") || pkg.starts_with("com.huawei.ohos.")
+}
+
+fn harmony_cmd_ok(out: &str) -> bool {
+    let low = out.to_ascii_lowercase();
+    !low.contains("error:") && !low.contains("failed") && !low.contains("[fail]")
+}
+
+async fn list_harmony(serial: &str) -> Result<serde_json::Value, String> {
+    let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+    // 一次性在设备端批量采集每个包的 isSystemApp 与 versionName；超时或为空时退回 `bm dump -a`
+    let batch_cmd = r#"for b in $(bm dump -a 2>/dev/null | grep -E '^[[:space:]]*[A-Za-z][A-Za-z0-9_.]*$'); do
+  out=$(bm dump -n "$b" 2>/dev/null)
+  sys=$(printf '%s\n' "$out" | grep -m1 '"isSystemApp"' | grep -c 'true')
+  ver=$(printf '%s\n' "$out" | sed -nE 's/.*"versionName"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -1)
+  echo "$b|$sys|$ver"
+done"#;
+    let summary = hdc::shell(&hdc_path, serial, batch_cmd, Duration::from_secs(45))
+        .await
+        .map(|o| parse_bm_summary(&o))
+        .unwrap_or_default();
+    let entries: Vec<(String, bool, String)> = if !summary.is_empty() {
+        summary
+    } else {
+        let raw = hdc::shell(&hdc_path, serial, "bm dump -a", Duration::from_secs(20)).await?;
+        parse_bm_list(&raw).into_iter().map(|p| { let sys = guess_harmony_system(&p); (p, sys, String::new()) }).collect()
+    };
+    let running = hdc::shell(&hdc_path, serial, "ps -ef", Duration::from_secs(15))
+        .await
+        .map(|o| parse_ps(&o))
+        .unwrap_or_default();
+    let list: Vec<_> = entries
+        .into_iter()
+        .map(|(pkg, system, ver)| {
+            let mut v = json!({"pkg": pkg, "name": "", "system": system, "running": running.contains(&pkg)});
+            if !ver.is_empty() {
+                v["version"] = json!(ver);
+            }
+            v
+        })
+        .collect();
+    Ok(json!({"apps": list, "named": false}))
+}
+
+async fn action_harmony(st: &AppState, serial: &str, pkg: &str, action: &str) -> Result<serde_json::Value, String> {
+    let hdc_path = hdc::path().ok_or_else(|| tr!("这台电脑上没有找到 hdc", "hdc was not found on this computer"))?;
+    let msg = match action {
+        "launch" => {
+            let dump = hdc::shell(&hdc_path, serial, &format!("bm dump -n {pkg}"), Duration::from_secs(15)).await.unwrap_or_default();
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(main) = parse_bm_main_ability(&dump) {
+                candidates.push(main);
+            }
+            for fallback in ["EntryAbility", "MainAbility"] {
+                if !candidates.iter().any(|c| c == fallback) {
+                    candidates.push(fallback.to_string());
+                }
+            }
+            let mut started = false;
+            for ability in candidates {
+                if let Ok(out) = hdc::shell(&hdc_path, serial, &format!("aa start -b {pkg} -a {ability}"), Duration::from_secs(15)).await {
+                    if harmony_cmd_ok(&out) {
+                        started = true;
+                        break;
+                    }
+                }
+            }
+            if !started {
+                return Err(tr!("{pkg} 没有可以启动的界面", "{pkg} has no launchable activity"));
+            }
+            tr!("已启动", "Launched")
+        }
+        "stop" => {
+            let out = hdc::shell(&hdc_path, serial, &format!("aa force-stop {pkg}"), Duration::from_secs(15)).await?;
+            if !harmony_cmd_ok(&out) {
+                let o = first_line(&out);
+                return Err(tr!("强制停止失败：{o}", "Force stop failed: {o}"));
+            }
+            tr!("已强制停止", "Force stopped")
+        }
+        "clear" => {
+            let out = hdc::shell(&hdc_path, serial, &format!("bm clean -n {pkg} -d; bm clean -n {pkg} -c"), Duration::from_secs(20)).await?;
+            if !harmony_cmd_ok(&out) && !out.to_ascii_lowercase().contains("successfully") {
+                let o = first_line(&out);
+                return Err(tr!("清除数据失败：{o}", "Failed to clear data: {o}"));
+            }
+            tr!("已清除数据", "Data cleared")
+        }
+        "uninstall" => {
+            let out = hdc::run_timeout(&hdc_path, &["-t", serial, "uninstall", pkg], Duration::from_secs(60)).await.unwrap_or_else(|e| e);
+            if !harmony_cmd_ok(&out) {
+                let o = first_line(&out);
+                return Err(tr!("卸载失败：{o}", "Uninstall failed: {o}"));
+            }
+            crate::plugins::on_uninstalled(st, serial, pkg);
+            tr!("已卸载", "Uninstalled")
+        }
+        _ => return Err(tr!("未知操作", "Unknown action")),
+    };
+    Ok(json!({"ok": true, "msg": msg}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +392,36 @@ mod tests {
         assert_eq!(v.get("com.android.se").map(String::as_str), Some("13"), "隐藏的系统包也要认");
         assert!(!v.contains_key("com.bad;pkg"), "包名不合法的不收");
         assert!(!v.contains_key("versionName"));
+    }
+
+    #[test]
+    fn harmony_bm_parsing() {
+        let list_out = "ID: 100:\n\tcom.huawei.hmos.settings\n\tcom.example.demo\n\tcom.example.demo\n\tbad;pkg\n";
+        assert_eq!(parse_bm_list(list_out), vec!["com.huawei.hmos.settings", "com.example.demo"]);
+
+        let sum_out = "com.huawei.hmos.settings|1|5.0.1\ncom.example.demo|0|1.2.3\nbad;pkg|0|1.0\n";
+        assert_eq!(
+            parse_bm_summary(sum_out),
+            vec![
+                ("com.huawei.hmos.settings".into(), true, "5.0.1".into()),
+                ("com.example.demo".into(), false, "1.2.3".into()),
+            ]
+        );
+
+        let dump = r#"com.example.demo:
+{
+  "name": "com.example.demo",
+  "hapModuleInfos": [
+    {
+      "mainElementName": "EntryAbility",
+      "abilityInfos": [{"name": "FallbackAbility"}]
+    }
+  ]
+}"#;
+        assert_eq!(parse_bm_main_ability(dump).as_deref(), Some("EntryAbility"));
+
+        let dump2 = r#"com.example.demo:
+{"abilityInfos": [{"name": "MainAbility"}]}"#;
+        assert_eq!(parse_bm_main_ability(dump2).as_deref(), Some("MainAbility"));
     }
 }
