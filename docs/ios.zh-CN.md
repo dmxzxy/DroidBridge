@@ -22,14 +22,19 @@
 
 ## 运行方式和限制
 
-- 通过 USB 软件隧道查询 RSD 服务。优先使用 DisplayService 的 HEVC 流，服务缺失、启动失败或视频中断时如有 ScreenCaptureService 则使用截图帧。截图优先请求 JPEG，失败后改用 PNG，最多每秒 10 帧，多个观看者共享。实际帧率取决于设备与传输耗时。浏览器解码 HEVC 需要系统支持和 WebCodecs，局域网推荐 HTTPS。客户端解码失败不会触发服务端自动切换。
+- 控制通道与画面通道解耦，均无需开发者证书或安装测试应用：
+  - **画面来源（按版本与主机自动选择）**：
+    - **iOS 27 及以上**：优先使用 CoreDevice `DisplayService` 原生 HEVC 视频流（全平台支持，已带逐帧确认和 RCTL 流控），不可用时在 macOS 回退到 CoreMediaIO，再回退到截图帧；
+    - **iOS 18 至 26 @ macOS 节点**：优先使用 macOS 原生 CoreMediaIO + VideoToolbox 硬件编码 **H.264 视频流**（最高 60 FPS，需在「系统设置 → 隐私与安全性 → 相机」中允许 DroidBridge 或运行它的终端访问相机）；Windows 等远程客户端通过该 macOS 节点观看同样享受高帧率；
+    - **iOS 18 至 26 @ Windows / Linux 节点**：当前先回退到 CoreDevice `ScreenCaptureService` 截图帧（约 2 FPS，受限于系统单帧截图耗时；后续单独补全 Windows/Linux 高帧率采集）。
+  - 可通过环境变量 `DROIDBRIDGE_IOS_VIDEO=auto|display|cmio|images` 强制指定画面源。浏览器解码 HEVC 需要系统支持和 WebCodecs，H.264 几乎全浏览器可用；局域网推荐 HTTPS。客户端解码失败不会触发服务端自动切换。
 - Universal HID 用于触控和虚拟键盘，浏览器支持最多五个触点。仅有画面服务时可以观看。主页、音量和锁屏键另需 Indigo HID。文字输入会替换手机剪贴板并发送 Command+V，需要 Pasteboard 和键盘服务。画面方向不对时，可手动旋转，点击坐标会跟随变换。
 - MCP 使用 `list_devices` 返回的 `ios:<UDID>` 或 `<节点>/ios:<UDID>`。支持 `screenshot`、坐标 `tap`、`swipe`、`type_text`、`press_key` 与 `wait`。MCP 截图依赖截图服务。现有鉴权和中转机制适用，初始化接口要求管理权限。暂不支持 iOS 元素树、应用管理、文件管理、日志和声音转发。
 - 在节点启动前设置 `DROIDBRIDGE_IOS_MODE=off` 可关闭发现。无需单独开启端口。
 
 ## 验证
 
-只读探针打印开发者模式、镜像状态、RSD 服务列表，并在有 HID 时查询设备表面。连接多台设备时添加 `--serial UDID`。可选参数 `--reveal` 请求显示入口，`--mount` 执行挂载，`--frames` 连拍十帧并打印实际格式和耗时，不保存截图。显式添加 `--tap X Y` 会在手机上实际点击一次，坐标范围是 0 到 1，先将手机停在可以安全点按的页面。探针不会先启动 DisplayService。
+只读探针打印开发者模式、镜像状态、RSD 服务列表，并在有 HID 时查询设备表面。连接多台设备时添加 `--serial UDID`。可选参数 `--reveal` 请求显示入口，`--mount` 执行挂载，`--frames` 连拍十帧截图并打印实际格式和耗时，`--cmio` 在 macOS 上实测 60 帧 CoreMediaIO H.264 帧率。显式添加 `--tap X Y` 会在手机上实际点击一次，坐标范围是 0 到 1，先将手机停在可以安全点按的页面。探针不会先启动 DisplayService。
 
 ```powershell
 cargo run --locked --example ios_probe

@@ -1742,8 +1742,10 @@ async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<acces
         };
     }
 
-    let harmony = is_harmony(&st, &serial).await;
-    let is_apk = name.to_ascii_lowercase().ends_with(".apk");
+    let is_ios = ios::matches(&serial);
+    let harmony = !is_ios && is_harmony(&st, &serial).await;
+    let is_apk = !is_ios && name.to_ascii_lowercase().ends_with(".apk");
+    let is_ipa = is_ios && name.to_ascii_lowercase().ends_with(".ipa");
     let is_hap = harmony && harmony::install::is_hap_name(&name);
     let job = match job {
         Some(id) if harmony && is_apk => match harmony::install::claim(id, &serial, caller(&ident).as_deref()) {
@@ -1757,6 +1759,8 @@ async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<acces
     let _ = tokio::fs::create_dir_all(&dir).await;
     let tmp_ext = if is_apk {
         ".apk"
+    } else if is_ipa {
+        ".ipa"
     } else if is_hap {
         if name.to_ascii_lowercase().ends_with(".hsp") { ".hsp" } else { ".hap" }
     } else {
@@ -1769,7 +1773,19 @@ async fn push_file(State(st): State<Shared>, ident: Option<axum::Extension<acces
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
     let tmp_s = tmp.0.to_string_lossy().into_owned();
-    let result = if harmony && is_apk {
+    let result = if is_ipa {
+        ios::apps::install_ipa(&st, &serial, &tmp.0).await
+    } else if is_ios {
+        match push_dir.as_deref().filter(|d| !d.is_empty() && *d != "/") {
+            Some(dest_dir) => ios::files::upload(&st, &serial, dest_dir, &name, &tmp.0)
+                .await
+                .map(|dest| tr!("已传到手机 {dest}", "Copied to {dest} on the device")),
+            None => Err(tr!(
+                "请先打开文件管理并进入某个支持文件共享的应用目录后再传文件（或直接拖入 .ipa 安装）",
+                "Open Files and enter an app with File Sharing before uploading files (or drop an .ipa to install)"
+            )),
+        }
+    } else if harmony && is_apk {
         // 鸿蒙设备：经手机上的安卓应用兼容容器安装
         harmony::install::install(&st, job, &serial, harmony::install::Apk::Local(&tmp.0), &name, harmony::install::By::User).await
     } else if is_hap {
@@ -2363,7 +2379,8 @@ async fn files_upload(State(st): State<Shared>, headers: HeaderMap, Query(q): Qu
             Err(e) => err(StatusCode::BAD_GATEWAY, e),
         };
     }
-    let dir = q.get("path").map(String::as_str).unwrap_or("/sdcard").to_string();
+    let default_dir = if ios::matches(&serial) { "/" } else { "/sdcard" };
+    let dir = q.get("path").map(String::as_str).unwrap_or(default_dir).to_string();
     match files::upload_body(&st, &serial, &dir, &name, body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e),
@@ -2440,7 +2457,7 @@ async fn ios_setup(State(st): State<Shared>, ident: Option<axum::Extension<acces
     if let Err(r) = require_manage(&ident) { return r; }
     let serial = q.get("serial").cloned().unwrap_or_default();
     let action = q.get("action").cloned().unwrap_or_default();
-    if !ios::matches(&serial) || !matches!(action.as_str(), "status" | "reveal" | "mount_ddi") || (action != "mount_ddi" && !body.is_empty()) {
+    if !ios::matches(&serial) || !matches!(action.as_str(), "status" | "reveal" | "mount_ddi" | "enable_wifi") || (action != "mount_ddi" && !body.is_empty()) {
         return err(StatusCode::BAD_REQUEST, "Invalid iOS request");
     }
     let path = format!("/api/ios/setup?serial={}&action={action}", util::url_encode(&serial));

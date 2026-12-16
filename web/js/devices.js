@@ -382,13 +382,34 @@ function flatDevRows(local, remotes) {
   return rows;
 }
 
+async function iosEnableWifi(hst, dev) {
+  const tt = toast(t('正在开启 Wi-Fi 连接…'), { sticky: true });
+  try {
+    const q = new URLSearchParams({ peer: hst.id, serial: dev.serial, action: 'enable_wifi' });
+    const r = await api('/api/ios/setup?' + q, { method: 'POST', headers: { 'content-type': 'application/octet-stream' } });
+    tt.set((r && r.msg) || t('已开启 Wi-Fi 连接，拔掉 USB 后可在同一局域网下自动连接'), 'ok');
+    tt.close(5000);
+    await refreshHost(hst);
+    renderSide();
+  } catch (e) {
+    tt.set(e.status === 404 || e.status === 405 ? t('请更新连接手机的电脑上的 DroidBridge。') : (e.message || t('开启 Wi-Fi 连接失败')), 'bad');
+    tt.close(5000);
+  }
+}
+
 /** 设备菜单项：不打开投屏也能管理应用和文件 */
 function iosSetup(hst, dev) {
   const tr = (zh, en) => LANG === 'en' ? en : zh;
   const label = (v, yes, no) => v == null ? tr('未知', 'Unknown') : v ? yes : no;
   const note = h('div', { class: 'hint', role: 'status', style: 'white-space:pre-wrap;overflow-wrap:anywhere' });
   const mode = h('b'), ddi = h('b'), services = h('div', { class: 'hint' });
+  const wifiState = h('b');
   const button = (label, fn) => h('button', { class: 'btn', type: 'button', onclick: fn }, label);
+  const wifiBtn = button(t('开启 Wi-Fi 连接'), () => call('enable_wifi'));
+  wifiBtn.hidden = true;
+  const wifiRow = h('div', { hidden: true },
+    h('div', { class: 'hint', style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
+      h('span', {}, t('Wi-Fi 连接：'), wifiState), wifiBtn));
   const reveal = button(tr('在手机设置中显示入口', 'Show option in Settings'), () => call('reveal'));
   const refresh = button(tr('检测服务', 'Check services'), () => call('status'));
   const prepare = async body => {
@@ -420,26 +441,44 @@ function iosSetup(hst, dev) {
       reveal,
       field(tr('2　开发者镜像（DDI）', '2　Developer disk image (DDI)'), ddi,
         tr('首次从 GitHub 下载 27B52 并校验，之后复用节点缓存。个性化可能需连接 Apple。也可选择同版本 ZIP。', 'Downloads and verifies 27B52 from GitHub once per host. Personalization may contact Apple. A matching ZIP also works.')),
-      h('div', {}, file, mount, ' ', local), services, note
+      h('div', {}, file, mount, ' ', local), services, wifiRow, note
     ],
     actions: [button(t('关闭'), () => dlg.close()), refresh, open]
   });
   let current = {};
+  const renderServices = (r) => {
+    const caps = r.services;
+    const major = parseInt(String(dev.product || '').split('.')[0], 10) || 0;
+    const video = (major >= 27 && caps.display) ? 'HEVC'
+      : caps.cmio ? tr('USB 视频流 (H.264)', 'USB video (H.264)')
+      : caps.display ? 'HEVC'
+      : caps.capture ? tr('截图帧（低帧率）', 'Screenshots (low FPS)')
+      : tr('无画面服务', 'No display or capture');
+    services.textContent = [video, caps.hid ? tr('触控可用', 'HID available') : tr('未发现触控服务', 'HID unavailable')].join(' · ');
+  };
   async function call(action, body) {
-    for (const item of [refresh, reveal, mount, local, open]) item.disabled = true;
-    note.textContent = action === 'mount_ddi' ? tr('正在准备、校验并挂载镜像，请保持 USB 连接…', 'Preparing, verifying and mounting the DDI. Keep USB connected…') : tr('正在连接设备…', 'Contacting device…');
+    for (const item of [refresh, reveal, mount, local, open, wifiBtn]) item.disabled = true;
+    note.textContent = action === 'mount_ddi'
+      ? tr('正在准备、校验并挂载镜像，请保持 USB 连接…', 'Preparing, verifying and mounting the DDI. Keep USB connected…')
+      : action === 'enable_wifi' ? t('正在开启 Wi-Fi 连接…') : tr('正在连接设备…', 'Contacting device…');
     try {
       const q = new URLSearchParams({ peer: hst.id, serial: dev.serial, action });
       const r = await api('/api/ios/setup?' + q, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } });
-      if (!r || (action === 'reveal' ? !r.revealed : !r.services)) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
       if (action === 'reveal') {
+        if (!r || !r.revealed) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
         note.textContent = tr('请重新打开手机的「隐私与安全性」，滑到底部查看。', 'Reopen Privacy & Security and scroll to the bottom.');
+      } else if (action === 'enable_wifi') {
+        if (!r) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
+        if (r.services) { current = r; renderServices(r); }
+        else current = Object.assign({}, current, { wifi_enabled: r.wifi_enabled ?? true });
+        note.textContent = r.msg || t('已开启 Wi-Fi 连接，拔掉 USB 后可在同一局域网下自动连接');
+        refreshHost(hst).then(() => renderSide());
       } else {
+        if (!r || !r.services) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
         current = r;
+        renderServices(r);
         const caps = r.services;
-        const video = caps.display ? 'HEVC' : caps.capture ? tr('截图帧', 'Screenshots') : tr('无画面服务', 'No display or capture');
-        services.textContent = [video, caps.hid ? tr('触控可用', 'HID available') : tr('未发现触控服务', 'HID unavailable')].join(' · ');
-        note.textContent = (r.warnings || []).join('\n') || (r.ddi_mounted && (!caps.hid || !(caps.display || caps.capture))
+        note.textContent = (r.warnings || []).join('\n') || (r.ddi_mounted && (!caps.hid || !(caps.cmio || caps.display || caps.capture))
           ? tr('请等待几秒再检测服务。若仍缺少服务，请检查镜像和系统兼容性。', 'Check services again in a few seconds. If still missing, check DDI and OS compatibility.') : '');
       }
     } catch (e) {
@@ -447,9 +486,16 @@ function iosSetup(hst, dev) {
     } finally {
       mode.textContent = label(current.developer_mode, tr('已开启', 'Enabled'), tr('未开启', 'Disabled'));
       ddi.textContent = [label(current.ddi_mounted, tr('已挂载', 'Mounted'), tr('未挂载', 'Not mounted')), current.ddi_version, current.ddi_kind].filter(Boolean).join(' · ');
+      const hasWifi = current.wifi_enabled != null;
+      wifiRow.hidden = !hasWifi;
+      if (hasWifi) {
+        wifiState.textContent = current.wifi_enabled ? tr('已开启', 'Enabled') : tr('未开启', 'Disabled');
+        wifiBtn.hidden = !!(dev.wireless || current.wifi_enabled);
+        wifiBtn.disabled = false;
+      }
       refresh.disabled = false;
       reveal.disabled = current.developer_mode === true;
-      const video = current.services?.display || current.services?.capture;
+      const video = current.services?.cmio || current.services?.display || current.services?.capture;
       mount.disabled = local.disabled = !current.services || current.developer_mode === false || !!(current.ddi_mounted && video && current.services.hid);
       open.disabled = current.developer_mode === false || !video;
     }
@@ -460,19 +506,27 @@ function iosSetup(hst, dev) {
 function deviceItems(hst, dev) {
   const ready = dev.state === 'device';
   const open = findViewer(hst, dev);
-  return [
+  const items = [
     ready ? (open
       ? { icon: 'x', label: t('关闭投屏'), fn: () => open.close() }
       : { icon: 'phone', label: t('开始投屏'), fn: () => openViewer(hst, dev) }) : null,
     ready ? '-' : null,
-    ...(dev.kind === 'ios' ? [{ icon: 'sliders', label: LANG === 'en' ? 'iPhone setup' : 'iPhone 初始化', fn: () => iosSetup(hst, dev) }] : [
-    ready ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
-    ready ? { icon: 'folder', label: t('文件管理…'), fn: () => open ? open.toggleFiles(true) : filesDialog(hst, dev) } : null,
-    ready ? '-' : null,
-    ...pluginMenuItems(hst, 'device', { serial: dev.serial })]),
+    ...(dev.kind === 'ios' ? [
+      { icon: 'sliders', label: t('iPhone 初始化'), fn: () => iosSetup(hst, dev) },
+      ready ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
+      ready ? { icon: 'folder', label: t('文件管理…'), fn: () => open ? open.toggleFiles(true) : filesDialog(hst, dev) } : null,
+      ready && !dev.wireless ? { icon: 'wifi', label: t('开启 Wi-Fi 连接'), fn: () => iosEnableWifi(hst, dev) } : null,
+      '-',
+    ] : [
+      ready ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
+      ready ? { icon: 'folder', label: t('文件管理…'), fn: () => open ? open.toggleFiles(true) : filesDialog(hst, dev) } : null,
+      ready ? '-' : null,
+      ...pluginMenuItems(hst, 'device', { serial: dev.serial }),
+    ]),
     { icon: 'edit', label: t('设置备注名…'), fn: () => editDevAlias(hst, dev) },
     { icon: 'copy', label: t('复制序列号'), fn: () => copyText(dev.serial) },
-  ];
+  ].filter(Boolean);
+  return items.filter((it, i, a) => it !== '-' || (i > 0 && i < a.length - 1 && a[i - 1] !== '-'));
 }
 /** “⋯”按钮：只放管理类操作（点设备行本身就是开始投屏） */
 function deviceMenu(anchor, hst, dev) {

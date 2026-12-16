@@ -123,7 +123,13 @@ async fn developer(provider: &UsbmuxdProvider) -> Option<bool> {
         .ok()
 }
 
-async fn status(provider: &UsbmuxdProvider, version: &str) -> Value {
+async fn status(
+    provider: &UsbmuxdProvider,
+    version: &str,
+    udid: &str,
+    name: &str,
+    total_ios: usize,
+) -> Value {
     let enabled = timeout(Duration::from_secs(5), developer(provider))
         .await
         .ok()
@@ -168,8 +174,18 @@ async fn status(provider: &UsbmuxdProvider, version: &str) -> Value {
             Err(e) => warnings.push(core::setup_error(e)),
         }
     }
+    if cmio::supported() {
+        let u = udid.to_owned();
+        let n = name.to_owned();
+        match tokio::task::spawn_blocking(move || cmio::probe(&u, &n, total_ios)).await {
+            Ok(Ok(())) => services.cmio = true,
+            Ok(Err(e)) => warnings.push(format!("CMIO: {e}")),
+            Err(e) => warnings.push(format!("CMIO: {e}")),
+        }
+    }
+    let wifi_enabled = wireless::wifi_enabled(provider).await;
     json!({"developer_mode":enabled,"ddi_mounted":mounted.mounted,"ddi_version":mounted.version,
-        "services":services,"warnings":warnings,"ddi_kind":if use_cryptex(version){"Cryptex"}else{"Personalized"}})
+        "services":services,"warnings":warnings,"wifi_enabled":wifi_enabled,"ddi_kind":if use_cryptex(version){"Cryptex"}else{"Personalized"}})
 }
 
 fn use_cryptex(version: &str) -> bool {
@@ -325,27 +341,18 @@ pub(crate) async fn execute(
 ) -> Result<Value> {
     let hub = &st.mirrors.ios;
     let dev = hub.find(serial)?;
-    let device = address()
-        .connect(1)
-        .await
-        .map_err(err)?
-        .get_devices()
-        .await
-        .map_err(err)?
-        .into_iter()
-        .find(|d| {
-            d.connection_type == Connection::Usb
-                && d.udid == serial[4..]
-                && d.device_id.to_string() == dev.transport_id
-        })
-        .ok_or(OFFLINE)?;
-    let p = device.to_provider(address(), "DroidBridge");
+    if action == "enable_wifi" {
+        return wireless::enable_wifi(st, serial).await;
+    }
+    let total_ios = hub.devices().len().max(1);
+    let udid = &serial[4..];
+    let p = provider_for(st, serial).await?;
     match action {
         "reveal" => {
             reveal(&p).await?;
             Ok(json!({"revealed":true}))
         }
-        "status" => Ok(status(&p, &dev.product).await),
+        "status" => Ok(status(&p, &dev.product, udid, &dev.model, total_ios).await),
         "mount_ddi" => {
             let slot = hub
                 .slots
@@ -363,7 +370,7 @@ pub(crate) async fn execute(
             }
             mount(&p, &dev.product, &st.cfg.data_dir, body).await?;
             sleep(Duration::from_millis(800)).await;
-            Ok(status(&p, &dev.product).await)
+            Ok(status(&p, &dev.product, udid, &dev.model, total_ios).await)
         }
         _ => Err("Unknown iOS action".into()),
     }
@@ -371,24 +378,25 @@ pub(crate) async fn execute(
 
 pub async fn probe(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
-    let (mut do_mount, mut do_reveal, mut frames, mut tap, mut serial) =
-        (false, false, false, None, None);
+    let (mut do_mount, mut do_reveal, mut frames, mut cmio_bench, mut tap, mut serial) =
+        (false, false, false, false, None, None);
     let mut data = crate::default_data_dir();
     while let Some(arg) = args.next() {
         match arg.as_str(){
             "--mount"=>do_mount=true,
             "--reveal"=>do_reveal=true,
             "--frames"=>frames=true,
+            "--cmio"=>cmio_bench=true,
             "--serial"=>serial=Some(args.next().ok_or("Missing serial")?),
             "--data"=>data=args.next().ok_or("Missing data directory")?.into(),
             "--tap"=>{
                 let mut coordinate=||args.next().and_then(|s|s.parse::<f64>().ok()).filter(|n|(0.0..=1.0).contains(n)).ok_or("Use normalized X Y in [0,1]");
                 tap=Some((coordinate()?,coordinate()?));
             }
-            _=>return Err("Usage: ios_probe [--serial UDID] [--reveal] [--data DIR] [--mount] [--frames] [--tap X Y]".into())
+            _=>return Err("Usage: ios_probe [--serial UDID] [--reveal] [--data DIR] [--mount] [--frames] [--cmio] [--tap X Y]".into())
         }
     }
-    let mut devices = address()
+    let all_usb: Vec<_> = address()
         .connect(1)
         .await
         .map_err(err)?
@@ -396,19 +404,24 @@ pub async fn probe(args: Vec<String>) -> Result<()> {
         .await
         .map_err(err)?
         .into_iter()
-        .filter(|d| {
-            d.connection_type == Connection::Usb && serial.as_ref().is_none_or(|s| s == &d.udid)
-        });
+        .filter(|d| d.connection_type == Connection::Usb)
+        .collect();
+    let total_ios = all_usb.len().max(1);
+    let mut devices = all_usb
+        .into_iter()
+        .filter(|d| serial.as_ref().is_none_or(|s| s == &d.udid));
     let device = devices.next().ok_or(OFFLINE)?;
     if devices.next().is_some() {
         return Err("Multiple USB devices, specify --serial UDID".into());
     }
+    let udid = device.udid.clone();
     let provider = device.to_provider(address(), "DroidBridge");
     let mut ld = LockdownClient::connect(&provider).await.map_err(err)?;
     let info = ld.get_value(None, None).await.map_err(err)?;
     let dict = info.as_dictionary().ok_or(OFFLINE)?;
     let field = |k: &str| dict.get(k).and_then(plist::Value::as_string);
     let version = field("ProductVersion").ok_or(OFFLINE)?;
+    let name = field("DeviceName").unwrap_or("iPhone");
     if !matches!(field("DeviceClass"), Some("iPhone" | "iPad"))
         || version
             .split('.')
@@ -427,7 +440,48 @@ pub async fn probe(args: Vec<String>) -> Result<()> {
         mount(&provider, version, &data, bytes::Bytes::new()).await?;
         sleep(Duration::from_secs(1)).await;
     }
-    println!("{}", status(&provider, version).await);
+    println!("{}", status(&provider, version, &udid, name, total_ios).await);
+    if cmio_bench {
+        let opts = crate::mirror::StreamOpts {
+            max_size: 1920,
+            bit_rate: 8_000_000,
+            max_fps: 60,
+            stay_awake: false,
+            audio: false,
+            audio_codec: String::new(),
+            audio_dup: false,
+        };
+        let mut stream = cmio::Stream::start(&udid, name, total_ios, &opts).await?;
+        let start = Instant::now();
+        let mut total_bytes = 0usize;
+        let mut keys = 0usize;
+        for n in 1..=60 {
+            let f = timeout(Duration::from_secs(6), stream.recv())
+                .await
+                .map_err(err)??;
+            total_bytes += f.data.len();
+            if f.key {
+                keys += 1;
+            }
+            if n == 1 || n == 60 {
+                println!(
+                    "CMIO frame {n}: {} {}x{} key={} {} bytes",
+                    f.codec,
+                    f.width,
+                    f.height,
+                    f.key,
+                    f.data.len()
+                );
+            }
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "60 CMIO frames in {elapsed:?}, {:.2} FPS, keys={keys}, avg={} bytes",
+            60.0 / elapsed.as_secs_f64(),
+            total_bytes / 60
+        );
+        stream.stop().await;
+    }
     let core = Core::open(&provider).await?;
     let mut names: Vec<_> = core.handshake.services.keys().collect();
     names.sort();

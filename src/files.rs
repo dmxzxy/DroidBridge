@@ -146,6 +146,9 @@ pub(crate) fn sort_entries(list: &mut [Entry]) {
 }
 
 pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String> {
+    if crate::ios::matches(&r.serial) {
+        return crate::ios::files::list(st, &r.serial, &r.path).await;
+    }
     if crate::is_harmony(st, &r.serial).await {
         return crate::harmony::files::list(st, &r.serial, &r.path).await;
     }
@@ -173,6 +176,16 @@ pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String
 }
 
 pub async fn mkdir(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String> {
+    if crate::ios::matches(&r.serial) {
+        let name = check_name(&r.to)?;
+        let parent = r.path.trim().trim_end_matches('/');
+        let target = if parent.is_empty() || parent == "/" {
+            format!("/{name}")
+        } else {
+            format!("{parent}/{name}")
+        };
+        return crate::ios::files::mkdir(st, &r.serial, &target).await;
+    }
     if crate::is_harmony(st, &r.serial).await {
         return Err(tr!("鸿蒙设备不允许新建文件夹", "HarmonyOS devices do not allow creating folders"));
     }
@@ -190,6 +203,13 @@ pub async fn mkdir(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String
 }
 
 pub async fn rename(st: &AppState, r: TwoReq) -> Result<serde_json::Value, String> {
+    if crate::ios::matches(&r.serial) {
+        let from = crate::ios::files::check_path(&r.path, false)?;
+        let name = check_name(&r.to)?;
+        let dir = from.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let to = format!("{dir}/{name}");
+        return crate::ios::files::rename(st, &r.serial, &from, &to).await;
+    }
     if crate::is_harmony(st, &r.serial).await {
         return Err(tr!("鸿蒙设备不允许重命名", "HarmonyOS devices do not allow renaming"));
     }
@@ -212,6 +232,9 @@ pub async fn delete(st: &AppState, r: DeleteReq) -> Result<serde_json::Value, St
     if r.paths.is_empty() {
         return Err(tr!("没有选中文件", "Nothing selected"));
     }
+    if crate::ios::matches(&r.serial) {
+        return crate::ios::files::delete(st, &r.serial, &r.paths).await.map(|_| json!({"ok": true}));
+    }
     if crate::is_harmony(st, &r.serial).await {
         return crate::harmony::files::delete(st, &r.serial, &r.paths).await.map(|_| json!({"ok": true}));
     }
@@ -232,6 +255,11 @@ pub async fn delete(st: &AppState, r: DeleteReq) -> Result<serde_json::Value, St
 
 /// 应用在共享存储上的目录：Android/data、Android/obb、Android/media 下与包名同名且存在的那些
 pub async fn app_dirs(st: &AppState, r: PkgReq) -> Result<serde_json::Value, String> {
+    if crate::ios::matches(&r.serial) {
+        let pkg = r.pkg.trim();
+        let path = crate::ios::files::check_path(&format!("/{pkg}"), false)?;
+        return Ok(json!({ "dirs": [path] }));
+    }
     if crate::is_harmony(st, &r.serial).await {
         return Err(tr!("鸿蒙设备不支持定位应用目录", "Locating app folders is not supported on HarmonyOS devices"));
     }
@@ -298,9 +326,16 @@ where
 
 /// 上传：流式写到本机临时文件，再 adb push 到设备（先推送到临时名，成功后再改名，避免半截文件且不占用大块内存）
 pub async fn upload_body(st: &AppState, serial: &str, dir: &str, name: &str, body: Body) -> Result<serde_json::Value, String> {
-    // 鸿蒙设备的路径由鸿蒙那边的实现校验
-    let harmony = crate::is_harmony(st, serial).await;
-    let dir = if harmony { dir.to_string() } else { check_path(dir, true)? };
+    let ios = crate::ios::matches(serial);
+    // 鸿蒙/iOS 设备的路径由对应后端校验
+    let harmony = !ios && crate::is_harmony(st, serial).await;
+    let dir = if ios {
+        crate::ios::files::check_path(dir, false)?
+    } else if harmony {
+        dir.to_string()
+    } else {
+        check_path(dir, true)?
+    };
     let name = if harmony { name.to_string() } else { check_name(name)? };
     let tmp = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&tmp).await;
@@ -314,6 +349,11 @@ pub async fn upload_body(st: &AppState, serial: &str, dir: &str, name: &str, bod
 
 /// 把本机的一个文件推到设备的 dir/name：先推到临时名再改名，避免留下半截文件。local 用完即删
 pub(crate) async fn push_local(st: &AppState, serial: &str, dir: &str, name: &str, harmony: bool, local: &PathBuf) -> Result<serde_json::Value, String> {
+    if crate::ios::matches(serial) {
+        let r = crate::ios::files::upload(st, serial, dir, name, local).await;
+        let _ = tokio::fs::remove_file(local).await;
+        return r.map(|path| json!({"ok": true, "path": path}));
+    }
     if harmony {
         let r = crate::harmony::files::upload(st, serial, dir, name, local).await;
         let _ = tokio::fs::remove_file(local).await;
@@ -353,8 +393,16 @@ pub struct TextReq {
 /// 保存编辑过的文本文件：先核对设备上的文件还是打开时的那个（修改时间、大小一致，且仍然存在），
 /// 不一致就不覆盖；允许把文件清空；写入仍走临时名 + 改名
 pub(crate) async fn save_text(st: &AppState, r: TextReq) -> Result<serde_json::Value, TextSaveError> {
-    let harmony = crate::is_harmony(st, &r.serial).await;
-    let path = if harmony { crate::harmony::files::check_path(&r.path, false) } else { check_path(&r.path, false) }.map_err(TextSaveError::Other)?;
+    let ios = crate::ios::matches(&r.serial);
+    let harmony = !ios && crate::is_harmony(st, &r.serial).await;
+    let path = if ios {
+        crate::ios::files::check_path(&r.path, false)
+    } else if harmony {
+        crate::harmony::files::check_path(&r.path, false)
+    } else {
+        check_path(&r.path, false)
+    }
+    .map_err(TextSaveError::Other)?;
     let (dir, name) = path.rsplit_once('/').map(|(d, n)| (d.to_string(), n.to_string())).unwrap_or_else(|| ("/sdcard".into(), path.clone()));
     let cur = list(st, ListReq { serial: r.serial.clone(), path: dir.clone() }).await.map_err(TextSaveError::Other)?;
     let now = cur["items"].as_array().and_then(|a| a.iter().find(|e| e["name"] == name));
@@ -433,7 +481,9 @@ pub fn check_save_dir(dir: &str, approved: &[String]) -> Result<PathBuf, String>
 
 /// 设备路径按设备类型校验（保存到电脑时用）：本机按实际类型，远程电脑上的设备按安卓规则（对端还会再校验一次）
 pub(crate) fn check_device_path(st: &AppState, serial: &str, path: &str, harmony: bool) -> Result<String, String> {
-    if harmony {
+    if crate::ios::matches(serial) {
+        crate::ios::files::check_path(path, false)
+    } else if harmony {
         crate::harmony::files::check_path(path, false)
     } else {
         let _ = (st, serial);
@@ -447,6 +497,19 @@ pub async fn upload(st: &AppState, serial: &str, dir: &str, name: &str, body: &[
 
 /// 安装设备上的 APK（直接读设备上的文件，不用先下载）。`job` 是鸿蒙设备安装时界面查询进度用的记录
 pub(crate) async fn install(st: &AppState, r: TwoReq, job: Option<crate::harmony::install::Job>) -> Result<serde_json::Value, String> {
+    if crate::ios::matches(&r.serial) {
+        let path = crate::ios::files::check_path(&r.path, false)?;
+        if !path.to_ascii_lowercase().ends_with(".ipa") {
+            return Err(tr!("iOS 设备只能安装 .ipa 文件", "Only .ipa files can be installed on iOS"));
+        }
+        let tmp_dir = st.cfg.data_dir.join("uploads");
+        let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+        let local = tmp_dir.join(format!("ipa-{:08x}.ipa", crate::util::random_scid()));
+        crate::ios::files::download(st, &r.serial, &path, &local).await?;
+        let res = crate::ios::apps::install_ipa(st, &r.serial, &local).await;
+        let _ = tokio::fs::remove_file(&local).await;
+        return res.map(|msg| json!({"ok": true, "msg": msg}));
+    }
     if crate::is_harmony(st, &r.serial).await {
         let name = r.path.rsplit('/').next().unwrap_or("").to_string();
         let msg = if crate::harmony::install::is_hap_name(&name) {
@@ -484,16 +547,25 @@ pub(crate) async fn install(st: &AppState, r: TwoReq, job: Option<crate::harmony
 /// 预览 / 缩略图：直接用 exec-out cat 读到内存（不写临时文件，比 pull 快），
 /// 图片按 size 缩放成 JPEG。文本最多读 512 KB，原图最多 40 MB。
 pub async fn preview(st: &AppState, serial: &str, path: &str, thumb: Option<u32>) -> Result<Response, String> {
-    // 鸿蒙设备的路径由鸿蒙那边的实现校验
-    let harmony = crate::is_harmony(st, serial).await;
-    let path = if harmony { path.to_string() } else { check_path(path, false)? };
+    let ios = crate::ios::matches(serial);
+    // 鸿蒙/iOS 设备的路径由对应后端校验
+    let harmony = !ios && crate::is_harmony(st, serial).await;
+    let path = if ios {
+        crate::ios::files::check_path(path, false)?
+    } else if harmony {
+        path.to_string()
+    } else {
+        check_path(path, false)?
+    };
     let lower = path.to_ascii_lowercase();
     let ext = lower.rsplit('.').next().unwrap_or("");
     let is_img = matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp");
     let limit: u64 = if is_img { 40 << 20 } else { 512 << 10 };
     // head -c 限制读取量；toybox 的 head 支持 -c
     let cmd = format!("head -c {limit} {}", sh_quote(&path));
-    let data = if harmony {
+    let data = if ios {
+        crate::ios::files::read(st, serial, &path, limit as usize).await?
+    } else if harmony {
         crate::harmony::files::read(st, serial, &path, limit, is_img).await?
     } else {
         adb::run_bytes(&st.cfg.adb, &["-s", serial, "exec-out", &cmd], Duration::from_secs(60)).await?
@@ -539,14 +611,23 @@ pub async fn preview(st: &AppState, serial: &str, path: &str, thumb: Option<u32>
 
 /// 下载：adb pull 到临时文件后以流的方式返回（大文件不占内存）
 pub async fn download(st: &AppState, serial: &str, path: &str) -> Result<Response, String> {
-    let harmony = crate::is_harmony(st, serial).await;
-    let path = if harmony { path.to_string() } else { check_path(path, false)? };
+    let ios = crate::ios::matches(serial);
+    let harmony = !ios && crate::is_harmony(st, serial).await;
+    let path = if ios {
+        crate::ios::files::check_path(path, false)?
+    } else if harmony {
+        path.to_string()
+    } else {
+        check_path(path, false)?
+    };
     let name = path.rsplit('/').next().unwrap_or("file").to_string();
     let tmp = st.cfg.data_dir.join("uploads");
     let _ = tokio::fs::create_dir_all(&tmp).await;
     let local = tmp.join(format!("dl-{:08x}.bin", crate::util::random_scid()));
     let local_s = local.to_string_lossy().into_owned();
-    if harmony {
+    if ios {
+        crate::ios::files::download(st, serial, &path, &local).await?;
+    } else if harmony {
         crate::harmony::files::download(st, serial, &path, &local).await?;
     } else {
         adb::run_timeout(&st.cfg.adb, &["-s", serial, "pull", &path, &local_s], Duration::from_secs(900))

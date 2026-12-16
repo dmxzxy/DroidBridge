@@ -91,6 +91,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key><string>DroidBridge captures USB-connected iPhone and iPad screens via macOS CoreMediaIO.</string>
   <key>NSLocalNetworkUsageDescription</key><string>DroidBridge connects to other computers on your local network to show their Android devices.</string>
 </dict>
 </plist>

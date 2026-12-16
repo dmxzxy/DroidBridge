@@ -568,7 +568,11 @@ pub async fn ensure(st: &Arc<AppState>, serial: &str) -> Arc<Store> {
         }
     };
     // 先选好调试工具（要等设备列表），再拿任务表的锁
-    let tool = Tool::for_device(st, serial).await;
+    let tool = if crate::ios::matches(serial) {
+        Tool::Ios(Some(st.clone()))
+    } else {
+        Tool::for_device(st, serial).await
+    };
     let mut tasks = st.logs.tasks.lock().unwrap();
     // 无线设备重连后 serial 会变（同一个 uid）：记录任务跟着换到新的 serial
     let stale = tasks.get(&key).is_some_and(|t| t.0 != serial);
@@ -588,7 +592,7 @@ pub async fn keeper(st: Arc<AppState>) {
     let _ = tokio::task::spawn_blocking(move || remove_stale(&dir)).await;
     loop {
         if let Ok(list) = crate::local_devices(&st).await {
-            let online: Vec<&adb::Device> = list.iter().filter(|d| d.state == "device" && d.kind != adb::DeviceKind::Ios).collect();
+            let online: Vec<&adb::Device> = list.iter().filter(|d| d.state == "device").collect();
             {
                 let stores = st.logs.stores.lock().unwrap();
                 st.logs.tasks.lock().unwrap().retain(|key, (serial, task)| {
@@ -627,16 +631,20 @@ fn remove_stale(root: &Path) {
     }
 }
 
-/// 读取设备日志和进程信息用的调试工具：安卓用 adb，鸿蒙用 hdc
+/// 读取设备日志和进程信息用的调试工具：安卓用 adb，鸿蒙用 hdc，iOS 用 syslog_relay
 #[derive(Clone)]
 enum Tool {
     Adb(PathBuf),
     Hdc(PathBuf),
+    Ios(Option<Arc<AppState>>),
 }
 
 impl Tool {
     /// 按设备类型选择；查不到设备类型时按安卓处理
     async fn for_device(st: &AppState, serial: &str) -> Self {
+        if crate::ios::matches(serial) {
+            return Self::Ios(None);
+        }
         match (crate::is_harmony(st, serial).await, crate::hdc::path()) {
             (true, Some(hdc)) => Self::Hdc(hdc),
             _ => Self::Adb(st.cfg.adb.clone()),
@@ -656,6 +664,7 @@ impl Tool {
                 c.args(["-t", serial, "shell", "hilog"]);
                 Some(c)
             }
+            Self::Ios(_) => None,
         }
     }
 
@@ -664,6 +673,7 @@ impl Tool {
         match self {
             Self::Adb(path) => adb::run(path, &["-s", serial, "shell", cmd]).await,
             Self::Hdc(path) => crate::hdc::shell(path, serial, cmd, Duration::from_secs(20)).await,
+            Self::Ios(_) => Err("shell is unavailable on iOS".into()),
         }
     }
 }
@@ -675,8 +685,31 @@ async fn record(tool: Tool, serial: String, store: Arc<Store>) {
     }
 }
 
-/// 跑一次设备的日志命令（logcat / hilog）直到它退出：有记录时从上次的时间接着读，否则读出设备上的整个缓冲区
+/// 跑一次设备的日志命令（logcat / hilog / iOS syslog_relay）直到它退出：有记录时从上次的时间接着读，否则读出设备上的整个缓冲区
 async fn record_once(tool: &Tool, serial: &str, store: &Store) {
+    if let Tool::Ios(Some(st)) = tool {
+        let mut got = 0usize;
+        let mut batch: Vec<String> = Vec::new();
+        let mut last_flush = Instant::now();
+        let _ = crate::ios::logs::stream_device(st.clone(), serial.to_string(), |line| {
+            if got == 0 {
+                batch.push(format!("--------- {} ---------", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
+                store.online.send_replace(true);
+            }
+            got += 1;
+            batch.push(line);
+            if batch.len() >= 120 || last_flush.elapsed() >= Duration::from_millis(150) {
+                store.append(std::mem::take(&mut batch));
+                last_flush = Instant::now();
+            }
+            true
+        })
+        .await;
+        if !batch.is_empty() {
+            store.append(batch);
+        }
+        return;
+    }
     let resume = store.tail();
     let mut variants: Vec<Vec<&str>> = vec![vec![]];
     if let Some((ts, _)) = &resume {

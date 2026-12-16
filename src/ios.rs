@@ -5,14 +5,21 @@ use crate::{
     control::Ctl,
     mirror::{self, Cmd, Mirror, Source, SourceCtx},
 };
+pub(crate) mod apps;
+mod cmio;
 mod core;
 mod ddi;
+pub(crate) mod files;
+mod input;
+pub(crate) mod logs;
 pub(crate) mod setup;
+pub(crate) mod wireless;
 use bytes::{BufMut, BytesMut};
 use futures_util::{StreamExt, stream};
 use idevice::{
     IdeviceService,
     lockdown::LockdownClient,
+    provider::UsbmuxdProvider,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice},
 };
 use serde_json::{Value, json};
@@ -49,10 +56,13 @@ fn parse_device(v: &Value) -> Option<Device> {
     let id = v["UniqueDeviceID"]
         .as_str()
         .or_else(|| v["Identifier"].as_str())?;
-    if !valid_id(id)
-        || v["ConnectionType"] != "USB"
-        || !matches!(v["DeviceClass"].as_str(), Some("iPhone" | "iPad"))
-    {
+    let conn = v["ConnectionType"].as_str()?;
+    let wireless = match conn {
+        "USB" => false,
+        "Network" => true,
+        _ => return None,
+    };
+    if !valid_id(id) || !matches!(v["DeviceClass"].as_str(), Some("iPhone" | "iPad")) {
         return None;
     }
     let version = v["ProductVersion"].as_str()?;
@@ -65,7 +75,7 @@ fn parse_device(v: &Value) -> Option<Device> {
         serial: serial.clone(),
         uid: serial,
         state: "device".into(),
-        wireless: false,
+        wireless,
         also: vec![],
         model: v["DeviceName"]
             .as_str()
@@ -160,11 +170,18 @@ fn address() -> UsbmuxdAddr {
     UsbmuxdAddr::from_env_var().unwrap_or_default()
 }
 
-// Query lockdown only for newly attached USB devices. The mux device id changes
+// Query lockdown only for newly attached USB/Network devices. The mux device id changes
 // across unplug/replug, even when both happen inside one polling interval.
 async fn describe(dev: UsbmuxdDevice, old: Option<Device>) -> Option<Device> {
+    let conn_str = match dev.connection_type {
+        Connection::Usb => "USB",
+        Connection::Network(_) => "Network",
+        Connection::Unknown(_) => return None,
+    };
+    let wireless = conn_str == "Network";
     if let Some(cached) = old
         && cached.transport_id == dev.device_id.to_string()
+        && cached.wireless == wireless
     {
         return Some(cached);
     }
@@ -174,11 +191,49 @@ async fn describe(dev: UsbmuxdDevice, old: Option<Device>) -> Option<Device> {
     let values = info.as_dictionary()?;
     let field = |name: &str| values.get(name).and_then(|v| v.as_string());
     let mut d = parse_device(
-        &json!({"Identifier":dev.udid,"ConnectionType":"USB","DeviceClass":field("DeviceClass"),
+        &json!({"Identifier":dev.udid,"ConnectionType":conn_str,"DeviceClass":field("DeviceClass"),
         "ProductVersion":field("ProductVersion"),"DeviceName":field("DeviceName"),"ProductType":field("ProductType")}),
     )?;
     d.transport_id = dev.device_id.to_string();
     Some(d)
+}
+
+async fn find_mux_device(udid: &str, preferred_id: Option<&str>) -> Result<UsbmuxdDevice> {
+    let mut mux = address().connect(1).await.map_err(err)?;
+    let list = mux.get_devices().await.map_err(err)?;
+    let mut matches: Vec<UsbmuxdDevice> = list
+        .into_iter()
+        .filter(|d| {
+            d.udid == udid
+                && matches!(d.connection_type, Connection::Usb | Connection::Network(_))
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(OFFLINE.into());
+    }
+    // Prefer exact transport_id if available, otherwise prefer USB over Network.
+    if let Some(tid) = preferred_id
+        && let Some(pos) = matches.iter().position(|d| d.device_id.to_string() == tid)
+    {
+        return Ok(matches.swap_remove(pos));
+    }
+    if let Some(pos) = matches
+        .iter()
+        .position(|d| d.connection_type == Connection::Usb)
+    {
+        return Ok(matches.swap_remove(pos));
+    }
+    Ok(matches.swap_remove(0))
+}
+
+pub(super) async fn provider_for(st: &AppState, serial: &str) -> Result<UsbmuxdProvider> {
+    let dev = st.mirrors.ios.find(serial)?;
+    let udid = serial
+        .strip_prefix("ios:")
+        .filter(|u| valid_id(u))
+        .ok_or(OFFLINE)?;
+    let mux_dev = find_mux_device(udid, Some(&dev.transport_id)).await?;
+    Ok(mux_dev.to_provider(address(), "DroidBridge"))
 }
 
 pub fn start(state: &Arc<AppState>) {
@@ -186,6 +241,7 @@ pub fn start(state: &Arc<AppState>) {
     if mode == "off" {
         return;
     }
+    cmio::init();
     let state = Arc::downgrade(state);
     tokio::spawn(async move {
         loop {
@@ -203,11 +259,10 @@ pub fn start(state: &Arc<AppState>) {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            let devices = stream::iter(
-                found
-                    .into_iter()
-                    .filter(|d| d.connection_type == Connection::Usb && valid_id(&d.udid)),
-            )
+            let raw_devices: Vec<Device> = stream::iter(found.into_iter().filter(|d| {
+                matches!(d.connection_type, Connection::Usb | Connection::Network(_))
+                    && valid_id(&d.udid)
+            }))
             .map(|dev| {
                 let cached = old.iter().find(|d| d.serial[4..] == dev.udid).cloned();
                 async move {
@@ -221,6 +276,7 @@ pub fn start(state: &Arc<AppState>) {
             .filter_map(|d| async move { d })
             .collect()
             .await;
+            let devices = wireless::merge_transports(raw_devices);
             let Some(st) = state.upgrade() else {
                 break;
             };
@@ -232,23 +288,34 @@ pub fn start(state: &Arc<AppState>) {
 }
 
 struct Bridge {
+    udid: String,
+    model: String,
+    major: u32,
+    wireless: bool,
     core: core::Core,
     input: AsyncMutex<()>,
     last_call: Mutex<Option<Instant>>,
 }
 impl Bridge {
     async fn launch(dev: &Device) -> Result<Self> {
-        let device_id = dev.transport_id.parse().map_err(err)?;
-        let provider = UsbmuxdDevice {
-            udid: dev.serial[4..].into(),
-            device_id,
-            connection_type: Connection::Usb,
-        }
-        .to_provider(address(), "DroidBridge");
+        let udid = dev.serial[4..].to_string();
+        let major = dev
+            .product
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(18);
+        let mux_dev = find_mux_device(&udid, Some(&dev.transport_id)).await?;
+        let wireless = matches!(mux_dev.connection_type, Connection::Network(_));
+        let provider = mux_dev.to_provider(address(), "DroidBridge");
         let core = core::Core::open(&provider)
             .await
             .map_err(core::setup_error)?;
         Ok(Self {
+            udid,
+            model: dev.model.clone(),
+            major,
+            wireless,
             core,
             input: AsyncMutex::new(()),
             last_call: Mutex::new(None),
@@ -289,19 +356,17 @@ impl Source for IosSource {
     fn validate(&self, c: &Ctl) -> Result<()> {
         match c {
             Ctl::Touch { w, h, action, .. } if *w > 0 && *h > 0 && *action <= 3 => Ok(()),
+            Ctl::Scroll { w, h, .. } if *w > 0 && *h > 0 => Ok(()),
             Ctl::Key {
-                code: 3 | 24 | 25 | 26 | 66 | 67,
+                code,
                 action: 0 | 1,
                 ..
-            } => Ok(()),
-            Ctl::Clipboard {
-                text, paste: true, ..
-            }
-            | Ctl::Text { text }
-                if text.len() <= 65536 =>
-            {
+            } if matches!(*code, 3 | 24 | 25 | 26) || input::android_key_to_hid(*code).is_some() => {
                 Ok(())
             }
+            Ctl::Clipboard { text, .. } | Ctl::Text { text } if text.len() <= 65536 => Ok(()),
+            Ctl::GetClipboard => Ok(()),
+            Ctl::Cmd { name } if matches!(name.as_str(), "rotate" | "reset_video") => Ok(()),
             _ => Err(tr!("iOS 暂不支持这项操作", "Unsupported iOS control")),
         }
     }
@@ -310,30 +375,195 @@ impl Source for IosSource {
     }
 }
 
-fn publish(m: &Mirror, origin: Instant, flag: u8, data: &[u8]) {
+fn publish_pts(m: &Mirror, pts_us: u64, flag: u8, data: &[u8]) {
     let mut frame = BytesMut::with_capacity(9 + data.len());
     frame.put_u8(flag);
-    frame.put_u64(origin.elapsed().as_micros() as u64);
+    frame.put_u64(pts_us);
     frame.extend_from_slice(data);
     m.publish_video(frame.freeze(), flag == 1, flag == 2);
 }
 
-async fn video(m: &Mirror, link: &Bridge, source: &mut core::Source, fps: u32) -> Result<()> {
-    let start = Instant::now();
-    let config = json!({"codec":source.codec()});
-    publish(m, start, 1, config.to_string().as_bytes());
-    if let core::Source::Display(media) = source {
-        let result = link.core.stream(m, media).await;
-        if result.is_ok() || !link.core.services().capture {
-            return result;
+fn publish(m: &Mirror, origin: Instant, flag: u8, data: &[u8]) {
+    publish_pts(m, origin.elapsed().as_micros() as u64, flag, data);
+}
+
+enum VideoSource {
+    Display(Box<core::Media>),
+    Cmio {
+        stream: cmio::Stream,
+        first: Option<cmio::Frame>,
+        codec: String,
+    },
+    Images(Box<core::Capture>),
+}
+impl VideoSource {
+    fn codec(&self) -> &str {
+        match self {
+            Self::Display(_) => "hev1.1.6.L93.B0",
+            Self::Cmio { codec, .. } => codec,
+            Self::Images(_) => "image",
         }
-        tracing::warn!("Display stream failed, switching to screenshots: {result:?}");
-        media.stop().await;
-        *source = core::Source::Images(Box::new(link.core.capture().await?));
-        m.publish_meta(metadata(m, source.codec()));
-        publish(m, start, 1, br#"{"codec":"image"}"#);
     }
-    let core::Source::Images(capture) = source else {
+    async fn stop(self) {
+        match self {
+            Self::Display(mut media) => media.stop().await,
+            Self::Cmio { stream, .. } => stream.stop().await,
+            Self::Images(_) => {}
+        }
+    }
+}
+
+async fn open_video(
+    link: &Bridge,
+    total_ios: usize,
+    opts: &crate::mirror::StreamOpts,
+) -> Result<VideoSource> {
+    let mode = std::env::var("DROIDBRIDGE_IOS_VIDEO").unwrap_or_else(|_| "auto".into());
+    let order = core::video_order(link.major, &mode, cmio::supported() && !link.wireless);
+    if order.is_empty() {
+        return Err(format!("Unsupported DROIDBRIDGE_IOS_VIDEO={mode} on this host"));
+    }
+    let mut last_err = String::from("No iOS video source available");
+    for kind in order {
+        match kind {
+            core::VideoKind::Display => {
+                if !link.core.services().display {
+                    last_err = "DDI service unavailable: com.apple.coredevice.displayservice".into();
+                    continue;
+                }
+                match link.core.display_media().await {
+                    Ok(media) => return Ok(VideoSource::Display(Box::new(media))),
+                    Err(e) => {
+                        tracing::warn!("iOS DisplayService unavailable: {e}");
+                        last_err = e;
+                    }
+                }
+            }
+            core::VideoKind::Cmio => {
+                match cmio::Stream::start(&link.udid, &link.model, total_ios, opts).await {
+                    Ok(mut stream) => {
+                        match timeout(Duration::from_secs(6), stream.recv()).await {
+                            Ok(Ok(frame)) => {
+                                let codec = frame.codec.clone();
+                                return Ok(VideoSource::Cmio {
+                                    stream,
+                                    first: Some(frame),
+                                    codec,
+                                });
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!("iOS CoreMediaIO failed before first frame: {e}");
+                                stream.stop().await;
+                                last_err = e;
+                            }
+                            Err(_) => {
+                                tracing::warn!("iOS CoreMediaIO timed out waiting for first frame");
+                                stream.stop().await;
+                                last_err = "macOS CoreMediaIO timed out waiting for first frame".into();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("iOS CoreMediaIO unavailable: {e}");
+                        last_err = e;
+                    }
+                }
+            }
+            core::VideoKind::Images => match link.core.capture().await {
+                Ok(capture) => return Ok(VideoSource::Images(Box::new(capture))),
+                Err(e) => last_err = e,
+            },
+        }
+    }
+    Err(last_err)
+}
+
+async fn pump_cmio(
+    m: &Mirror,
+    link: &Bridge,
+    stream: &mut cmio::Stream,
+    first: Option<cmio::Frame>,
+    initial_codec: &str,
+) -> Result<()> {
+    let mut reset = link.core.subscribe_reset();
+    let mut cur_codec = initial_codec.to_string();
+    let mut last_size = (0u32, 0u32);
+    let mut emit = |f: cmio::Frame| {
+        if f.codec != cur_codec {
+            cur_codec = f.codec.clone();
+            m.publish_meta(metadata(m, &cur_codec));
+            let cfg = json!({"codec": cur_codec});
+            publish_pts(m, f.pts_us, 1, cfg.to_string().as_bytes());
+        }
+        let sz = (f.width, f.height);
+        if sz != last_size && sz.0 > 0 && sz.1 > 0 {
+            m.publish_session(sz.0, sz.1);
+            last_size = sz;
+        }
+        publish_pts(m, f.pts_us, if f.key { 2 } else { 0 }, &f.data);
+    };
+    if let Some(frame) = first {
+        emit(frame);
+    }
+    loop {
+        tokio::select! {
+            ev = reset.changed() => {
+                if ev.is_err() { break; }
+                stream.request_keyframe();
+            }
+            frame = stream.recv() => {
+                emit(frame?);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn video(m: &Mirror, link: &Bridge, source: &mut Option<VideoSource>, fps: u32) -> Result<()> {
+    let start = Instant::now();
+    let codec = source
+        .as_ref()
+        .map(|s| s.codec().to_string())
+        .unwrap_or_else(|| "image".into());
+    let config = json!({"codec": codec});
+    publish(m, start, 1, config.to_string().as_bytes());
+    match source.as_mut() {
+        Some(VideoSource::Display(media)) => {
+            let result = link.core.stream(m, media).await;
+            if result.is_ok() || !link.core.services().capture {
+                return result;
+            }
+            tracing::warn!("Display stream failed, switching to screenshots: {result:?}");
+            if let Some(old) = source.take() {
+                old.stop().await;
+            }
+            *source = Some(VideoSource::Images(Box::new(link.core.capture().await?)));
+            m.publish_meta(metadata(m, "image"));
+            publish(m, start, 1, br#"{"codec":"image"}"#);
+        }
+        Some(VideoSource::Cmio {
+            stream,
+            first,
+            codec,
+        }) => {
+            let first = first.take();
+            let init_codec = codec.clone();
+            let result = pump_cmio(m, link, stream, first, &init_codec).await;
+            if result.is_ok() || !link.core.services().capture {
+                return result;
+            }
+            tracing::warn!("CoreMediaIO stream failed, switching to screenshots: {result:?}");
+            if let Some(old) = source.take() {
+                old.stop().await;
+            }
+            *source = Some(VideoSource::Images(Box::new(link.core.capture().await?)));
+            m.publish_meta(metadata(m, "image"));
+            publish(m, start, 1, br#"{"codec":"image"}"#);
+        }
+        Some(VideoSource::Images(_)) => {}
+        None => return Err("iOS video source closed".into()),
+    }
+    let Some(VideoSource::Images(capture)) = source.as_mut() else {
         unreachable!()
     };
     // One request in flight, shared by all viewers.
@@ -364,12 +594,44 @@ async fn controls(
                 link.core.reset();
                 Ok(())
             }
-            Cmd::Ctl(Ctl::Text { text } | Ctl::Clipboard { text, .. }) => {
-                link.core.text(&text).await
+            Cmd::Ctl(Ctl::Text { text }) => input::type_smart(&link.core, &text).await,
+            Cmd::Ctl(Ctl::Clipboard { text, paste, .. }) => {
+                if paste {
+                    link.core.text(&text).await
+                } else {
+                    let mut board: idevice::core_device::PasteboardServiceClient<
+                        Box<dyn idevice::ReadWrite>,
+                    > = link.core.service().await?;
+                    board
+                        .set_text(&text, idevice::core_device::GENERAL_PASTEBOARD)
+                        .await
+                        .map_err(err)
+                }
             }
+            Cmd::Ctl(Ctl::GetClipboard) => match input::get_clipboard(&link.core).await {
+                Ok(Some(text)) => {
+                    m.broadcast(&mirror::text(json!({"type":"clipboard","text":text})));
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            },
             Cmd::Ctl(Ctl::Key {
-                code, action: 0, ..
-            }) => link.core.key(code).await,
+                code,
+                action: 0,
+                meta,
+                ..
+            }) => input::send_key(&link.core, code, meta).await,
+            Cmd::Ctl(Ctl::Scroll { x, y, w, h, hs, vs }) => {
+                input::scroll(&link.core, x, y, w, h, hs, vs).await
+            }
+            Cmd::Ctl(Ctl::Cmd { name }) if name == "rotate" => {
+                input::rotate(&link.core, true).await.map(|_| ())
+            }
+            Cmd::Ctl(Ctl::Cmd { name }) if name == "reset_video" => {
+                link.core.reset();
+                Ok(())
+            }
             Cmd::Ctl(Ctl::Touch {
                 action,
                 id,
@@ -409,12 +671,15 @@ async fn run(ctx: SourceCtx) -> Result<()> {
         ctl,
     } = ctx;
     let init = async {
+        let total_ios = state.mirrors.ios.devices().len();
         let link = state.mirrors.ios.open(&mirror.serial).await?;
-        let source = link.core.source().await.map_err(core::setup_error)?;
+        let source = open_video(&link, total_ios, &opts)
+            .await
+            .map_err(core::setup_error)?;
         Ok::<_, String>((link, source))
     };
     let start = tokio::select! { _=&mut stop=>return Ok(()), v=init=>v };
-    let (link, mut source) = match start {
+    let (link, source) = match start {
         Ok(pair) => pair,
         Err(e) => {
             let _ = ready.send(Err(e.clone()));
@@ -423,15 +688,25 @@ async fn run(ctx: SourceCtx) -> Result<()> {
     };
     mirror.publish_meta(metadata(&mirror, source.codec()));
     let _ = ready.send(Ok(()));
+    let hid_gate = if matches!(source, VideoSource::Display(_)) {
+        None
+    } else {
+        input::ensure_hid_gate(&link.core).await
+    };
+    let mut source = Some(source);
     let result = tokio::select! {
         _=&mut stop=>Ok(()),
         _=mirror::agent_events(mirror.clone(), state)=>Ok(()),
         _=mirror::idle_ticker(mirror.clone())=>Ok(()),
+        _=input::watch_clipboard(&link.core, &mirror)=>Ok(()),
         result=controls(&mirror,&link,ctl)=>result,
         result=video(&mirror,&link,&mut source,opts.max_fps)=>result,
     };
-    if let core::Source::Display(media) = &mut source {
-        media.stop().await;
+    if let Some(gate) = hid_gate {
+        gate.stop().await;
+    }
+    if let Some(active) = source {
+        active.stop().await;
     }
     result
 }
@@ -453,6 +728,8 @@ mod tests {
         assert!(parse_device(&v).is_none());
         v["ProductVersion"] = json!("26.6");
         v["ConnectionType"] = json!("Network");
+        assert!(parse_device(&v).unwrap().wireless);
+        v["ConnectionType"] = json!("Unknown");
         assert!(parse_device(&v).is_none());
         v["ConnectionType"] = json!("USB");
         v["UniqueDeviceID"] = json!("../not-a-device");

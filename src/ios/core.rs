@@ -28,20 +28,50 @@ pub(super) fn setup_error(e: String) -> String {
 #[derive(Default, serde::Serialize, Debug)]
 pub(super) struct Services {
     pub display: bool,
+    pub cmio: bool,
     pub capture: bool,
     pub hid: bool,
     pub buttons: bool,
     pub pasteboard: bool,
 }
-pub(super) enum Source {
-    Display(Box<Media>),
-    Images(Box<Capture>),
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VideoKind {
+    Display,
+    Cmio,
+    Images,
 }
-impl Source {
-    pub fn codec(&self) -> &'static str {
-        match self {
-            Self::Display(_) => "hev1.1.6.L93.B0",
-            Self::Images(_) => "image",
+
+/// Choose the video source priority order for an iOS device.
+/// - iOS 27+: native DisplayService HEVC first, then macOS CoreMediaIO, then ScreenCaptureService.
+/// - iOS 18..26: macOS CoreMediaIO 60fps H.264 first (avoids DisplayService rejection on iOS 26),
+///   then DisplayService if offered, then ScreenCaptureService.
+pub(super) fn video_order(major: u32, mode: &str, cmio_supported: bool) -> Vec<VideoKind> {
+    match mode {
+        "display" => vec![VideoKind::Display],
+        "cmio" => {
+            if cmio_supported {
+                vec![VideoKind::Cmio]
+            } else {
+                vec![]
+            }
+        }
+        "images" => vec![VideoKind::Images],
+        _ => {
+            let mut order = Vec::with_capacity(3);
+            if major >= 27 {
+                order.push(VideoKind::Display);
+                if cmio_supported {
+                    order.push(VideoKind::Cmio);
+                }
+            } else {
+                if cmio_supported {
+                    order.push(VideoKind::Cmio);
+                }
+                order.push(VideoKind::Display);
+            }
+            order.push(VideoKind::Images);
+            order
         }
     }
 }
@@ -130,7 +160,7 @@ pub(super) struct Core {
     adapter: AdapterHandle,
     pub(super) handshake: RsdHandshake,
     touch: OnceCell<Mutex<Hid>>,
-    buttons: Mutex<Option<cd::IndigoHidClient<Wire>>>,
+    pub(super) buttons: Mutex<Option<cd::IndigoHidClient<Wire>>>,
     reset: watch::Sender<()>,
 }
 
@@ -171,6 +201,7 @@ impl Core {
     pub fn services(&self) -> Services {
         Services {
             display: self.has::<dsp::DisplayServiceClient<Wire>>(),
+            cmio: false,
             capture: self.has::<Screen>(),
             hid: self.has::<Hid>(),
             buttons: self.has::<cd::IndigoHidClient<Wire>>(),
@@ -191,23 +222,16 @@ impl Core {
         .await
         .map_err(err)?
     }
-    pub async fn source(&self) -> Result<Source> {
-        let services = self.services();
-        if services.display {
-            let media = timeout(
-                Duration::from_secs(10),
-                Media::start(&self.adapter, &self.handshake),
-            )
-            .await
-            .map_err(err)
-            .and_then(|r| r);
-            match media {
-                Ok(media) => return Ok(Source::Display(Box::new(media))),
-                Err(e) if services.capture => tracing::warn!("DisplayService unavailable: {e}"),
-                Err(e) => return Err(e),
-            }
+    pub async fn display_media(&self) -> Result<Media> {
+        if !self.has::<dsp::DisplayServiceClient<Wire>>() {
+            return Err("DDI service unavailable: com.apple.coredevice.displayservice".into());
         }
-        self.capture().await.map(Box::new).map(Source::Images)
+        timeout(
+            Duration::from_secs(10),
+            Media::start(&self.adapter, &self.handshake),
+        )
+        .await
+        .map_err(err)?
     }
     pub async fn capture(&self) -> Result<Capture> {
         Ok(Capture {
@@ -217,6 +241,9 @@ impl Core {
     }
     pub fn reset(&self) {
         self.reset.send_replace(());
+    }
+    pub fn subscribe_reset(&self) -> watch::Receiver<()> {
+        self.reset.subscribe()
     }
     pub async fn stream(&self, m: &crate::mirror::Mirror, media: &mut Media) -> Result<()> {
         media.pump(m, self.reset.subscribe()).await
@@ -258,7 +285,7 @@ impl Core {
             .map_err(err)
     }
 
-    async fn keyboard(&self, codes: &[u16]) -> Result<()> {
+    pub(super) async fn keyboard_usages(&self, codes: &[u16]) -> Result<()> {
         let usages = codes
             .iter()
             .map(|&code| cd::KeyboardUsage::new(code))
@@ -282,7 +309,7 @@ impl Core {
             .set_text(s, cd::GENERAL_PASTEBOARD)
             .await
             .map_err(err)?;
-        self.keyboard(&[227, 25]).await
+        self.keyboard_usages(&[227, 25]).await
     }
     pub async fn key(&self, key: u32) -> Result<()> {
         let (page, code) = match key {
@@ -290,8 +317,8 @@ impl Core {
             24 => (12, 233),
             25 => (12, 234),
             26 => (1, 129),
-            66 => return self.keyboard(&[40]).await,
-            67 => return self.keyboard(&[42]).await,
+            66 => return self.keyboard_usages(&[40]).await,
+            67 => return self.keyboard_usages(&[42]).await,
             _ => return Err("Unsupported iOS key".into()),
         };
         let mut buttons = self.buttons.lock().await;
@@ -317,9 +344,9 @@ fn units((x, y): Point) -> (u16, u16) {
 
 pub(super) struct Media {
     display: dsp::DisplayServiceClient<Wire>,
-    video: UdpSocketHandle,
-    audio: UdpSocketHandle,
-    ssrc: u32,
+    pub(super) video: UdpSocketHandle,
+    pub(super) audio: UdpSocketHandle,
+    pub(super) ssrc: u32,
 }
 impl Media {
     pub async fn stop(&mut self) {
@@ -387,12 +414,14 @@ impl Media {
         mut reset: watch::Receiver<()>,
     ) -> Result<()> {
         let mut frames = Frames::default();
+        let mut rtcp = RtcpState::new();
         let mut source = None;
         let mut need_key = true;
-        let mut last_pli = None::<Instant>;
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut last_key_req = None::<Instant>;
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_video = Instant::now();
+        let mut last_liveness = Instant::now();
         loop {
             tokio::select! {
                 event=reset.changed()=> {
@@ -402,18 +431,46 @@ impl Media {
                 // Audio is required for negotiation. Drain it without retaining or forwarding it.
                 packet=self.audio.recv()=> {packet.map_err(err)?;}
                 _=tick.tick()=>{
-                    if last_video.elapsed()>Duration::from_secs(20) {return Err("CoreDevice video timeout".into());}
-                    if let Some((port,_))=source {
-                        self.video.send_to(port,dsp::build_liveness(self.ssrc,"DroidBridge",&[])).await.map_err(err)?;
+                    if let Some((port, id)) = source {
+                        // AVConference relies on ~50ms RCTL feedback to keep frame rate & references synced.
+                        let (clock_ms, frame_cnt, rel_seq) = rtcp.rctl_metrics();
+                        self.video
+                            .send_to(port, dsp::build_rctl(self.ssrc, clock_ms, frame_cnt, rel_seq))
+                            .await
+                            .map_err(err)?;
+                        if last_liveness.elapsed() >= Duration::from_millis(500) {
+                            last_liveness = Instant::now();
+                            if last_video.elapsed() > Duration::from_secs(20) {
+                                return Err("CoreDevice video timeout".into());
+                            }
+                            let blocks = rtcp.report_blocks(id);
+                            self.video
+                                .send_to(port, dsp::build_liveness(self.ssrc, "DroidBridge", &blocks))
+                                .await
+                                .map_err(err)?;
+                        }
+                    } else if last_video.elapsed() > Duration::from_secs(20) {
+                        return Err("CoreDevice video timeout".into());
                     }
                 }
                 packet=self.video.recv()=>{
                     let dg=packet.map_err(err)?;
-                    if dsp::is_rtcp(&dg.data){continue;}
+                    if dsp::is_rtcp(&dg.data) {
+                        if let Some(sr) = dsp::SenderReport::parse_first(&dg.data) {
+                            rtcp.on_sender_report(sr);
+                        }
+                        continue;
+                    }
                     let Some(pkt)=dsp::RtpPacket::parse(&dg.data) else{continue};
                     if pkt.version!=2 || pkt.payload_type!=100 {continue;}
                     source=Some((dg.source_port,pkt.ssrc));
+                    rtcp.on_rtp(pkt.sequence_number);
                     if let Some((frame,key))=frames.push(&pkt)? {
+                        rtcp.on_frame();
+                        self.video
+                            .send_to(dg.source_port, dsp::build_frame_ack(self.ssrc, pkt.timestamp))
+                            .await
+                            .map_err(err)?;
                         if key {need_key=false;}
                         if !need_key {last_video=Instant::now();mirror.publish_video(frame,false,key); }
                     }
@@ -421,16 +478,95 @@ impl Media {
             }
             if need_key
                 && let Some((port, id)) = source
-                && last_pli.is_none_or(|t| t.elapsed() > Duration::from_millis(800))
+                && last_key_req.is_none_or(|t| t.elapsed() > Duration::from_millis(800))
             {
+                let blocks = rtcp.report_blocks(id);
+                let fir_seq = rtcp.next_fir();
                 self.video
-                    .send_to(port, dsp::build_pli(self.ssrc, id))
+                    .send_to(
+                        port,
+                        dsp::build_keyframe_request(self.ssrc, "DroidBridge", id, &blocks, fir_seq),
+                    )
                     .await
                     .map_err(err)?;
-                last_pli = Some(Instant::now());
+                last_key_req = Some(Instant::now());
             }
         }
         Ok(())
+    }
+}
+
+struct RtcpState {
+    started: Instant,
+    base_seq: Option<u16>,
+    cycles: u32,
+    max_seq: u16,
+    frames: u16,
+    fir_seq: u8,
+    last_sr: Option<(dsp::SenderReport, Instant)>,
+}
+impl RtcpState {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            base_seq: None,
+            cycles: 0,
+            max_seq: 0,
+            frames: 0,
+            fir_seq: 0,
+            last_sr: None,
+        }
+    }
+    fn on_sender_report(&mut self, sr: dsp::SenderReport) {
+        self.last_sr = Some((sr, Instant::now()));
+    }
+    fn on_rtp(&mut self, seq: u16) {
+        match self.base_seq {
+            None => {
+                self.base_seq = Some(seq);
+                self.max_seq = seq;
+            }
+            Some(_) => {
+                let delta = seq.wrapping_sub(self.max_seq);
+                if delta > 0 && delta < 0x8000 {
+                    if seq < self.max_seq {
+                        self.cycles = self.cycles.wrapping_add(1 << 16);
+                    }
+                    self.max_seq = seq;
+                }
+            }
+        }
+    }
+    fn on_frame(&mut self) {
+        self.frames = self.frames.wrapping_add(1);
+    }
+    fn next_fir(&mut self) -> u8 {
+        self.fir_seq = self.fir_seq.wrapping_add(1);
+        self.fir_seq
+    }
+    fn rctl_metrics(&self) -> (u16, u16, u16) {
+        let clock_ms = (self.started.elapsed().as_millis() & 0xffff) as u16;
+        let rel_seq = self
+            .base_seq
+            .map(|b| self.max_seq.wrapping_sub(b))
+            .unwrap_or(0);
+        (clock_ms, self.frames, rel_seq)
+    }
+    fn report_blocks(&self, media_ssrc: u32) -> [dsp::ReportBlock; 1] {
+        let (lsr, dlsr) = self
+            .last_sr
+            .map(|(sr, at)| {
+                let dlsr = (at.elapsed().as_secs_f64() * 65536.0).min(u32::MAX as f64) as u32;
+                (sr.ntp_middle, dlsr)
+            })
+            .unwrap_or((0, 0));
+        [dsp::ReportBlock {
+            source_ssrc: media_ssrc,
+            highest_seq: self.cycles | self.max_seq as u32,
+            lsr,
+            dlsr,
+            ..Default::default()
+        }]
     }
 }
 
@@ -557,5 +693,45 @@ mod tests {
         assert_eq!(u64::from_be_bytes(delta[1..9].try_into().unwrap()), 20000);
         let (repeated, _) = packet(2700, true, 19).unwrap();
         assert!(repeated[9..].windows(4).any(|p| p == [0, 0, 1, 64]));
+    }
+
+    #[test]
+    fn video_order_prefers_cmio_on_ios_26_and_display_on_ios_27() {
+        assert_eq!(
+            video_order(26, "auto", true),
+            vec![VideoKind::Cmio, VideoKind::Display, VideoKind::Images]
+        );
+        assert_eq!(
+            video_order(27, "auto", true),
+            vec![VideoKind::Display, VideoKind::Cmio, VideoKind::Images]
+        );
+        assert_eq!(
+            video_order(26, "auto", false),
+            vec![VideoKind::Display, VideoKind::Images]
+        );
+        assert_eq!(video_order(26, "images", true), vec![VideoKind::Images]);
+        assert_eq!(video_order(26, "cmio", false), Vec::<VideoKind>::new());
+    }
+
+    #[test]
+    fn rtcp_state_tracks_wrap_and_sender_report() {
+        let mut rtcp = RtcpState::new();
+        rtcp.on_rtp(65534);
+        rtcp.on_rtp(65535);
+        rtcp.on_rtp(2);
+        rtcp.on_rtp(1); // out of order, must not regress max_seq
+        rtcp.on_frame();
+        rtcp.on_sender_report(dsp::SenderReport {
+            ssrc: 0x1234,
+            ntp_middle: 0xabcd_ef01,
+        });
+        let (_, frames, rel_seq) = rtcp.rctl_metrics();
+        assert_eq!(frames, 1);
+        assert_eq!(rel_seq, 4);
+        let blocks = rtcp.report_blocks(0x1234);
+        assert_eq!(blocks[0].highest_seq, (1 << 16) | 2);
+        assert_eq!(blocks[0].lsr, 0xabcd_ef01);
+        assert_eq!(rtcp.next_fir(), 1);
+        assert_eq!(rtcp.next_fir(), 2);
     }
 }

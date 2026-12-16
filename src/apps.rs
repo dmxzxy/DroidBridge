@@ -82,6 +82,9 @@ async fn versions(adb_path: &std::path::Path, s: &str) -> HashMap<String, String
 }
 
 pub async fn list(st: &AppState, r: ListReq) -> Result<serde_json::Value, String> {
+    if crate::ios::matches(&r.serial) {
+        return crate::ios::apps::list(st, &r.serial).await;
+    }
     if crate::is_harmony(st, &r.serial).await {
         return list_harmony(&r.serial).await;
     }
@@ -127,6 +130,9 @@ fn first_line(s: &str) -> String {
 
 pub async fn action(st: &AppState, r: ActionReq) -> Result<serde_json::Value, String> {
     let (s, pkg) = (r.serial.as_str(), r.pkg.trim());
+    if crate::ios::matches(s) {
+        return crate::ios::apps::action(st, s, pkg, &r.action).await;
+    }
     if !valid_pkg(pkg) || pkg.contains(':') {
         return Err(tr!("包名格式不正确", "Invalid package name"));
     }
