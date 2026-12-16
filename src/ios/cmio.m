@@ -50,16 +50,59 @@ static NSString *db_norm_udid(NSString *raw) {
     return out;
 }
 
-void db_cmio_init(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+static OSStatus g_cmio_allow_status = -1;
+static AVCaptureDeviceDiscoverySession *g_cmio_discovery = nil;
+static NSThread *g_cmio_thread = nil;
+
+static NSArray<AVCaptureDeviceType> *db_external_device_types(void) {
+    NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray array];
+    if (@available(macOS 14.0, *)) {
+        [types addObject:AVCaptureDeviceTypeExternal];
+    } else {
+        [types addObject:AVCaptureDeviceTypeExternalUnknown];
+    }
+    return types;
+}
+
+static const char *db_auth_name(AVAuthorizationStatus s) {
+    switch (s) {
+        case AVAuthorizationStatusAuthorized: return "authorized";
+        case AVAuthorizationStatusNotDetermined: return "notDetermined";
+        case AVAuthorizationStatusDenied: return "denied";
+        case AVAuthorizationStatusRestricted: return "restricted";
+    }
+    return "unknown";
+}
+
+static uint32_t db_cmio_raw_device_count(void) {
+    CMIOObjectPropertyAddress prop = {
+        kCMIOHardwarePropertyDevices,
+        kCMIOObjectPropertyScopeGlobal,
+        0
+    };
+    UInt32 dataSize = 0;
+    OSStatus st = CMIOObjectGetPropertyDataSize(kCMIOObjectSystemObject, &prop, 0, NULL, &dataSize);
+    if (st != noErr) return 0;
+    return dataSize / (UInt32)sizeof(CMIOObjectID);
+}
+
+@interface DbCmioRunLoopHost : NSObject
+- (void)runLoopMain:(id)readySem;
+@end
+
+@implementation DbCmioRunLoopHost
+- (void)runLoopMain:(id)readySem {
+    @autoreleasepool {
+        NSRunLoop *rl = [NSRunLoop currentRunLoop];
+        [rl addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode];
+
         CMIOObjectPropertyAddress prop = {
             kCMIOHardwarePropertyAllowScreenCaptureDevices,
             kCMIOObjectPropertyScopeGlobal,
             0
         };
         UInt32 allow = 1;
-        CMIOObjectSetPropertyData(
+        g_cmio_allow_status = CMIOObjectSetPropertyData(
             kCMIOObjectSystemObject,
             &prop,
             0,
@@ -67,30 +110,68 @@ void db_cmio_init(void) {
             sizeof(allow),
             &allow
         );
+        // Keep a live discovery session attached to this running RunLoop so
+        // CoreMediaIO's iOSScreenCaptureAssistant receives async device arrivals
+        // even in headless CLI / launchd processes without NSApplicationMain.
+        g_cmio_discovery =
+            [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:db_external_device_types()
+                                                                   mediaType:nil
+                                                                    position:AVCaptureDevicePositionUnspecified];
+        if (readySem) {
+            dispatch_semaphore_signal((dispatch_semaphore_t)readySem);
+        }
+        while (YES) {
+            @autoreleasepool {
+                [rl runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:1.0]];
+            }
+        }
+    }
+}
+@end
+
+void db_cmio_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        DbCmioRunLoopHost *host = [[DbCmioRunLoopHost alloc] init];
+        g_cmio_thread = [[NSThread alloc] initWithTarget:host selector:@selector(runLoopMain:) object:ready];
+        g_cmio_thread.name = @"droidbridge.cmio.runloop";
+        [g_cmio_thread start];
+        dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
     });
 }
 
-static NSArray<AVCaptureDevice *> *db_ios_capture_devices(void) {
-    NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray array];
-    if (@available(macOS 14.0, *)) {
-        [types addObject:AVCaptureDeviceTypeExternal];
-    } else {
-        [types addObject:AVCaptureDeviceTypeExternalUnknown];
-    }
-    AVCaptureDeviceDiscoverySession *disc =
-        [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
-                                                               mediaType:AVMediaTypeMuxed
+static NSArray<AVCaptureDevice *> *db_all_external_devices(void) {
+    NSMutableArray<AVCaptureDevice *> *all = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSArray<AVCaptureDevice *> *fromGlobal = g_cmio_discovery ? g_cmio_discovery.devices : @[];
+    AVCaptureDeviceDiscoverySession *fresh =
+        [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:db_external_device_types()
+                                                               mediaType:nil
                                                                 position:AVCaptureDevicePositionUnspecified];
-    NSMutableArray<AVCaptureDevice *> *found = [NSMutableArray array];
-    for (AVCaptureDevice *dev in disc.devices) {
-        if (!dev.isConnected) continue;
-        NSString *model = dev.modelID ?: @"";
-        if ([model rangeOfString:@"iOS" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [model rangeOfString:@"iPad" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            [found addObject:dev];
+    for (NSArray<AVCaptureDevice *> *list in @[fromGlobal, fresh.devices ?: @[]]) {
+        for (AVCaptureDevice *dev in list) {
+            if (!dev.isConnected) continue;
+            NSString *uid = dev.uniqueID ?: @"";
+            if ([seen containsObject:uid]) continue;
+            [seen addObject:uid];
+            [all addObject:dev];
         }
     }
-    return found;
+    return all;
+}
+
+static BOOL db_is_ios_capture_device(AVCaptureDevice *dev) {
+    if (!dev || !dev.isConnected) return NO;
+    BOOL hasVideoOrMuxed = [dev hasMediaType:AVMediaTypeMuxed] || [dev hasMediaType:AVMediaTypeVideo];
+    if (!hasVideoOrMuxed) return NO;
+    NSString *model = dev.modelID ?: @"";
+    if ([model rangeOfString:@"iOS" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [model rangeOfString:@"iPad" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [model rangeOfString:@"iPhone" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return YES;
+    }
+    return [dev hasMediaType:AVMediaTypeMuxed];
 }
 
 static AVCaptureDevice *db_find_device(
@@ -99,27 +180,51 @@ static AVCaptureDevice *db_find_device(
     int totalUsbIos,
     NSString **reasonOut
 ) {
-    NSArray<AVCaptureDevice *> *devices = db_ios_capture_devices();
-    if (devices.count == 0) {
-        if (reasonOut) *reasonOut = @"No macOS CoreMediaIO iOS capture device found";
-        return nil;
-    }
+    NSArray<AVCaptureDevice *> *all = db_all_external_devices();
     NSString *want = db_norm_udid(udid);
     if (want.length > 0) {
-        for (AVCaptureDevice *dev in devices) {
-            if ([db_norm_udid(dev.uniqueID) isEqualToString:want]) {
+        for (AVCaptureDevice *dev in all) {
+            if (([dev hasMediaType:AVMediaTypeMuxed] || [dev hasMediaType:AVMediaTypeVideo]) &&
+                [db_norm_udid(dev.uniqueID) isEqualToString:want]) {
                 return dev;
             }
         }
     }
+    NSMutableArray<AVCaptureDevice *> *iosDevices = [NSMutableArray array];
+    for (AVCaptureDevice *dev in all) {
+        if (db_is_ios_capture_device(dev)) {
+            [iosDevices addObject:dev];
+        }
+    }
+    if (iosDevices.count == 0) {
+        if (reasonOut) {
+            NSMutableArray<NSString *> *desc = [NSMutableArray array];
+            for (AVCaptureDevice *d in all) {
+                [desc addObject:[NSString stringWithFormat:@"%@(%@,%@,mux=%d)",
+                    d.localizedName ?: @"?",
+                    d.modelID ?: @"?",
+                    d.uniqueID ?: @"?",
+                    [d hasMediaType:AVMediaTypeMuxed] ? 1 : 0]];
+            }
+            AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            *reasonOut = [NSString stringWithFormat:
+                @"No macOS CoreMediaIO iOS capture device found (cmio_allow=%d, auth=%s, raw_cmio=%u, external=%lu: [%@])",
+                (int)g_cmio_allow_status,
+                db_auth_name(auth),
+                (unsigned)db_cmio_raw_device_count(),
+                (unsigned long)all.count,
+                [desc componentsJoinedByString:@"; "]];
+        }
+        return nil;
+    }
     // macOS 27+ may expose an opaque UUID instead of the USB UDID.
     // Only bind unambiguously when exactly one USB iOS device and one CMIO device exist.
-    if (totalUsbIos == 1 && devices.count == 1) {
-        return devices.firstObject;
+    if (totalUsbIos == 1 && iosDevices.count == 1) {
+        return iosDevices.firstObject;
     }
     if (deviceName.length > 0) {
         AVCaptureDevice *matched = nil;
-        for (AVCaptureDevice *dev in devices) {
+        for (AVCaptureDevice *dev in iosDevices) {
             if ([dev.localizedName isEqualToString:deviceName]) {
                 if (matched != nil) {
                     matched = nil;
@@ -135,7 +240,7 @@ static AVCaptureDevice *db_find_device(
     if (reasonOut) {
         *reasonOut = [NSString stringWithFormat:
             @"Ambiguous macOS CoreMediaIO iOS capture devices (%lu visible)",
-            (unsigned long)devices.count];
+            (unsigned long)iosDevices.count];
     }
     return nil;
 }
@@ -161,7 +266,13 @@ int db_cmio_probe(
         NSString *u = udid ? [NSString stringWithUTF8String:udid] : @"";
         NSString *n = device_name ? [NSString stringWithUTF8String:device_name] : @"";
         NSString *reason = nil;
-        AVCaptureDevice *dev = db_find_device(u, n, total_usb_ios, &reason);
+        AVCaptureDevice *dev = nil;
+        // Pump briefly on first probe so async CMIO DAL registration can settle.
+        for (int attempt = 0; attempt < 6; attempt++) {
+            dev = db_find_device(u, n, total_usb_ios, &reason);
+            if (dev) break;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.12, false);
+        }
         if (!dev) {
             db_write_err(err_buf, err_len, reason ? reason.UTF8String : "iOS capture device not found");
             return 0;
@@ -596,7 +707,7 @@ void *db_cmio_start(
         for (int attempt = 0; attempt < 15; attempt++) {
             device = db_find_device(u, n, total_usb_ios, &reason);
             if (device) break;
-            [NSThread sleepForTimeInterval:0.15];
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.15, false);
         }
         if (!device) {
             db_write_err(err_buf, err_len, reason ? reason.UTF8String : "iOS capture device not found");

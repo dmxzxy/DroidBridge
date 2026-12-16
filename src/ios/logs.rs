@@ -6,7 +6,8 @@ use crate::AppState;
 use idevice::{
     IdeviceError, IdeviceService, provider::UsbmuxdProvider, syslog_relay::SyslogRelayClient,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -223,6 +224,109 @@ async fn connect(provider: &UsbmuxdProvider) -> Result<(SyslogRelayClient, Optio
     Ok((client, Some(core)))
 }
 
+static FOREGROUND: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn fg_cache() -> &'static Mutex<HashMap<String, String>> {
+    FOREGROUND.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_bundle_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
+}
+
+fn looks_like_bundle(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 5 || bytes.len() > 255 || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut parts = 0usize;
+    for part in s.split('.') {
+        if part.is_empty() || !part.bytes().all(is_bundle_char) {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 3 && !s.eq_ignore_ascii_case("com.apple.springboard")
+}
+
+fn extract_bundle_after(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && is_bundle_char(bytes[i]) {
+                i += 1;
+            }
+            let cand = &s[start..i];
+            let cand = cand.strip_suffix("-default").unwrap_or(cand);
+            if looks_like_bundle(cand) {
+                return Some(cand.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Detect foreground app transitions from SpringBoard / FrontBoard / runningboardd syslog lines.
+fn extract_foreground_bundle(tag: &str, body: &str) -> Option<String> {
+    let t = tag.to_ascii_lowercase();
+    if !(t.contains("springboard") || t.contains("frontboard") || t.contains("runningboard")) {
+        return None;
+    }
+    let low = body.to_ascii_lowercase();
+    for marker in ["sceneid:", "application<"] {
+        if let Some(pos) = low.find(marker) {
+            let rest = &body[pos + marker.len()..];
+            if let Some(pkg) = extract_bundle_after(rest) {
+                if low.contains("foreground")
+                    || low.contains("frontmost")
+                    || low.contains("focused")
+                    || low.contains("activating")
+                    || low.contains("became active")
+                    || marker == "sceneid:"
+                {
+                    return Some(pkg);
+                }
+            }
+        }
+    }
+    for kw in ["frontmost", "foreground"] {
+        if let Some(pos) = low.find(kw) {
+            if let Some(pkg) = extract_bundle_after(&body[pos + kw.len()..]) {
+                return Some(pkg);
+            }
+        }
+    }
+    None
+}
+
+fn record_foreground_from_formatted(serial: &str, line: &str) {
+    let Some((_, rest)) = line.split_once(": ") else {
+        return;
+    };
+    let head = &line[..line.len() - rest.len() - 2];
+    let tag = head.split_whitespace().last().unwrap_or("");
+    if let Some(pkg) = extract_foreground_bundle(tag, rest) {
+        fg_cache().lock().unwrap().insert(serial.to_string(), pkg);
+    }
+}
+
+/// Current foreground bundle ID for an iOS device (syslog transitions first, then running user app).
+pub(crate) async fn foreground(st: &AppState, serial: &str) -> Option<String> {
+    if let Some(cached) = fg_cache().lock().unwrap().get(serial).cloned() {
+        return Some(cached);
+    }
+    super::apps::running_user_bundle(st, serial).await
+}
+
+/// Running PIDs for an iOS bundle ID (used by Logcat app filtering).
+pub(crate) async fn pidof(st: &AppState, serial: &str, pkg: &str) -> Vec<u32> {
+    super::apps::pids_for_bundle(st, serial, pkg).await
+}
+
 /// Stream live system logs from an iOS device until `on_line` returns `false`,
 /// the stream ends, or a transport error occurs.
 pub(crate) async fn stream_device(
@@ -238,6 +342,7 @@ pub(crate) async fn stream_device(
         match client.next().await {
             Ok(raw) => {
                 for line in format_syslog_lines(&raw, &mut last) {
+                    record_foreground_from_formatted(&serial, &line);
                     if !on_line(line) {
                         return Ok(());
                     }
@@ -443,5 +548,41 @@ mod tests {
         let lines = format_syslog_line("Nov  5 12:34:56.987654 iPhone SpringBoard[54] <Info>: hi");
         let (ts, ..) = parse_threadtime(&lines[0]).expect("valid threadtime");
         assert_eq!(ts, "11-05 12:34:56.987");
+    }
+
+    #[test]
+    fn extracts_foreground_bundle_from_springboard_and_runningboard() {
+        assert_eq!(
+            extract_foreground_bundle(
+                "SpringBoard",
+                "Frontmost application changed to com.example.demo"
+            )
+            .as_deref(),
+            Some("com.example.demo")
+        );
+        assert_eq!(
+            extract_foreground_bundle(
+                "runningboardd",
+                "Acquiring assertion for application<com.tencent.xin> foreground state"
+            )
+            .as_deref(),
+            Some("com.tencent.xin")
+        );
+        assert_eq!(
+            extract_foreground_bundle(
+                "FrontBoard",
+                "Updating sceneID:com.apple.mobilesafari-default"
+            )
+            .as_deref(),
+            Some("com.apple.mobilesafari")
+        );
+        assert_eq!(
+            extract_foreground_bundle("SpringBoard", "Frontmost: com.apple.springboard"),
+            None
+        );
+        assert_eq!(
+            extract_foreground_bundle("SomeOtherApp", "foreground com.example.demo"),
+            None
+        );
     }
 }

@@ -487,11 +487,8 @@ pub async fn probe(args: Vec<String>) -> Result<()> {
     names.sort();
     println!("RSD ({}): {names:?}", names.len());
     if core.services().hid {
-        match core.hid().await {
-            Ok(mut hid) => println!(
-                "HID surfaces without DisplayService: {:?}",
-                hid.list_connected_services().await.map(|v| v.len())
-            ),
+        match core.list_hid_surfaces().await {
+            Ok(count) => println!("HID surfaces without DisplayService: Ok({count})"),
             Err(e) => println!("HID: {e}"),
         }
     }

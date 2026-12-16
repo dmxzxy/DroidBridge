@@ -158,33 +158,55 @@ pub(super) async fn type_smart(core: &Core, text: &str) -> Result<()> {
         keys.push((shift, cd::KeyboardUsage::new(code).map_err(err)?));
     }
 
-    let mut hid = core.hid().await?;
-    let mut kb = hid.create_main_keyboard().await.map_err(err)?;
-    let mut result = Ok(());
-    for (shift, key) in keys {
-        let press = if shift {
-            hid.set_main_keyboard_usages(&mut kb, [shift_usage, key])
-                .await
-        } else {
-            hid.set_main_keyboard_usages(&mut kb, [key]).await
-        };
-        if let Err(e) = press {
-            result = Err(err(e));
-            break;
+    let mut slot = core.touch.lock().await;
+    for attempt in 0..2 {
+        let reused = slot.is_some();
+        if slot.is_none() {
+            *slot = Some(core.connect_hid().await?);
         }
-        sleep(Duration::from_millis(12)).await;
-        if let Err(e) = hid
-            .set_main_keyboard_usages(&mut kb, std::iter::empty())
-            .await
-        {
-            result = Err(err(e));
-            break;
+        let hid = slot.as_mut().unwrap();
+        let res = async {
+            let mut kb = hid.create_main_keyboard().await.map_err(err)?;
+            let mut result = Ok(());
+            for &(shift, key) in &keys {
+                let press = if shift {
+                    hid.set_main_keyboard_usages(&mut kb, [shift_usage, key])
+                        .await
+                } else {
+                    hid.set_main_keyboard_usages(&mut kb, [key]).await
+                };
+                if let Err(e) = press {
+                    result = Err(err(e));
+                    break;
+                }
+                sleep(Duration::from_millis(12)).await;
+                if let Err(e) = hid
+                    .set_main_keyboard_usages(&mut kb, std::iter::empty())
+                    .await
+                {
+                    result = Err(err(e));
+                    break;
+                }
+                sleep(Duration::from_millis(12)).await;
+            }
+            let reset = hid.reset_main_keyboard(&mut kb).await.map_err(err);
+            let remove = hid.remove_main_keyboard(&mut kb).await.map_err(err);
+            result.and(reset).and(remove)
         }
-        sleep(Duration::from_millis(12)).await;
+        .await;
+        if res.is_ok() {
+            return Ok(());
+        }
+        *slot = None;
+        if !reused || attempt == 1 {
+            return res;
+        }
+        tracing::debug!(
+            "iOS direct keyboard typing failed, reconnecting HID once: {:?}",
+            res.as_ref().err()
+        );
     }
-    let reset = hid.reset_main_keyboard(&mut kb).await.map_err(err);
-    let remove = hid.remove_main_keyboard(&mut kb).await.map_err(err);
-    result.and(reset).and(remove)
+    unreachable!()
 }
 
 fn sanitize_scroll(v: f32) -> f32 {
@@ -571,18 +593,8 @@ pub(super) async fn ensure_hid_gate(core: &Core) -> Option<DisplayGate> {
     if !core.services().display {
         return None;
     }
-    let needs_gate = match core.hid().await {
-        Ok(mut hid) => match timeout(Duration::from_secs(4), hid.list_connected_services()).await {
-            Ok(Ok(services)) => services.is_empty(),
-            Ok(Err(e)) => {
-                tracing::debug!("iOS list_connected_services failed: {e}");
-                true
-            }
-            Err(_) => {
-                tracing::debug!("iOS list_connected_services timed out");
-                true
-            }
-        },
+    let needs_gate = match core.list_hid_surfaces().await {
+        Ok(count) => count == 0,
         Err(e) => {
             tracing::debug!("iOS HID unavailable while checking auth gate: {e}");
             return None;

@@ -965,7 +965,11 @@ class Viewer {
   iosError(e) {
     this.iosDecodeFailed = true;
     this.setDot('warn');
-    this.showOverlay(t('解码器不支持此视频：') + e.message, { retry: true });
+    const isHevc = /^(?:hev1|hvc1)\./i.test(this.iosConfig?.codec || '');
+    const hint = isHevc && !this.gotFrame
+      ? '\n' + t('Windows 请确认已安装微软商店的「HEVC 视频扩展」，或改用支持 HEVC 的浏览器。')
+      : '';
+    this.showOverlay(t('解码器不支持此视频：') + (e?.message || e) + hint, { retry: true });
   }
   iosStreamMode() {
     const codec = this.iosConfig?.codec;
@@ -1013,6 +1017,14 @@ class Viewer {
       // The native depacketizer keeps VPS/SPS/PPS in-band (HEVC Annex B).
       this.decoder.configure({ codec: cfg.codec, optimizeForLatency: true });
       this.decoderReady = true; this.needKey = true;
+      if (/^(?:hev1|hvc1)\./i.test(cfg.codec) && typeof VideoDecoder?.isConfigSupported === 'function') {
+        const expected = cfg.codec;
+        VideoDecoder.isConfigSupported({ codec: expected }).then(res => {
+          if (res && !res.supported && !this.closed && !this.gotFrame && this.iosConfig?.codec === expected) {
+            this.iosError(new Error(t('当前系统或浏览器缺少 HEVC 解码支持')));
+          }
+        }).catch(() => {});
+      }
     } catch (e) { this.iosError(e); }
   }
   async decodeImage(data) {

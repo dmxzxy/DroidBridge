@@ -240,6 +240,63 @@ async fn open_app_service(provider: &UsbmuxdProvider) -> Result<AppSvc, String> 
     core.service::<AppSvc>().await
 }
 
+/// 列出指定 bundle ID 在设备上的运行中 PID（供日志过滤复用）。
+pub(super) async fn pids_for_bundle(st: &AppState, serial: &str, bundle_id: &str) -> Vec<u32> {
+    if !valid_bundle_id(bundle_id) {
+        return Vec::new();
+    }
+    let Ok(provider) = super::provider_for(st, serial).await else {
+        return Vec::new();
+    };
+    let Ok(mut svc) = open_app_service(&provider).await else {
+        return Vec::new();
+    };
+    let Ok(Ok(entries)) = timeout(
+        Duration::from_secs(10),
+        svc.list_apps(false, true, false, false, true),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let Some(app) = entries
+        .into_iter()
+        .find(|e| e.bundle_identifier == bundle_id)
+    else {
+        return Vec::new();
+    };
+    let Ok(Ok(procs)) = timeout(Duration::from_secs(8), svc.list_processes()).await else {
+        return Vec::new();
+    };
+    matching_pids(&app.path, &procs)
+}
+
+/// 当尚未从 syslog 捕捉到前台切换时，回退查一个正在运行的用户应用 bundle ID。
+pub(super) async fn running_user_bundle(st: &AppState, serial: &str) -> Option<String> {
+    let provider = super::provider_for(st, serial).await.ok()?;
+    let mut svc = open_app_service(&provider).await.ok()?;
+    let entries = timeout(
+        Duration::from_secs(10),
+        svc.list_apps(false, true, false, false, false),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let procs = timeout(Duration::from_secs(8), svc.list_processes())
+        .await
+        .ok()?
+        .ok()?;
+    for entry in entries {
+        if entry.is_hidden || entry.is_internal || !valid_bundle_id(&entry.bundle_identifier) {
+            continue;
+        }
+        if !matching_pids(&entry.path, &procs).is_empty() {
+            return Some(entry.bundle_identifier);
+        }
+    }
+    None
+}
+
 /// 列出已安装应用。优先使用 CoreDevice（含运行状态），失败时回退到 `InstallationProxy`。
 pub(crate) async fn list(st: &AppState, serial: &str) -> Result<Value, String> {
     let provider = super::provider_for(st, serial).await?;

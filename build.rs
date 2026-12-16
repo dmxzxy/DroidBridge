@@ -43,5 +43,30 @@ fn main() {
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }
+        // Standalone `droidbridge` server binary needs an embedded Info.plist with
+        // NSCameraUsageDescription so macOS TCC never aborts on CoreMediaIO access.
+        let plist_path = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap())
+            .join("droidbridge-server-Info.plist");
+        let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+        let plist = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\">\n<dict>\n",
+                "  <key>CFBundleIdentifier</key><string>io.github.dmxzxy.droidbridge.server</string>\n",
+                "  <key>CFBundleName</key><string>DroidBridge</string>\n",
+                "  <key>CFBundleShortVersionString</key><string>{v}</string>\n",
+                "  <key>CFBundleVersion</key><string>{v}</string>\n",
+                "  <key>NSCameraUsageDescription</key><string>DroidBridge captures USB-connected iPhone and iPad screens via macOS CoreMediaIO.</string>\n",
+                "  <key>NSLocalNetworkUsageDescription</key><string>DroidBridge connects to other computers on your local network to share devices.</string>\n",
+                "</dict>\n</plist>\n"
+            ),
+            v = version
+        );
+        std::fs::write(&plist_path, plist).expect("write server Info.plist");
+        println!(
+            "cargo:rustc-link-arg-bin=droidbridge=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            plist_path.display()
+        );
     }
 }

@@ -10,7 +10,7 @@ use idevice::{
     tcp::handle::{AdapterHandle, UdpSocketHandle},
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::sync::{Mutex, watch};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
@@ -19,6 +19,47 @@ type Hid = cd::UniversalHidServiceClient<Wire>;
 type Screen = cd::ScreenCaptureServiceClient<Wire>;
 
 pub(super) fn setup_error(e: String) -> String {
+    let low = e.to_ascii_lowercase();
+    if low.contains("mediainuse") || low.contains("media in use") {
+        return tr!(
+            "这台 iPhone 正在被其他程序投屏（如 Xcode / Pane），请先关闭后再重试。{e}",
+            "This iPhone is already being mirrored by another app (e.g. Xcode). Close it and retry. {e}"
+        );
+    }
+    if low.contains("developermode") || low.contains("developer mode") {
+        return tr!(
+            "请先在手机的「设置 → 隐私与安全性 → 开发者模式」中开启，重启并确认后再重试。{e}",
+            "Enable Developer Mode in Settings → Privacy & Security, restart and confirm, then retry. {e}"
+        );
+    }
+    if low.contains("invalidhostid")
+        || low.contains("pairingdialog")
+        || low.contains("userdeniedpairing")
+    {
+        return tr!(
+            "请解锁手机并在弹窗中点「信任此电脑」后重试。{e}",
+            "Unlock the iPhone and tap Trust This Computer, then retry. {e}"
+        );
+    }
+    if low.contains("getprohibited")
+        || low.contains("not allow reading this value")
+        || low.contains("notpaired")
+        || low.contains("not paired")
+        || low.contains("savepairrecord")
+        || low.contains("passwordprotected")
+        || low.contains("locked")
+    {
+        return tr!(
+            "iPhone 当前已锁屏或未完成信任：请先解锁手机，如弹出「信任此电脑」请点信任后重试。{e}",
+            "iPhone is locked or not trusted: unlock the phone, tap Trust if prompted, then retry. {e}"
+        );
+    }
+    if low.contains("usbmux") || low.contains("27015") {
+        return tr!(
+            "无法连接 Apple USB 服务（usbmuxd），请确认已安装 Apple Devices / iTunes 且数据线正常。{e}",
+            "Cannot reach Apple USB service (usbmuxd). Verify Apple Devices / iTunes and USB cable. {e}"
+        );
+    }
     tr!(
         "请解锁并信任电脑，检查开发者模式和 DDI。{e}",
         "Unlock and trust this computer, check Developer Mode and DDI. {e}"
@@ -159,7 +200,7 @@ impl Fingers {
 pub(super) struct Core {
     adapter: AdapterHandle,
     pub(super) handshake: RsdHandshake,
-    touch: OnceCell<Mutex<Hid>>,
+    pub(super) touch: Mutex<Option<Hid>>,
     pub(super) buttons: Mutex<Option<cd::IndigoHidClient<Wire>>>,
     reset: watch::Sender<()>,
 }
@@ -188,7 +229,7 @@ impl Core {
         Ok(Self {
             adapter,
             handshake,
-            touch: OnceCell::new(),
+            touch: Mutex::new(None),
             buttons: Mutex::new(None),
             reset: watch::channel(()).0,
         })
@@ -253,36 +294,87 @@ impl Core {
         capture.format = cd::ImageFormat::Png;
         Ok(capture.read().await?.0)
     }
-    pub async fn hid(&self) -> Result<tokio::sync::MutexGuard<'_, Hid>> {
-        let client = self
-            .touch
-            .get_or_try_init(|| async {
-                self.service::<Hid>()
-                    .await
-                    .map(Mutex::new)
-                    .map_err(|e| setup_error(format!("Universal HID: {e}")))
-            })
-            .await?;
-        Ok(client.lock().await)
+    pub(super) async fn connect_hid(&self) -> Result<Hid> {
+        self.service::<Hid>()
+            .await
+            .map_err(|e| setup_error(format!("Universal HID: {e}")))
     }
-    pub async fn contacts(&self, report: &[cd::TouchscreenContact]) -> Result<()> {
-        self.hid()
-            .await?
-            .send_multitouch(report, None)
+    pub(super) async fn list_hid_surfaces(&self) -> Result<usize> {
+        let mut slot = self.touch.lock().await;
+        for attempt in 0..2 {
+            let reused = slot.is_some();
+            if slot.is_none() {
+                *slot = Some(self.connect_hid().await?);
+            }
+            let res = timeout(
+                Duration::from_secs(4),
+                slot.as_mut().unwrap().list_connected_services(),
+            )
             .await
             .map_err(err)
+            .and_then(|r| r.map(|v| v.len()).map_err(err));
+            if res.is_ok() {
+                return res;
+            }
+            *slot = None;
+            if !reused || attempt == 1 {
+                return res;
+            }
+        }
+        unreachable!()
+    }
+    pub async fn contacts(&self, report: &[cd::TouchscreenContact]) -> Result<()> {
+        let mut slot = self.touch.lock().await;
+        for attempt in 0..2 {
+            let reused = slot.is_some();
+            if slot.is_none() {
+                *slot = Some(self.connect_hid().await?);
+            }
+            let res = slot
+                .as_mut()
+                .unwrap()
+                .send_multitouch(report, None)
+                .await
+                .map_err(err);
+            if res.is_ok() {
+                return Ok(());
+            }
+            *slot = None;
+            if !reused || attempt == 1 {
+                return res;
+            }
+            tracing::debug!("iOS Universal HID touch failed, reconnecting once: {:?}", res.as_ref().err());
+        }
+        unreachable!()
     }
     pub async fn gesture(&self, a: Point, b: Point, ms: u32) -> Result<()> {
         let (x, y) = units(a);
         let (u, v) = units(b);
-        let mut hid = self.hid().await?;
-        if ms == 0 {
-            return hid.tap(x, y).await.map_err(err);
+        let mut slot = self.touch.lock().await;
+        for attempt in 0..2 {
+            let reused = slot.is_some();
+            if slot.is_none() {
+                *slot = Some(self.connect_hid().await?);
+            }
+            let hid = slot.as_mut().unwrap();
+            let res = if ms == 0 {
+                hid.tap(x, y).await.map_err(err)
+            } else {
+                let steps = if a == b { 1 } else { (ms / 16).clamp(2, 120) };
+                hid.drag(x, y, u, v, steps, (ms / steps) as u64)
+                    .await
+                    .map_err(err)
+            };
+            if res.is_ok() {
+                return Ok(());
+            }
+            *slot = None;
+            if !reused || attempt == 1 {
+                return res;
+            }
+            tracing::debug!("iOS Universal HID gesture failed, reconnecting once: {:?}", res.as_ref().err());
         }
-        let steps = if a == b { 1 } else { (ms / 16).clamp(2, 120) };
-        hid.drag(x, y, u, v, steps, (ms / steps) as u64)
-            .await
-            .map_err(err)
+        unreachable!()
     }
 
     pub(super) async fn keyboard_usages(&self, codes: &[u16]) -> Result<()> {
@@ -291,19 +383,37 @@ impl Core {
             .map(|&code| cd::KeyboardUsage::new(code))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(err)?;
-        let mut hid = self.hid().await?;
-        let mut kb = hid.create_main_keyboard().await.map_err(err)?;
-        let result = hid
-            .set_main_keyboard_usages(&mut kb, usages)
-            .await
-            .map_err(err);
-        sleep(Duration::from_millis(30)).await;
-        let release = hid.reset_main_keyboard(&mut kb).await.map_err(err);
-        let removed = hid.remove_main_keyboard(&mut kb).await.map_err(err);
-        result.and(release).and(removed)
+        let mut slot = self.touch.lock().await;
+        for attempt in 0..2 {
+            let reused = slot.is_some();
+            if slot.is_none() {
+                *slot = Some(self.connect_hid().await?);
+            }
+            let hid = slot.as_mut().unwrap();
+            let res = async {
+                let mut kb = hid.create_main_keyboard().await.map_err(err)?;
+                let result = hid
+                    .set_main_keyboard_usages(&mut kb, usages.clone())
+                    .await
+                    .map_err(err);
+                sleep(Duration::from_millis(30)).await;
+                let release = hid.reset_main_keyboard(&mut kb).await.map_err(err);
+                let removed = hid.remove_main_keyboard(&mut kb).await.map_err(err);
+                result.and(release).and(removed)
+            }
+            .await;
+            if res.is_ok() {
+                return Ok(());
+            }
+            *slot = None;
+            if !reused || attempt == 1 {
+                return res;
+            }
+            tracing::debug!("iOS Universal HID keyboard failed, reconnecting once: {:?}", res.as_ref().err());
+        }
+        unreachable!()
     }
     pub async fn text(&self, s: &str) -> Result<()> {
-        drop(self.hid().await?);
         let mut board: cd::PasteboardServiceClient<Wire> = self.service().await?;
         board
             .set_text(s, cd::GENERAL_PASTEBOARD)
@@ -322,19 +432,34 @@ impl Core {
             _ => return Err("Unsupported iOS key".into()),
         };
         let mut buttons = self.buttons.lock().await;
-        if buttons.is_none() {
-            *buttons = Some(self.service().await?);
+        for attempt in 0..2 {
+            let reused = buttons.is_some();
+            if buttons.is_none() {
+                *buttons = Some(self.service().await?);
+            }
+            let service = buttons.as_mut().unwrap();
+            let res = async {
+                service
+                    .send_button(page, code, cd::ButtonState::Down)
+                    .await
+                    .map_err(err)?;
+                sleep(Duration::from_millis(50)).await;
+                service
+                    .send_button(page, code, cd::ButtonState::Up)
+                    .await
+                    .map_err(err)
+            }
+            .await;
+            if res.is_ok() {
+                return Ok(());
+            }
+            *buttons = None;
+            if !reused || attempt == 1 {
+                return res;
+            }
+            tracing::debug!("iOS Indigo button call failed, reconnecting once: {:?}", res.as_ref().err());
         }
-        let service = buttons.as_mut().unwrap();
-        service
-            .send_button(page, code, cd::ButtonState::Down)
-            .await
-            .map_err(err)?;
-        sleep(Duration::from_millis(50)).await;
-        service
-            .send_button(page, code, cd::ButtonState::Up)
-            .await
-            .map_err(err)
+        unreachable!()
     }
 }
 fn units((x, y): Point) -> (u16, u16) {
@@ -733,5 +858,14 @@ mod tests {
         assert_eq!(blocks[0].lsr, 0xabcd_ef01);
         assert_eq!(rtcp.next_fir(), 1);
         assert_eq!(rtcp.next_fir(), 2);
+    }
+
+    #[test]
+    fn setup_error_classifies_common_apple_failures() {
+        assert!(setup_error("MediaInUse".into()).contains("Xcode"));
+        assert!(setup_error("GetProhibited".into()).contains("锁屏"));
+        assert!(setup_error("DeveloperMode disabled".into()).contains("开发者模式"));
+        assert!(setup_error("InvalidHostID".into()).contains("信任"));
+        assert!(setup_error("usbmuxd connect failed".into()).contains("usbmuxd"));
     }
 }

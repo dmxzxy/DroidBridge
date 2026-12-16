@@ -813,7 +813,11 @@ async fn query<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Opt
 }
 
 async fn session(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out, ws_rx: &mut SplitStream<WebSocket>) {
-    let tool = Tool::for_device(st, serial).await;
+    let tool = if crate::ios::matches(serial) {
+        Tool::Ios(Some(st.clone()))
+    } else {
+        Tool::for_device(st, serial).await
+    };
     let mut rx = store.tx.subscribe();
     let mut online = store.online.subscribe();
     let is_online = *online.borrow_and_update();
@@ -994,7 +998,12 @@ pub async fn export(st: &Arc<AppState>, serial: &str, spec: &str) -> Vec<u8> {
     let store = ensure(st, serial).await;
     let mut app = AppPids::default();
     if !f.pkg.is_empty() {
-        app.live = pidof(&Tool::for_device(st, serial).await, serial, &f.pkg).await;
+        let tool = if crate::ios::matches(serial) {
+            Tool::Ios(Some(st.clone()))
+        } else {
+            Tool::for_device(st, serial).await
+        };
+        app.live = pidof(&tool, serial, &f.pkg).await;
     }
     query(move || {
         if !f.pkg.is_empty() {
@@ -1011,7 +1020,11 @@ pub async fn export(st: &Arc<AppState>, serial: &str, spec: &str) -> Vec<u8> {
 // ---------------------------------------------------------------- 旧协议
 
 async fn legacy(st: &Arc<AppState>, serial: &str, store: Arc<Store>, out: &Out, ws_rx: &mut SplitStream<WebSocket>) {
-    let tool = Tool::for_device(st, serial).await;
+    let tool = if crate::ios::matches(serial) {
+        Tool::Ios(Some(st.clone()))
+    } else {
+        Tool::for_device(st, serial).await
+    };
     let serial = serial.to_string();
     let (pkg_tx, pkg_rx) = watch::channel(String::new());
     let (lv_tx, lv_rx) = watch::channel(0u8);
@@ -1136,6 +1149,9 @@ async fn track_pids(tool: Tool, serial: String, mut rx: watch::Receiver<String>,
 }
 
 async fn pidof(tool: &Tool, serial: &str, pkg: &str) -> Vec<u32> {
+    if let Tool::Ios(Some(st)) = tool {
+        return crate::ios::logs::pidof(st, serial, pkg).await;
+    }
     // 已校验包名只含 [A-Za-z0-9._:]，可安全拼进设备端 shell
     match tool.shell(serial, &format!("pidof {pkg}")).await {
         Ok(o) => o.split_whitespace().filter_map(|t| t.parse().ok()).collect(),
@@ -1145,11 +1161,17 @@ async fn pidof(tool: &Tool, serial: &str, pkg: &str) -> Vec<u32> {
 
 /** 当前前台应用的包名（给文件管理定位应用目录用）；识别不到时返回 None */
 pub async fn foreground_pkg(st: &AppState, serial: &str) -> Option<String> {
+    if crate::ios::matches(serial) {
+        return crate::ios::logs::foreground(st, serial).await;
+    }
     let tool = Tool::for_device(st, serial).await;
     foreground(&tool, serial).await
 }
 
 async fn foreground(tool: &Tool, serial: &str) -> Option<String> {
+    if let Tool::Ios(Some(st)) = tool {
+        return crate::ios::logs::foreground(st, serial).await;
+    }
     if let Tool::Hdc(_) = tool {
         return foreground_harmony(&tool.shell(serial, "aa dump -a").await.ok()?);
     }

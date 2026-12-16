@@ -836,6 +836,8 @@ const EN = {"外观":"Appearance",
   "安装 IPA / 传文件…":"Install IPA / send file…",
   "松开以安装 IPA 或传到 {0}":"Release to install the IPA or copy to {0}",
   "松开以安装 IPA 或传到手机":"Drop to install the IPA or copy to the device",
+  "当前系统或浏览器缺少 HEVC 解码支持":"This system or browser lacks HEVC decoding support",
+  "Windows 请确认已安装微软商店的「HEVC 视频扩展」，或改用支持 HEVC 的浏览器。":"On Windows, install \"HEVC Video Extensions\" from the Microsoft Store or use an HEVC-capable browser.",
 };
 // 界面语言：?lang= > 手动选择 > 服务端语言（桌面版通过 ?lang= 传入）> 浏览器语言
 let LANG = (() => {
