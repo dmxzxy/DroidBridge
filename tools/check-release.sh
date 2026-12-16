@@ -9,10 +9,37 @@ set -eu
 DIST=${1:-dist}
 fail=0
 
-# 压缩包里是否有这个条目（zip 用 unzip，tar.gz 用 tar）
+# 列出 zip 条目，统一为正斜杠：优先用 unzip，缺少时（如新版 GitHub Windows runner）退回 PowerShell / Python
+list_zip() {
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -Z1 "$1" | tr '\\' '/'
+  elif command -v pwsh >/dev/null 2>&1 || command -v powershell >/dev/null 2>&1; then
+    ps=pwsh
+    command -v pwsh >/dev/null 2>&1 || ps=powershell
+    win_zip="$1"
+    if command -v cygpath >/dev/null 2>&1; then win_zip=$(cygpath -w "$1"); fi
+    ZIP_FILE="$win_zip" "$ps" -NoProfile -NonInteractive -InputFormat None -Command '
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $z = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($env:ZIP_FILE))
+      try { foreach ($e in $z.Entries) { $e.FullName.Replace("\", "/") } } finally { $z.Dispose() }
+    ' </dev/null | tr -d '\r'
+  elif command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
+    py=python3
+    command -v python3 >/dev/null 2>&1 || py=python
+    "$py" -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for n in z.namelist():
+        print(n.replace("\\", "/"))' "$1"
+  else
+    echo "ERROR: need unzip, pwsh/powershell, or python to inspect $1" >&2
+    return 1
+  fi
+}
+
+# 压缩包里是否有这个条目（zip 用 list_zip，tar.gz 用 tar）
 has_entry() {
   case $1 in
-    *.zip) unzip -Z1 "$1" | grep -qxF "$2" ;;
+    *.zip) list_zip "$1" | grep -qxF "$2" ;;
     *) tar -tzf "$1" | grep -qxF "$2" ;;
   esac
 }
@@ -84,7 +111,7 @@ case $(uname -s) in
           echo "INSTALL FAILED: $archive" >&2; fail=1
         fi
         "$work/unins000.exe" //VERYSILENT //SUPPRESSMSGBOXES //NORESTART >/dev/null 2>&1 || true
-        rm -rf "$work"
+        rm -rf "$work" 2>/dev/null || true
       done
       [ "$n" -gt 0 ] || { echo "MISSING: no Windows installer in $DIST (DroidBridge-*-windows-*.exe)" >&2; fail=1; }
     fi ;;
