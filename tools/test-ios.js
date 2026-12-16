@@ -1,4 +1,4 @@
-// Native USB/WDA end-to-end test and separate HEVC decoder fixture.
+// Native USB discovery, mocked setup/stream and a separate HEVC decoder fixture.
 // node tools/test-ios.js after building droidbridge and the fake_adb example.
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
@@ -23,6 +23,11 @@ function device(socket) {
     if (mode === 'mux') {
       if (data.length < 16 || data.length < data.readUInt32LE()) return;
       const xml = data.subarray(16).toString(), head = Buffer.from(data.subarray(0, 16));
+      if (xml.includes('ReadPairRecord')) {
+        const response = plist('<key>MessageType</key><string>Result</string><key>Number</key><integer>2</integer>');
+        head.writeUInt32LE(response.length + 16);
+        return socket.end(Buffer.concat([head, response]));
+      }
       const list = xml.includes('ListDevices');
       const response = plist(list ?
         '<key>DeviceList</key><array><dict><key>DeviceID</key><integer>5</integer><key>Properties</key><dict>' +
@@ -33,35 +38,17 @@ function device(socket) {
       if (list) return socket.end();
       const port = Number(xml.match(/<key>PortNumber<\/key>\s*<integer>(\d+)<\/integer>/)[1]);
       const hostPort = ((port & 255) << 8) + (port >> 8);
-      assert.ok([62078, 8100].includes(hostPort), String(hostPort));
-      mode = hostPort === 62078 ? 'lockdown' : 'wda';
+      assert.equal(hostPort, 62078);
+      mode = 'lockdown';
       data = Buffer.alloc(0);
     } else if (mode === 'lockdown') {
       if (data.length < 4 || data.length < 4 + data.readUInt32BE()) return;
       const reply = plist('<key>Request</key><string>GetValue</string><key>Value</key><dict>' +
         '<key>DeviceClass</key><string>iPhone</string><key>DeviceName</key><string>Test iPhone</string>' +
-        '<key>ProductVersion</key><string>16.7</string></dict>');
+        '<key>ProductVersion</key><string>26.6</string></dict>');
       const length = Buffer.alloc(4);
       length.writeUInt32BE(reply.length);
       socket.end(Buffer.concat([length, reply]));
-    } else {
-      const base = data.indexOf('\r\n\r\n');
-      if (base < 0) return;
-      const head = data.subarray(0, base).toString(), body = data.subarray(base + 4);
-      if (body.length < Number(head.match(/Content-Length: (\d+)/i)[1])) return;
-      const [method, url] = head.split(' ');
-      if (method === 'POST') calls.push([url, JSON.parse(body.toString())]);
-      // WDA without Appium may only expose W3C actions for taps.
-      if (url.endsWith('/execute') || url.endsWith('/execute/sync')) {
-        const error = JSON.stringify({ value: { error: 'unknown command', message: 'Unsupported' } });
-        return socket.end('HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ' +
-          Buffer.byteLength(error) + '\r\n\r\n' + error);
-      }
-      const value = url.endsWith('/screenshot') ? screen :
-        { sessionId: '1234abcd-1234-abcd-1234-012345678901', width: 320, height: 480 };
-      const json = JSON.stringify({ value });
-      socket.end('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ' +
-        Buffer.byteLength(json) + '\r\n\r\n' + json);
     }
   });
 }
@@ -75,7 +62,63 @@ async function test(page, base) {
     g.fillStyle = '#ea6830'; g.fillRect(0, 0, 320, 480);
     return c.toDataURL().split(',')[1];
   });
-  await page.locator('.dev[data-serial="' + serial + '"]').click({ timeout: 15000 });
+  const row = page.locator('.dev[data-serial="' + serial + '"]');
+  await row.waitFor({ timeout: 15000 });
+  const device = await page.evaluate(s => hosts.get('local').devices.find(d => d.serial === s), serial);
+  assert.equal(device.device, 'coredevice');
+  assert.equal(device.product, '26.6');
+  const rejected = await fetch(base + '/api/ios/setup?serial=' + serial + '&action=install', { method: 'POST' });
+  assert.equal(rejected.status, 400);
+  const status = await fetch(base + '/api/ios/setup?serial=' + serial + '&action=status', { method: 'POST' });
+  assert.equal(status.status, 200);
+  const info = await status.json();
+  assert.equal(info.developer_mode, null);
+  assert.equal(info.ddi_mounted, false);
+  assert.equal(info.services.hid, false);
+  assert.ok(info.warnings.some(msg => msg.includes('DDI')));
+  const setup = '**/api/ios/setup?*';
+  const actions = [];
+  await page.route(setup, route => {
+    const q = new URL(route.request().url()).searchParams;
+    assert.equal(q.get('serial'), serial);
+    actions.push(q.get('action'));
+    const enabled = actions.includes('reveal');
+    if (q.get('action') === 'reveal') return route.fulfill({ json: { revealed: true } });
+    const mounted = actions.includes('mount_ddi');
+    return route.fulfill({ json: { developer_mode: enabled, ddi_mounted: mounted,
+      ddi_version: mounted ? '27B52' : null, ddi_kind: 'Personalized',
+      services: { display: false, capture: mounted, hid: mounted } } });
+  });
+  let attempt = 0;
+  await page.routeWebSocket('**/ws/stream?*', ws => {
+    if (++attempt === 1) {
+      // Exercise the real CoreDevice launch error against the unpaired USB fixture.
+      ws.connectToServer();
+      return;
+    }
+    ws.onMessage(data => calls.push(JSON.parse(data)));
+    const packet = (flag, body) => {
+      const frame = Buffer.alloc(9 + body.length);
+      frame[0] = flag; body.copy(frame, 9); ws.send(frame);
+    };
+    ws.send(JSON.stringify({ type: 'meta', kind: 'ios', codec: 'image' }));
+    packet(1, Buffer.from('{"codec":"image"}'));
+    ws.send(JSON.stringify({ type: 'session', width: 320, height: 480 }));
+    packet(2, Buffer.from(screen, 'base64'));
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  await row.click();
+  await button(/iPhone 初始化|iPhone setup/).click({ timeout: 5000 });
+  const mount = button(/准备并挂载 DDI|Prepare and mount DDI/);
+  await button(/显示入口|Show option/).waitFor();
+  assert.ok(await mount.isDisabled());
+  await button(/显示入口|Show option/).click({ timeout: 5000 });
+  await button(/检测服务|Check services/).click({ timeout: 5000 });
+  await mount.click({ timeout: 5000 });
+  await page.getByText(/27B52 · Personalized/).waitFor({ timeout: 5000 });
+  assert.deepEqual(actions, ['status', 'reveal', 'status', 'mount_ddi']);
+  await page.evaluate(() => { window.savedDecoder = window.VideoDecoder; window.VideoDecoder = undefined; });
+  await page.locator('dialog').getByRole('button', { name: /开始投屏|Mirror/ }).click();
   await page.waitForFunction(s => viewers.get('local|' + s)?.gotFrame, serial, { timeout: 12000 });
   const [w, h, r, x, y] = await page.evaluate(s => {
     const v = viewers.get('local|' + s), c = v.canvas, p = c.getBoundingClientRect();
@@ -85,31 +128,19 @@ async function test(page, base) {
   assert.deepEqual([w, h], [320, 480]);
   assert.ok(r > 200);
   await page.mouse.click(x, y);
-  for (const [name, params] of [['screenshot', {}], ['tap', { x: 160, y: 120 }],
-    ['swipe', { direction: 'up' }], ['press_key', { key: 'home' }],
-    ['type_text', { text: '测试', submit: true }], ['read_screen', {}]]) {
-    const response = await fetch(base + '/mcp', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name, arguments: { device: serial, ...params } } }),
-    });
-    const { result } = await response.json();
-    assert.equal(!!result?.isError, name === 'read_screen', JSON.stringify(result)?.slice(0, 200));
-    if (name === 'screenshot') assert.equal(result.content[1].mimeType, 'image/jpeg');
-  }
-  assert.equal(calls.filter(([p]) => p === '/session').length, 1);
-  const taps = calls.filter(([p]) => p.endsWith('/actions')).map(([, b]) => {
-    const actions = b.actions[0].actions;
-    assert.deepEqual(actions.map(a => a.type), ['pointerMove', 'pointerDown', 'pointerUp']);
-    return { x: actions[0].x, y: actions[0].y };
+  for (let n = 0; n < 30 && calls.length < 2; n++) await page.waitForTimeout(50);
+  const touches = calls.filter(c => c.t === 'touch');
+  assert.deepEqual(touches.map(c => c.action), [0, 1]);
+  assert.ok(Math.abs(touches[0].x - 80) < 2 && Math.abs(touches[0].y - 240) < 2);
+  const response = await fetch(base + '/mcp', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'read_screen', arguments: { device: serial } } })
   });
-  assert.equal(taps.length, 2, JSON.stringify(calls));
-  assert.ok(Math.abs(taps[0].x - 80) < 2 && Math.abs(taps[0].y - 240) < 2);
-  assert.deepEqual(taps[1], { x: 160, y: 120 });
-  assert.ok(calls.some(([p]) => p.endsWith('/dragfromtoforduration')));
-  assert.ok(calls.some(([p, b]) => p.endsWith('/wda/keys') && b.value.join('') === '测试'));
-  console.log('PASS native USB discovery, WDA session reuse, canvas, pointer, MCP and unsupported tools');
+  assert.ok((await response.json()).result.isError);
+  console.log('PASS USB discovery, setup overlay, DDI actions, image canvas, touch and unsupported MCP tool');
 
+  await page.evaluate(() => { window.VideoDecoder = window.savedDecoder; delete window.savedDecoder; });
   // An isolated decode probe with a synthetic 320x480 Annex B HEVC IDR.
   const frame = await page.evaluate(async data => {
     const v = Object.create(Viewer.prototype);

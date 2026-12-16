@@ -10,20 +10,128 @@ use idevice::{
     tcp::handle::{AdapterHandle, UdpSocketHandle},
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 type Wire = Box<dyn ReadWrite>;
-type Video = std::result::Result<(Bytes, bool), String>;
+type Hid = cd::UniversalHidServiceClient<Wire>;
+type Screen = cd::ScreenCaptureServiceClient<Wire>;
+
+pub(super) fn setup_error(e: String) -> String {
+    tr!(
+        "请解锁并信任电脑，检查开发者模式和 DDI。{e}",
+        "Unlock and trust this computer, check Developer Mode and DDI. {e}"
+    )
+}
+
+#[derive(Default, serde::Serialize, Debug)]
+pub(super) struct Services {
+    pub display: bool,
+    pub capture: bool,
+    pub hid: bool,
+    pub buttons: bool,
+    pub pasteboard: bool,
+}
+pub(super) enum Source {
+    Display(Box<Media>),
+    Images(Box<Capture>),
+}
+impl Source {
+    pub fn codec(&self) -> &'static str {
+        match self {
+            Self::Display(_) => "hev1.1.6.L93.B0",
+            Self::Images(_) => "image",
+        }
+    }
+}
+
+pub(super) struct Capture {
+    client: Screen,
+    format: cd::ImageFormat,
+}
+fn dimensions(data: &[u8]) -> Result<(u32, u32)> {
+    if data.len() > LIMIT {
+        return Err("iOS screenshot too large".into());
+    }
+    image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(err)?
+        .into_dimensions()
+        .map_err(err)
+}
+impl Capture {
+    async fn read(&mut self) -> Result<(Vec<u8>, (u32, u32))> {
+        let bytes = timeout(
+            Duration::from_secs(10),
+            self.client.take_screenshot(None, self.format),
+        )
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+        let size = dimensions(&bytes)?;
+        Ok((bytes, size))
+    }
+    pub async fn next(&mut self, core: &Core) -> Result<(Vec<u8>, (u32, u32))> {
+        match self.read().await {
+            Err(e) if self.format == cd::ImageFormat::Jpeg => {
+                tracing::debug!("JPEG request failed, retrying with PNG: {e}");
+                self.format = cd::ImageFormat::Png;
+                self.client = core.service().await?;
+                self.read().await
+            }
+            result => result,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Fingers([Option<(i64, Point)>; 5]);
+impl Fingers {
+    pub fn update(&mut self, id: i64, action: u8, p: Point) -> Result<Vec<cd::TouchscreenContact>> {
+        let slot = match self
+            .0
+            .iter()
+            .position(|v| v.is_some_and(|(key, _)| key == id))
+        {
+            Some(i) => i,
+            None if action == 0 => self
+                .0
+                .iter()
+                .position(Option::is_none)
+                .ok_or("iOS supports up to five contacts")?,
+            None => return Ok(vec![]),
+        };
+        self.0[slot] = Some((id, p));
+        let release = matches!(action, 1 | 3);
+        let report = self
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let (_, pos) = (*entry)?;
+                let (x, y) = units(pos);
+                Some(cd::TouchscreenContact {
+                    identity: i as u8,
+                    touching: i != slot || !release,
+                    x,
+                    y,
+                })
+            })
+            .collect();
+        if release {
+            self.0[slot] = None;
+        }
+        Ok(report)
+    }
+}
 
 pub(super) struct Core {
     adapter: AdapterHandle,
-    handshake: RsdHandshake,
-    touch: Mutex<cd::UniversalHidServiceClient<Wire>>,
+    pub(super) handshake: RsdHandshake,
+    touch: OnceCell<Mutex<Hid>>,
     buttons: Mutex<Option<cd::IndigoHidClient<Wire>>>,
     reset: watch::Sender<()>,
-    frames: broadcast::Sender<Video>,
 }
 
 // Keep the service type monomorphic across the async trait boundary.
@@ -44,87 +152,103 @@ impl Core {
             .create_software_tunnel()
             .map_err(err)?
             .to_async_handle();
-        let mut handshake = RsdHandshake::new(adapter.connect(port).await.map_err(err)?)
+        let handshake = RsdHandshake::new(adapter.connect(port).await.map_err(err)?)
             .await
             .map_err(err)?;
-        let media = Media::start(&mut adapter, &mut handshake).await?;
-        let touch = connect(&handshake, &adapter).await?;
-        let (frames, _) = broadcast::channel(4);
-        let (reset, rx) = watch::channel(());
-        let tx = frames.clone();
-        tokio::spawn(async move {
-            if let Err(e) = media.pump(&tx, rx).await {
-                let _ = tx.send(Err(e));
-            }
-        });
         Ok(Self {
             adapter,
             handshake,
-            touch: Mutex::new(touch),
+            touch: OnceCell::new(),
             buttons: Mutex::new(None),
-            frames,
-            reset,
+            reset: watch::channel(()).0,
         })
     }
-
+    pub fn has<T: idevice::RsdService>(&self) -> bool {
+        self.handshake
+            .services
+            .contains_key(T::rsd_service_name().as_ref())
+    }
+    pub fn services(&self) -> Services {
+        Services {
+            display: self.has::<dsp::DisplayServiceClient<Wire>>(),
+            capture: self.has::<Screen>(),
+            hid: self.has::<Hid>(),
+            buttons: self.has::<cd::IndigoHidClient<Wire>>(),
+            pasteboard: self.has::<cd::PasteboardServiceClient<Wire>>(),
+        }
+    }
+    pub async fn service<T: idevice::RsdService + Send + 'static>(&self) -> Result<T> {
+        if !self.has::<T>() {
+            return Err(format!(
+                "DDI service unavailable: {}",
+                T::rsd_service_name()
+            ));
+        }
+        timeout(
+            Duration::from_secs(8),
+            connect(&self.handshake, &self.adapter),
+        )
+        .await
+        .map_err(err)?
+    }
+    pub async fn source(&self) -> Result<Source> {
+        let services = self.services();
+        if services.display {
+            let media = timeout(
+                Duration::from_secs(10),
+                Media::start(&self.adapter, &self.handshake),
+            )
+            .await
+            .map_err(err)
+            .and_then(|r| r);
+            match media {
+                Ok(media) => return Ok(Source::Display(Box::new(media))),
+                Err(e) if services.capture => tracing::warn!("DisplayService unavailable: {e}"),
+                Err(e) => return Err(e),
+            }
+        }
+        self.capture().await.map(Box::new).map(Source::Images)
+    }
+    pub async fn capture(&self) -> Result<Capture> {
+        Ok(Capture {
+            client: self.service().await?,
+            format: cd::ImageFormat::Jpeg,
+        })
+    }
     pub fn reset(&self) {
         self.reset.send_replace(());
     }
-    pub fn closed(&self) -> bool {
-        self.reset.is_closed()
-    }
-    pub async fn stream(&self, m: &crate::mirror::Mirror) -> Result<()> {
-        let mut rx = self.frames.subscribe();
-        self.reset();
-        let mut need_key = true;
-        loop {
-            let item = tokio::select! {
-                _=self.reset.closed()=>return Err("CoreDevice display disconnected".into()),
-                v=rx.recv()=>v,
-            };
-            match item {
-                Ok(Ok((frame, key))) => {
-                    if need_key && !key {
-                        continue;
-                    }
-                    need_key = false;
-                    m.publish_video(frame, false, key);
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    need_key = true;
-                    self.reset();
-                }
-                Err(_) => return Err("CoreDevice stream closed".into()),
-            }
-        }
+    pub async fn stream(&self, m: &crate::mirror::Mirror, media: &mut Media) -> Result<()> {
+        media.pump(m, self.reset.subscribe()).await
     }
     pub async fn image(&self) -> Result<Vec<u8>> {
-        let mut service: cd::ScreenCaptureServiceClient<Wire> =
-            connect(&self.handshake, &self.adapter).await?;
-        service
-            .take_screenshot(None, cd::ImageFormat::Png)
-            .await
-            .map_err(err)
+        let mut capture = self.capture().await?;
+        capture.format = cd::ImageFormat::Png;
+        Ok(capture.read().await?.0)
     }
-    pub async fn contact(&self, end: bool, p: Point) -> Result<()> {
-        let (x, y) = units(p);
-        let state = if end {
-            cd::TOUCHSCREEN_STATE_RELEASE
-        } else {
-            cd::TOUCHSCREEN_STATE_CONTACT
-        };
-        self.touch
-            .lock()
-            .await
-            .send_touchscreen(state, x, y, None)
+    pub async fn hid(&self) -> Result<tokio::sync::MutexGuard<'_, Hid>> {
+        let client = self
+            .touch
+            .get_or_try_init(|| async {
+                self.service::<Hid>()
+                    .await
+                    .map(Mutex::new)
+                    .map_err(|e| setup_error(format!("Universal HID: {e}")))
+            })
+            .await?;
+        Ok(client.lock().await)
+    }
+    pub async fn contacts(&self, report: &[cd::TouchscreenContact]) -> Result<()> {
+        self.hid()
+            .await?
+            .send_multitouch(report, None)
             .await
             .map_err(err)
     }
     pub async fn gesture(&self, a: Point, b: Point, ms: u32) -> Result<()> {
         let (x, y) = units(a);
         let (u, v) = units(b);
-        let mut hid = self.touch.lock().await;
+        let mut hid = self.hid().await?;
         if ms == 0 {
             return hid.tap(x, y).await.map_err(err);
         }
@@ -140,7 +264,7 @@ impl Core {
             .map(|&code| cd::KeyboardUsage::new(code))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(err)?;
-        let mut hid = self.touch.lock().await;
+        let mut hid = self.hid().await?;
         let mut kb = hid.create_main_keyboard().await.map_err(err)?;
         let result = hid
             .set_main_keyboard_usages(&mut kb, usages)
@@ -152,8 +276,8 @@ impl Core {
         result.and(release).and(removed)
     }
     pub async fn text(&self, s: &str) -> Result<()> {
-        let mut board: cd::PasteboardServiceClient<Wire> =
-            connect(&self.handshake, &self.adapter).await?;
+        drop(self.hid().await?);
+        let mut board: cd::PasteboardServiceClient<Wire> = self.service().await?;
         board
             .set_text(s, cd::GENERAL_PASTEBOARD)
             .await
@@ -172,7 +296,7 @@ impl Core {
         };
         let mut buttons = self.buttons.lock().await;
         if buttons.is_none() {
-            *buttons = Some(connect(&self.handshake, &self.adapter).await?);
+            *buttons = Some(self.service().await?);
         }
         let service = buttons.as_mut().unwrap();
         service
@@ -191,19 +315,22 @@ fn units((x, y): Point) -> (u16, u16) {
     (norm(x), norm(y))
 }
 
-struct Media {
+pub(super) struct Media {
     display: dsp::DisplayServiceClient<Wire>,
     video: UdpSocketHandle,
     audio: UdpSocketHandle,
     ssrc: u32,
 }
 impl Media {
-    async fn start(adapter: &mut AdapterHandle, rsd: &mut RsdHandshake) -> Result<Self> {
+    pub async fn stop(&mut self) {
+        let _ = timeout(Duration::from_secs(2), self.display.stop_media_stream()).await;
+    }
+    async fn start(adapter: &AdapterHandle, rsd: &RsdHandshake) -> Result<Self> {
         let mut display: dsp::DisplayServiceClient<Wire> = connect(rsd, adapter).await?;
         let audio = adapter.bind_udp(0).await.map_err(err)?;
         let video = adapter.bind_udp(0).await.map_err(err)?;
         // Wire profile and feature mask from the idevice-tools CoreDevice example.
-        // Both offers must share a session. HID becomes available after video starts.
+        // Both offers must share a session.
         let profile = dsp::CallInfoBlob {
             call_id: 0,
             client_version: 1,
@@ -255,8 +382,8 @@ impl Media {
     }
 
     async fn pump(
-        mut self,
-        tx: &broadcast::Sender<Video>,
+        &mut self,
+        mirror: &crate::mirror::Mirror,
         mut reset: watch::Receiver<()>,
     ) -> Result<()> {
         let mut frames = Frames::default();
@@ -282,14 +409,13 @@ impl Media {
                 }
                 packet=self.video.recv()=>{
                     let dg=packet.map_err(err)?;
-                    last_video=Instant::now();
                     if dsp::is_rtcp(&dg.data){continue;}
                     let Some(pkt)=dsp::RtpPacket::parse(&dg.data) else{continue};
                     if pkt.version!=2 || pkt.payload_type!=100 {continue;}
                     source=Some((dg.source_port,pkt.ssrc));
                     if let Some((frame,key))=frames.push(&pkt)? {
                         if key {need_key=false;}
-                        let _=tx.send(Ok((frame,key)));
+                        if !need_key {last_video=Instant::now();mirror.publish_video(frame,false,key); }
                     }
                 }
             }
@@ -304,7 +430,6 @@ impl Media {
                 last_pli = Some(Instant::now());
             }
         }
-        let _ = timeout(Duration::from_secs(2), self.display.stop_media_stream()).await;
         Ok(())
     }
 }
@@ -366,6 +491,39 @@ impl Frames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_hold_and_release_independent_identities() {
+        let mut fingers = Fingers::default();
+        let p = (0.25, 0.75);
+        assert!(fingers.update(9, 2, p).unwrap().is_empty());
+        for id in [-2, 17, 99, 101, 102] {
+            fingers.update(id, 0, p).unwrap();
+        }
+        assert!(fingers.update(103, 0, p).is_err());
+        let report = fingers.update(17, 3, p).unwrap();
+        assert_eq!(report.len(), 5);
+        assert!(!report[1].touching);
+        assert!(report[2].touching);
+        let report = fingers.update(99, 2, (1., 1.)).unwrap();
+        assert_eq!(report.len(), 4);
+        assert_eq!((report[1].identity, report[1].x), (2, 65535));
+        let report = fingers.update(103, 0, p).unwrap();
+        assert_eq!(report[1].identity, 1);
+        assert!(cd::build_multitouch_report(&report, Some(1)).is_ok());
+    }
+
+    #[test]
+    fn screenshot_formats_and_invalid_data() {
+        for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(15, 23)
+                .write_to(&mut data, format)
+                .unwrap();
+            assert_eq!(dimensions(data.get_ref()).unwrap(), (15, 23));
+        }
+        assert!(dimensions(b"bad").is_err());
+    }
+
     #[test]
     fn hid_normalized_coords() {
         assert_eq!(units((-1., 1.2)), (0, 65535));

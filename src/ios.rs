@@ -1,5 +1,4 @@
 //! Optional USB backend. Only devices found by our local scanner are addressable.
-//! CoreDevice sends HEVC access units. WDA returns standalone compressed screenshots.
 use crate::{
     AppState,
     adb::{Device, DeviceKind},
@@ -7,14 +6,14 @@ use crate::{
     mirror::{self, Cmd, Mirror, Source, SourceCtx},
 };
 mod core;
+mod ddi;
+pub(crate) mod setup;
 use bytes::{BufMut, BytesMut};
 use futures_util::{StreamExt, stream};
 use idevice::{
     IdeviceService,
     lockdown::LockdownClient,
-    provider::UsbmuxdProvider,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice},
-    wda::WdaClient,
 };
 use serde_json::{Value, json};
 use std::{
@@ -46,7 +45,7 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn parse_device(v: &Value, force_wda: bool) -> Option<Device> {
+fn parse_device(v: &Value) -> Option<Device> {
     let id = v["UniqueDeviceID"]
         .as_str()
         .or_else(|| v["Identifier"].as_str())?;
@@ -58,6 +57,9 @@ fn parse_device(v: &Value, force_wda: bool) -> Option<Device> {
     }
     let version = v["ProductVersion"].as_str()?;
     let major = version.split('.').next()?.parse::<u32>().ok()?;
+    if major < 18 {
+        return None;
+    }
     let serial = format!("ios:{id}");
     Some(Device {
         serial: serial.clone(),
@@ -71,12 +73,7 @@ fn parse_device(v: &Value, force_wda: bool) -> Option<Device> {
             .unwrap_or("iPhone")
             .into(),
         product: version.into(),
-        device: if major >= 27 && !force_wda {
-            "coredevice"
-        } else {
-            "wda"
-        }
-        .into(),
+        device: "coredevice".into(),
         kind: DeviceKind::Ios,
         transport_id: String::new(),
     })
@@ -146,9 +143,7 @@ impl Hub {
             .or_default()
             .clone();
         let mut link = slot.lock().await;
-        if let Some(active) = link.upgrade()
-            && !active.core.as_ref().is_some_and(core::Core::closed)
-        {
+        if let Some(active) = link.upgrade() {
             return Ok(active);
         }
         let bridge = Arc::new(
@@ -167,7 +162,7 @@ fn address() -> UsbmuxdAddr {
 
 // Query lockdown only for newly attached USB devices. The mux device id changes
 // across unplug/replug, even when both happen inside one polling interval.
-async fn describe(dev: UsbmuxdDevice, old: Option<Device>, force: bool) -> Option<Device> {
+async fn describe(dev: UsbmuxdDevice, old: Option<Device>) -> Option<Device> {
     if let Some(cached) = old
         && cached.transport_id == dev.device_id.to_string()
     {
@@ -181,7 +176,6 @@ async fn describe(dev: UsbmuxdDevice, old: Option<Device>, force: bool) -> Optio
     let mut d = parse_device(
         &json!({"Identifier":dev.udid,"ConnectionType":"USB","DeviceClass":field("DeviceClass"),
         "ProductVersion":field("ProductVersion"),"DeviceName":field("DeviceName"),"ProductType":field("ProductType")}),
-        force,
     )?;
     d.transport_id = dev.device_id.to_string();
     Some(d)
@@ -194,7 +188,6 @@ pub fn start(state: &Arc<AppState>) {
     }
     let state = Arc::downgrade(state);
     tokio::spawn(async move {
-        let force = mode == "wda";
         loop {
             let Some(st) = state.upgrade() else {
                 break;
@@ -218,7 +211,7 @@ pub fn start(state: &Arc<AppState>) {
             .map(|dev| {
                 let cached = old.iter().find(|d| d.serial[4..] == dev.udid).cloned();
                 async move {
-                    timeout(Duration::from_secs(4), describe(dev, cached, force))
+                    timeout(Duration::from_secs(4), describe(dev, cached))
                         .await
                         .ok()
                         .flatten()
@@ -239,9 +232,7 @@ pub fn start(state: &Arc<AppState>) {
 }
 
 struct Bridge {
-    provider: UsbmuxdProvider,
-    session: Option<String>,
-    core: Option<core::Core>,
+    core: core::Core,
     input: AsyncMutex<()>,
     last_call: Mutex<Option<Instant>>,
 }
@@ -254,147 +245,38 @@ impl Bridge {
             connection_type: Connection::Usb,
         }
         .to_provider(address(), "DroidBridge");
-        let (session, core) = if dev.device == "coredevice" {
-            let core = core::Core::open(&provider).await.map_err(|e| {
-                tr!(
-                    "iOS 投屏启动失败，请检查信任、开发者模式和开发者磁盘映像。{e}",
-                    "Check trust, Developer Mode and the developer disk image. {e}"
-                )
-            })?;
-            (None, Some(core))
-        } else {
-            let mut wda = WdaClient::new(&provider).with_timeout(Duration::from_secs(10));
-            let id = wda.start_session(None).await.map_err(|e| {
-                tr!(
-                    "请先在设备启动已签名的 WebDriverAgent（8100 端口）。{e}",
-                    "Start signed WebDriverAgent on the phone (port 8100). {e}"
-                )
-            })?;
-            if !valid_id(&id) {
-                return Err("Invalid WDA session".into());
-            }
-            (Some(id), None)
-        };
+        let core = core::Core::open(&provider)
+            .await
+            .map_err(core::setup_error)?;
         Ok(Self {
-            provider,
-            session,
             core,
             input: AsyncMutex::new(()),
             last_call: Mutex::new(None),
         })
     }
-    fn wda(&self) -> WdaClient<'_> {
-        WdaClient::new(&self.provider).with_timeout(Duration::from_secs(10))
-    }
-    async fn image(&self) -> Result<Vec<u8>> {
-        let bytes = if let Some(core) = &self.core {
-            core.image().await?
-        } else {
-            self.wda()
-                .screenshot(self.session.as_deref())
-                .await
-                .map_err(err)?
-        };
-        if bytes.len() > LIMIT {
-            return Err("iOS screenshot too large".into());
-        }
-        Ok(bytes)
-    }
-    async fn gesture(&self, a: Point, b: Point, ms: u32) -> Result<()> {
-        if let Some(core) = &self.core {
-            return core.gesture(a, b, ms).await;
-        }
-        let session = self.session.as_deref();
-        let client = self.wda();
-        let dims = client.window_size(session).await.map_err(err)?;
-        let size = |name: &str| {
-            dims[name]
-                .as_f64()
-                .filter(|n| *n >= 1.)
-                .ok_or("Invalid WDA window size")
-        };
-        let (w, h) = (size("width")?, size("height")?);
-        let point = |(x, y): Point| {
-            (
-                (x.clamp(0., 1.) * (w - 1.)).round(),
-                (y.clamp(0., 1.) * (h - 1.)).round(),
-            )
-        };
-        let (x, y) = point(a);
-        let (u, v) = point(b);
-        if (x - u).abs().max((y - v).abs()) < 3. {
-            if ms >= 500 {
-                client
-                    .touch_and_hold(ms as f64 / 1000., Some(x), Some(y), None, session)
-                    .await
-                    .map_err(err)
-            } else {
-                client
-                    .tap(Some(x), Some(y), None, session)
-                    .await
-                    .map_err(err)
-            }
-        } else {
-            client
-                .swipe(
-                    x as i64,
-                    y as i64,
-                    u as i64,
-                    v as i64,
-                    ms as f64 / 1000.,
-                    session,
-                )
-                .await
-                .map_err(err)
-        }
-    }
-    async fn text(&self, s: &str) -> Result<()> {
-        if s.len() > 65536 {
-            return Err("iOS text too long".into());
-        }
-        if let Some(core) = &self.core {
-            return core.text(s).await;
-        }
-        self.wda()
-            .send_keys(s, self.session.as_deref())
-            .await
-            .map_err(err)
-    }
-    async fn key(&self, key: u32) -> Result<()> {
-        if let Some(core) = &self.core {
-            return core.key(key).await;
-        }
-        match key {
-            3 => self
-                .wda()
-                .press_button("home", self.session.as_deref())
-                .await
-                .map_err(err),
-            66 => self.text("\n").await,
-            67 => self.text("\u{8}").await,
-            _ => Err("WDA supports home, enter and backspace".into()),
-        }
-    }
 }
 pub async fn capture(st: &AppState, s: &str) -> Result<Vec<u8>> {
-    st.mirrors.ios.agent(s).await?.image().await
+    st.mirrors.ios.agent(s).await?.core.image().await
 }
 pub async fn gesture(st: &AppState, s: &str, a: Point, b: Point, ms: u32) -> Result<()> {
     let link = st.mirrors.ios.agent(s).await?;
     let _guard = link.input.lock().await;
-    link.gesture(a, b, ms).await
+    link.core.gesture(a, b, ms).await
 }
 pub async fn key(st: &AppState, s: &str, code: u32) -> Result<()> {
     let link = st.mirrors.ios.agent(s).await?;
     let _guard = link.input.lock().await;
-    link.key(code).await
+    link.core.key(code).await
 }
 pub async fn type_text(st: &AppState, s: &str, text: &str, submit: bool) -> Result<()> {
     let link = st.mirrors.ios.agent(s).await?;
     let _guard = link.input.lock().await;
-    link.text(text).await?;
+    if text.len() > 65536 {
+        return Err("iOS text too long".into());
+    }
+    link.core.text(text).await?;
     if submit {
-        link.key(66).await?;
+        link.core.key(66).await?;
     }
     Ok(())
 }
@@ -436,24 +318,31 @@ fn publish(m: &Mirror, origin: Instant, flag: u8, data: &[u8]) {
     m.publish_video(frame.freeze(), flag == 1, flag == 2);
 }
 
-async fn video(m: &Mirror, link: &Bridge, config: Value, fps: u32) -> Result<()> {
+async fn video(m: &Mirror, link: &Bridge, source: &mut core::Source, fps: u32) -> Result<()> {
     let start = Instant::now();
+    let config = json!({"codec":source.codec()});
     publish(m, start, 1, config.to_string().as_bytes());
-    if let Some(core) = &link.core {
-        return core.stream(m).await;
+    if let core::Source::Display(media) = source {
+        let result = link.core.stream(m, media).await;
+        if result.is_ok() || !link.core.services().capture {
+            return result;
+        }
+        tracing::warn!("Display stream failed, switching to screenshots: {result:?}");
+        media.stop().await;
+        *source = core::Source::Images(Box::new(link.core.capture().await?));
+        m.publish_meta(metadata(m, source.codec()));
+        publish(m, start, 1, br#"{"codec":"image"}"#);
     }
-    // No capture queue: at most one request in flight for the entire mirror.
+    let core::Source::Images(capture) = source else {
+        unreachable!()
+    };
+    // One request in flight, shared by all viewers.
     let mut tick = tokio::time::interval(Duration::from_millis(1000 / fps.clamp(1, 10) as u64));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = (0, 0);
     loop {
         tick.tick().await;
-        let image = link.image().await?;
-        let size = image::ImageReader::new(std::io::Cursor::new(&image))
-            .with_guessed_format()
-            .map_err(err)?
-            .into_dimensions()
-            .map_err(err)?;
+        let (image, size) = capture.next(&link.core).await?;
         if size != last {
             m.publish_session(size.0, size.1);
             last = size;
@@ -467,20 +356,20 @@ async fn controls(
     link: &Bridge,
     mut ctl: tokio::sync::mpsc::Receiver<Cmd>,
 ) -> Result<()> {
-    let mut finger: Option<(i64, Point, Instant)> = None;
+    let mut fingers = core::Fingers::default();
     while let Some(cmd) = ctl.recv().await {
         let _guard = link.input.lock().await;
         let result = match cmd {
             Cmd::ResetVideo => {
-                if let Some(core) = &link.core {
-                    core.reset();
-                }
+                link.core.reset();
                 Ok(())
             }
-            Cmd::Ctl(Ctl::Text { text } | Ctl::Clipboard { text, .. }) => link.text(&text).await,
+            Cmd::Ctl(Ctl::Text { text } | Ctl::Clipboard { text, .. }) => {
+                link.core.text(&text).await
+            }
             Cmd::Ctl(Ctl::Key {
                 code, action: 0, ..
-            }) => link.key(code).await,
+            }) => link.core.key(code).await,
             Cmd::Ctl(Ctl::Touch {
                 action,
                 id,
@@ -491,26 +380,10 @@ async fn controls(
                 ..
             }) => {
                 let p = (x as f64 / w.max(1) as f64, y as f64 / h.max(1) as f64);
-                if action == 0 && finger.is_none() {
-                    finger = Some((id, p, Instant::now()));
-                }
-                let Some((down, from, at)) = finger else {
-                    continue;
-                };
-                if down != id {
-                    continue;
-                }
-                let end = matches!(action, 1 | 3);
-                if end {
-                    finger = None;
-                }
-                if let Some(core) = &link.core {
-                    core.contact(end, p).await
-                } else if action == 1 {
-                    let ms = at.elapsed().as_millis().min(5000) as u32;
-                    link.gesture(from, p, ms).await
-                } else {
-                    Ok(())
+                match fingers.update(id, action, p) {
+                    Ok(report) if !report.is_empty() => link.core.contacts(&report).await,
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e),
                 }
             }
             _ => Ok(()),
@@ -520,6 +393,10 @@ async fn controls(
         }
     }
     Ok(())
+}
+
+fn metadata(m: &Mirror, codec: &str) -> Value {
+    json!({"type":"meta","serial":m.serial,"kind":"ios","codec":codec,"audio":false})
 }
 
 async fn run(ctx: SourceCtx) -> Result<()> {
@@ -533,30 +410,30 @@ async fn run(ctx: SourceCtx) -> Result<()> {
     } = ctx;
     let init = async {
         let link = state.mirrors.ios.open(&mirror.serial).await?;
-        let config = if link.session.is_some() {
-            json!({"codec":"image"})
-        } else {
-            json!({"codec":"hev1.1.6.L93.B0"})
-        };
-        Ok::<_, String>((link, config))
+        let source = link.core.source().await.map_err(core::setup_error)?;
+        Ok::<_, String>((link, source))
     };
     let start = tokio::select! { _=&mut stop=>return Ok(()), v=init=>v };
-    let (link, config) = match start {
+    let (link, mut source) = match start {
         Ok(pair) => pair,
         Err(e) => {
             let _ = ready.send(Err(e.clone()));
             return Err(e);
         }
     };
-    mirror.publish_meta(json!({"type":"meta","serial":mirror.serial,"kind":"ios","codec":config["codec"],"audio":false}));
+    mirror.publish_meta(metadata(&mirror, source.codec()));
     let _ = ready.send(Ok(()));
-    tokio::select! {
+    let result = tokio::select! {
         _=&mut stop=>Ok(()),
         _=mirror::agent_events(mirror.clone(), state)=>Ok(()),
         _=mirror::idle_ticker(mirror.clone())=>Ok(()),
         result=controls(&mirror,&link,ctl)=>result,
-        result=video(&mirror,&link,config,opts.max_fps)=>result,
+        result=video(&mirror,&link,&mut source,opts.max_fps)=>result,
+    };
+    if let core::Source::Display(media) = &mut source {
+        media.stop().await;
     }
+    result
 }
 
 #[cfg(test)]
@@ -565,16 +442,20 @@ mod tests {
     #[test]
     fn inventory_is_usb_only_and_selects_backend() {
         let mut v = json!({"DeviceClass":"iPhone","ConnectionType":"USB","UniqueDeviceID":"00008030-123456789ABCDEF0","ProductVersion":"27.1"});
-        let d = parse_device(&v, false).unwrap();
+        let d = parse_device(&v).unwrap();
         assert_eq!(d.device, "coredevice");
         assert_eq!(serde_json::to_value(&d).unwrap()["kind"], "ios");
-        assert_eq!(parse_device(&v, true).unwrap().device, "wda");
+        for version in ["18.0", "26.6", "27.2"] {
+            v["ProductVersion"] = json!(version);
+            assert_eq!(parse_device(&v).unwrap().device, "coredevice");
+        }
         v["ProductVersion"] = json!("16.7");
-        assert_eq!(parse_device(&v, false).unwrap().device, "wda");
+        assert!(parse_device(&v).is_none());
+        v["ProductVersion"] = json!("26.6");
         v["ConnectionType"] = json!("Network");
-        assert!(parse_device(&v, false).is_none());
+        assert!(parse_device(&v).is_none());
         v["ConnectionType"] = json!("USB");
         v["UniqueDeviceID"] = json!("../not-a-device");
-        assert!(parse_device(&v, false).is_none());
+        assert!(parse_device(&v).is_none());
     }
 }

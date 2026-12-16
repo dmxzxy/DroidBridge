@@ -1,6 +1,6 @@
 [package]
 name = "droidbridge"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 description = "Mirror and control Android devices attached to any computer on your LAN, from a desktop app or browser."
 repository = "https://github.com/dmxzxy/DroidBridge"
@@ -17,7 +17,8 @@ fast_image_resize = { version = "6.2", features = ["image"] }
 futures-util = "0.3.34"
 h2 = "0.4"
 http = "1"
-idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "display_stream", "wda"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "display_stream", "amfi", "mobile_image_mounter", "tss", "cryptexd"] }
+plist = "1"
 uuid = { version = "1", features = ["v4"] }
 if-addrs = "0.15.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

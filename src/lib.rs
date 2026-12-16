@@ -13,6 +13,8 @@ pub mod files;
 pub mod harmony;
 pub mod hdc;
 mod ios;
+#[doc(hidden)]
+pub use ios::setup::probe as ios_probe;
 pub mod icon;
 pub mod link;
 pub mod logcat;
@@ -561,6 +563,7 @@ fn router(state: Shared) -> Router {
         .route("/ws/perf", get(ws_perf))
         .route("/mcp", post(mcp::handle).get(mcp::handle_get).delete(mcp::handle_get))
         .route("/api/agent/exec", post(agent_exec))
+        .route("/api/ios/setup", post(ios_setup).layer(DefaultBodyLimit::max(24 << 20)))
         .route("/api/files/list", post(files_list))
         .route("/api/files/mkdir", post(files_mkdir))
         .route("/api/files/rename", post(files_rename))
@@ -2050,7 +2053,8 @@ where
             Ok(p) => p,
             Err(r) => return r,
         };
-        return match peers::forward(&peer, method, path, body, std::time::Duration::from_secs(60)).await {
+        let seconds = if path.starts_with("/api/ios/setup?") && path.ends_with("&action=mount_ddi") { 315 } else { 60 };
+        return match peers::forward(&peer, method, path, body, std::time::Duration::from_secs(seconds)).await {
             Ok((code, b)) => peer_reply(code, "application/json".into(), b),
             Err(e) => err(StatusCode::BAD_GATEWAY, e),
         };
@@ -2432,6 +2436,22 @@ pub struct PauseReq {
     serial: String,
     paused: bool,
 }
+async fn ios_setup(State(st): State<Shared>, ident: Option<axum::Extension<access::Ident>>, Query(q): Query<HashMap<String,String>>, body: Bytes) -> Response {
+    if let Err(r) = require_manage(&ident) { return r; }
+    let serial = q.get("serial").cloned().unwrap_or_default();
+    let action = q.get("action").cloned().unwrap_or_default();
+    if !ios::matches(&serial) || !matches!(action.as_str(), "status" | "reveal" | "mount_ddi") || (action != "mount_ddi" && !body.is_empty()) {
+        return err(StatusCode::BAD_REQUEST, "Invalid iOS request");
+    }
+    let path = format!("/api/ios/setup?serial={}&action={action}", util::url_encode(&serial));
+    let state = st.clone();
+    let data = body.clone();
+    local_or_peer(&st, &q, "POST", &path, &body, || async move {
+        tokio::time::timeout(std::time::Duration::from_secs(if action == "mount_ddi" { 300 } else { 35 }), ios::setup::execute(&state, &serial, &action, data))
+            .await.map_err(|_| "iOS setup timed out".to_string())?
+    }).await
+}
+
 async fn agent_pause(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
     let st2 = st.clone();
     let b = body.clone();

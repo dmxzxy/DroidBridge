@@ -7,7 +7,7 @@
 ![DroidBridge](docs/screenshots/zh/1-desktop-dark.png)
 
 - **投屏与操作**：基于 [scrcpy](https://github.com/Genymobile/scrcpy) 的设备端硬件编码，低延迟；支持点击、多指触控、滚轮、键盘、剪贴板、截图、录屏
-- **[iOS USB 投屏（实验性）](docs/ios.zh-CN.md)** 使用内置 Rust 后端。iOS 27 及以上优先通过 CoreDevice 连接，旧版可连接已运行的 WebDriverAgent。需要设备端准备，尚未完成真机验收。
+- **[iOS USB 投屏（实验性）](docs/ios.zh-CN.md)** 面向 iOS / iPadOS 18 及以上设备。内置 Rust CoreDevice 后端，初始化向导可检测开发者模式、校验并挂载开发者镜像，按设备实际服务选择 HEVC 视频流或截图帧。真机兼容性仍待验证。
 - **多电脑统一管理**：每台插着手机的电脑运行一个 DroidBridge；同一局域网内的电脑会被自动发现，点一下即可添加
 - **无线 adb**：扫码或配对码配对（Android 11+）、按 IP 连接，或把 USB 设备切换为无线
 - **断线自动重连**：重新插拔、手机重启或 Wi-Fi 断开后自动恢复投屏；同一台手机另有 USB / 无线连接时会自动切换过去
@@ -328,7 +328,7 @@ sh tools/package-linux.sh 0.2.0             # Linux
 - 崩溃 / ANR 捕获
 - AI：把操作录成可重复执行的脚本、等待元素出现、多设备并行执行
 - 性能数据记录与导出
-- iOS 设备（基于 WebDriverAgent）
+- 验证不同型号 iPhone 和 iPad 的 CoreDevice 投屏和触控兼容性
 
 [投屏与 MCP 性能实测](docs/performance.zh-CN.md)包含优化前后对比、96 路模拟设备压力测试和复跑方法。
 

@@ -7,7 +7,7 @@ See and control Android and HarmonyOS devices connected to local or remote compu
 ![DroidBridge](docs/screenshots/en/1-desktop-dark.png)
 
 - **Mirror & control** — low-latency hardware-encoded mirroring powered by [scrcpy](https://github.com/Genymobile/scrcpy); touch, multi-touch, scroll, keyboard, clipboard, screenshots, screen recording
-- **[Experimental iOS USB support](docs/ios.zh-CN.md)** uses native Rust with CoreDevice on prepared iOS 27+ devices or a running, signed WebDriverAgent on older systems. Physical devices still need validation.
+- **[Experimental iOS USB support](docs/ios.zh-CN.md)** targets iOS and iPadOS 18+ with a native Rust CoreDevice backend. The setup wizard checks Developer Mode, prepares a verified developer disk image and reports available display, screenshot and touch services. Physical device validation is pending.
 - **Many computers, one view** — run DroidBridge on every computer with phones attached; computers on the same LAN are discovered automatically and added with one click
 - **Wireless adb** — pair with a QR code or pairing code (Android 11+), connect by IP, or switch a USB device to Wi-Fi
 - **Auto-reconnect** — after a cable is re-plugged, the device reboots or Wi-Fi drops, mirroring resumes by itself (and falls back to USB / Wi-Fi if the same phone is reachable another way)
@@ -409,6 +409,7 @@ examples/fakeadb.rs fake adb used by tests (simulated device storage)
 | `GET /api/files/preview?serial=&path=&thumb=&peer=` | File contents for preview; `thumb=` returns a JPEG thumbnail of an image |
 | `POST /api/files/install` `{"serial","path"}` | Install an APK that is on the device |
 | `POST /api/apps?peer=` `{"serial"}` | Installed apps (`pkg`, `name`, `system`, `running`) |
+| `POST /api/ios/setup?peer=&serial=&action=` | Management access required. Use `status`, `reveal` or `mount_ddi` (optional ZIP body up to 24 MiB). |
 | `POST /api/apps/action?peer=` `{"serial","pkg","action"}` | `launch` / `stop` / `clear` / `uninstall` |
 
 Binary messages on `/ws/stream` are `[flags u8][pts u64 BE][H.264 Annex-B]` (flags bit0 = config packet, bit1 = key frame, bit2 = audio packet). Control messages are JSON, e.g. `{"t":"touch","action":0,"id":-2,"x":100,"y":200,"w":720,"h":1600}`; see `src/control.rs`.
@@ -418,7 +419,7 @@ Binary messages on `/ws/stream` are `[flags u8][pts u64 BE][H.264 Annex-B]` (fla
 - Crash / ANR capture
 - AI: record actions as replayable scripts, wait for elements, run on many devices in parallel
 - Performance recording and export
-- iOS devices (via WebDriverAgent)
+- Validate CoreDevice mirroring and input across iPhone and iPad models
 
 [Performance measurements](docs/performance.zh-CN.md) include before-and-after comparisons, a 96-device simulation and reproduction steps in Chinese.
 

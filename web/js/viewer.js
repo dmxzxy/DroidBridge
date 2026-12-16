@@ -605,6 +605,13 @@ class Viewer {
     this.recovering = true;
     this.setDot('warn');
     const reason = this.lastError || t('连接已断开');
+    if (this.ios && !this.gotFrame && /DDI|Developer Mode|开发者模式|开发者镜像|developer disk image/i.test(reason)) {
+      this.recovering = false;
+      this.setDot('bad');
+      this.showOverlay(reason, { retry: true, extra: h('button', { class: 'btn primary', type: 'button',
+        onclick: () => iosSetup(this.host, this.dev) }, LANG === 'en' ? 'iPhone setup' : 'iPhone 初始化') });
+      return;
+    }
     const stop = () => { this.recovering = false; this.setDot('bad'); this.showOverlay(reason, { retry: true }); };
     const wait = (text) => this.showOverlay(text, { spin: true, extra: h('button', { class: 'btn', type: 'button', onclick: stop }, t('停止自动重连')) });
     let delay = Math.min(1000 * 2 ** Math.max(0, this.fails - 1), 8000);
@@ -879,7 +886,7 @@ class Viewer {
         if (m.state === 'on') { if (this.audioOut) this.audioOut.close(); this.audioOut = new AudioOut(m.codec === 'raw' ? 'raw' : 'opus'); this.audioBtn.title = t('转发声音'); }
         else { toast(m.msg, { ms: 5000 }); this.audioBtn.title = m.msg; this.audioBtn.classList.remove('on'); }
         break;
-      case 'log': console.log('[' + this.dev.serial + ']', m.msg); break;
+      case 'log': if (this.ios && /HID|DDI/.test(m.msg) && Date.now() - (this.iosWarnAt || 0) > 5000) { this.iosWarnAt = Date.now(); toast(m.msg); } console.log('[' + this.dev.serial + ']', m.msg); break;
       case 'agent': this.onAgent(m); break;
       case 'clipboard':
         // 手机剪贴板同步到电脑：默认静默，设置里开了“剪贴板同步时提示”才提示
@@ -935,7 +942,12 @@ class Viewer {
     try {
       const cfg = JSON.parse(new TextDecoder().decode(data)), old = this.iosConfig;
       this.iosConfig = cfg;
-      if (cfg.codec === 'image') return;
+      if (cfg.codec === 'image') {
+        if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
+        this.decoder = null; this.decoderReady = this.iosDecodeFailed = false;
+        if (old && old.codec !== 'image') this.gotFrame = false;
+        return;
+      }
       if (this.decoderReady && old?.codec === cfg.codec) return;
       this.ensureDecoder();
       // The native depacketizer keeps VPS/SPS/PPS in-band (HEVC Annex B).
@@ -959,7 +971,7 @@ class Viewer {
     finally { this.decodingImage = false; }
   }
   onBinary(buf) {
-    if ((!this.ios && !window.VideoDecoder) || buf.byteLength < 9 || this.iosDecodeFailed) return;
+    if ((!this.ios && !window.VideoDecoder) || buf.byteLength < 9 || (this.iosDecodeFailed && !(new Uint8Array(buf)[0] & 1))) return;
     this.bytes += buf.byteLength;
     const dv = new DataView(buf);
     const flags = dv.getUint8(0);
@@ -1580,7 +1592,7 @@ function openViewer(hst, dev) {
   if (isMobile()) document.body.classList.add('viewing');
   const existing = findViewer(hst, dev);
   if (existing) { existing.root.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); return; }
-  if (!window.VideoDecoder && !(dev.kind === 'ios' && dev.device === 'wda')) { showNotice(); toast(t('当前浏览器无法解码视频')); document.body.classList.remove('viewing'); return; }
+  if (!window.VideoDecoder && dev.kind !== 'ios') { showNotice(); toast(t('当前浏览器无法解码视频')); document.body.classList.remove('viewing'); return; }
   const v = new Viewer(hst, dev);
   viewers.set(key, v);
   pluginViewerUpdate(v);

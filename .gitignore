@@ -2,6 +2,7 @@
 /dist
 /tmp
 /data
+/design
 tmp_*
 /third_party/platform-tools/
 /docs/check-*.png

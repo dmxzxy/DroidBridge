@@ -313,7 +313,7 @@ function devRow(hst, d, modelCnt, showHostTag) {
   }, h('span', { class: 'dot ' + (ready ? 'ok' : 'warn') }),
     h('div', { class: 't' }, h('b', {}, alias || d.model || d.serial)),
     d.wireless ? h('span', { class: 'wl', html: svg('wifi') }) : null,
-    d.kind === 'ios' ? h('span', { class: 'meta-tag' }, 'iOS ' + d.product + (d.device === 'wda' ? ' · WDA' : '')) : null,
+    d.kind === 'ios' ? h('span', { class: 'meta-tag' }, 'iOS ' + d.product) : null,
     d.kind === 'harmony' ? h('span', { class: 'meta-tag' }, t('鸿蒙')) : null,
     tagText ? h('span', { class: 'meta-tag' }, tagText) : null,
     showHostTag && hst.remote ? h('span', { class: 'meta-tag host-tag', title: hst.name }, hst.name) : null,
@@ -383,6 +383,80 @@ function flatDevRows(local, remotes) {
 }
 
 /** 设备菜单项：不打开投屏也能管理应用和文件 */
+function iosSetup(hst, dev) {
+  const tr = (zh, en) => LANG === 'en' ? en : zh;
+  const label = (v, yes, no) => v == null ? tr('未知', 'Unknown') : v ? yes : no;
+  const note = h('div', { class: 'hint', role: 'status', style: 'white-space:pre-wrap;overflow-wrap:anywhere' });
+  const mode = h('b'), ddi = h('b'), services = h('div', { class: 'hint' });
+  const button = (label, fn) => h('button', { class: 'btn', type: 'button', onclick: fn }, label);
+  const reveal = button(tr('在手机设置中显示入口', 'Show option in Settings'), () => call('reveal'));
+  const refresh = button(tr('检测服务', 'Check services'), () => call('status'));
+  const prepare = async body => {
+    if (current.ddi_mounted && !await confirmDialog(tr('更换开发者镜像', 'Replace developer image'),
+      tr('若版本不匹配或无法识别，将卸载现有 DDI。请先关闭其他调试工具。', 'An unknown or different DDI will be removed. Close other debugging tools first.'),
+      tr('继续', 'Continue'))) return;
+    await call('mount_ddi', body);
+  };
+  const mount = button(tr('准备并挂载 DDI', 'Prepare and mount DDI'), () => prepare());
+  const file = h('input', { type: 'file', accept: '.zip', hidden: true, onchange: () => {
+    const zip = file.files[0]; file.value = '';
+    if (!zip) return;
+    if (zip.size === 0 || zip.size > 24 * 1024 * 1024) { note.textContent = tr('请选择 24 MiB 以内的非空 ZIP。', 'Select a nonempty ZIP up to 24 MiB.'); return; }
+    prepare(zip);
+  } });
+  const local = button(tr('选择本地 ZIP', 'Select local ZIP'), () => file.click());
+  const open = button(tr('开始投屏', 'Mirror'), () => {
+    dlg.close();
+    const v = findViewer(hst, dev);
+    if (v) v.reconnect(); else openViewer(hst, dev);
+  });
+  open.classList.add('primary');
+  const dlg = dialog({
+    title: tr('iPhone 初始化', 'iPhone setup'),
+    desc: [hst.name, dev.model, 'iOS ' + dev.product].filter(Boolean).join(' · '),
+    body: [
+      field(tr('1　开发者模式', '1　Developer Mode'), mode,
+        tr('解锁并信任电脑。显示入口后，在设置 → 隐私与安全性 → 开发者模式中开启。手机重启后确认，再点检测服务。', 'Unlock and trust the computer. In Settings → Privacy & Security, enable Developer Mode, restart and confirm. Check again here.')),
+      reveal,
+      field(tr('2　开发者镜像（DDI）', '2　Developer disk image (DDI)'), ddi,
+        tr('首次从 GitHub 下载 27B52 并校验，之后复用节点缓存。个性化可能需连接 Apple。也可选择同版本 ZIP。', 'Downloads and verifies 27B52 from GitHub once per host. Personalization may contact Apple. A matching ZIP also works.')),
+      h('div', {}, file, mount, ' ', local), services, note
+    ],
+    actions: [button(t('关闭'), () => dlg.close()), refresh, open]
+  });
+  let current = {};
+  async function call(action, body) {
+    for (const item of [refresh, reveal, mount, local, open]) item.disabled = true;
+    note.textContent = action === 'mount_ddi' ? tr('正在准备、校验并挂载镜像，请保持 USB 连接…', 'Preparing, verifying and mounting the DDI. Keep USB connected…') : tr('正在连接设备…', 'Contacting device…');
+    try {
+      const q = new URLSearchParams({ peer: hst.id, serial: dev.serial, action });
+      const r = await api('/api/ios/setup?' + q, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } });
+      if (!r || (action === 'reveal' ? !r.revealed : !r.services)) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
+      if (action === 'reveal') {
+        note.textContent = tr('请重新打开手机的「隐私与安全性」，滑到底部查看。', 'Reopen Privacy & Security and scroll to the bottom.');
+      } else {
+        current = r;
+        const caps = r.services;
+        const video = caps.display ? 'HEVC' : caps.capture ? tr('截图帧', 'Screenshots') : tr('无画面服务', 'No display or capture');
+        services.textContent = [video, caps.hid ? tr('触控可用', 'HID available') : tr('未发现触控服务', 'HID unavailable')].join(' · ');
+        note.textContent = (r.warnings || []).join('\n') || (r.ddi_mounted && (!caps.hid || !(caps.display || caps.capture))
+          ? tr('请等待几秒再检测服务。若仍缺少服务，请检查镜像和系统兼容性。', 'Check services again in a few seconds. If still missing, check DDI and OS compatibility.') : '');
+      }
+    } catch (e) {
+      note.textContent = e.status === 404 || e.status === 405 ? tr('请更新连接手机的电脑上的 DroidBridge。', 'Update DroidBridge on the USB host.') : e.message;
+    } finally {
+      mode.textContent = label(current.developer_mode, tr('已开启', 'Enabled'), tr('未开启', 'Disabled'));
+      ddi.textContent = [label(current.ddi_mounted, tr('已挂载', 'Mounted'), tr('未挂载', 'Not mounted')), current.ddi_version, current.ddi_kind].filter(Boolean).join(' · ');
+      refresh.disabled = false;
+      reveal.disabled = current.developer_mode === true;
+      const video = current.services?.display || current.services?.capture;
+      mount.disabled = local.disabled = !current.services || current.developer_mode === false || !!(current.ddi_mounted && video && current.services.hid);
+      open.disabled = current.developer_mode === false || !video;
+    }
+  }
+  call('status');
+}
+
 function deviceItems(hst, dev) {
   const ready = dev.state === 'device';
   const open = findViewer(hst, dev);
@@ -391,7 +465,7 @@ function deviceItems(hst, dev) {
       ? { icon: 'x', label: t('关闭投屏'), fn: () => open.close() }
       : { icon: 'phone', label: t('开始投屏'), fn: () => openViewer(hst, dev) }) : null,
     ready ? '-' : null,
-    ...(dev.kind === 'ios' ? [] : [
+    ...(dev.kind === 'ios' ? [{ icon: 'sliders', label: LANG === 'en' ? 'iPhone setup' : 'iPhone 初始化', fn: () => iosSetup(hst, dev) }] : [
     ready ? { icon: 'grid', label: t('应用管理…'), fn: () => appsDialog(hst, dev) } : null,
     ready ? { icon: 'folder', label: t('文件管理…'), fn: () => open ? open.toggleFiles(true) : filesDialog(hst, dev) } : null,
     ready ? '-' : null,
