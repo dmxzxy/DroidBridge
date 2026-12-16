@@ -862,10 +862,20 @@ mod tests {
 
     #[test]
     fn setup_error_classifies_common_apple_failures() {
-        assert!(setup_error("MediaInUse".into()).contains("Xcode"));
-        assert!(setup_error("GetProhibited".into()).contains("锁屏"));
-        assert!(setup_error("DeveloperMode disabled".into()).contains("开发者模式"));
-        assert!(setup_error("InvalidHostID".into()).contains("信任"));
-        assert!(setup_error("usbmuxd connect failed".into()).contains("usbmuxd"));
+        // 提示文字随语言变化，两种语言都要断言（CI 机器是英文区域）
+        use crate::i18n::REQUEST_EN;
+        let zh = |e: &str| REQUEST_EN.sync_scope(false, || setup_error(e.into()));
+        let en = |e: &str| REQUEST_EN.sync_scope(true, || setup_error(e.into()));
+        assert!(zh("MediaInUse").contains("Xcode") && en("MediaInUse").contains("Xcode"));
+        assert!(zh("GetProhibited").contains("锁屏") && en("GetProhibited").contains("locked"));
+        assert!(
+            zh("DeveloperMode disabled").contains("开发者模式")
+                && en("DeveloperMode disabled").contains("Developer Mode")
+        );
+        assert!(zh("InvalidHostID").contains("信任") && en("InvalidHostID").contains("Trust"));
+        assert!(
+            zh("usbmuxd connect failed").contains("usbmuxd")
+                && en("usbmuxd connect failed").contains("usbmuxd")
+        );
     }
 }
