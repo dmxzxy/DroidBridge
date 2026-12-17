@@ -1,11 +1,15 @@
 //! iOS CoreDevice keyboard, smart typing, scroll, orientation, clipboard, and HID auth-gate helpers.
-use super::{Point, Result, core::Core, err};
+use super::{
+    Point, Result,
+    core::{Core, ScreenOrientation, display_to_physical_norm},
+    err,
+};
 use idevice::{
     ReadWrite,
     core_device::{self as cd, display_stream as dsp},
 };
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
@@ -160,38 +164,35 @@ pub(super) async fn type_smart(core: &Core, text: &str) -> Result<()> {
 
     let mut slot = core.touch.lock().await;
     for attempt in 0..2 {
-        let reused = slot.is_some();
-        if slot.is_none() {
-            *slot = Some(core.connect_hid().await?);
-        }
-        let hid = slot.as_mut().unwrap();
+        let reused = slot
+            .as_ref()
+            .is_some_and(|s| s.keyboard.as_ref().is_some_and(|kb| kb.is_active()));
+        let (hid, kb) = core.ensure_keyboard(&mut slot).await?;
         let res = async {
-            let mut kb = hid.create_main_keyboard().await.map_err(err)?;
-            let mut result = Ok(());
             for &(shift, key) in &keys {
-                let press = if shift {
-                    hid.set_main_keyboard_usages(&mut kb, [shift_usage, key])
+                if shift {
+                    hid.set_main_keyboard_usages(kb, [shift_usage])
                         .await
+                        .map_err(err)?;
+                    sleep(Duration::from_millis(8)).await;
+                    hid.set_main_keyboard_usages(kb, [shift_usage, key])
+                        .await
+                        .map_err(err)?;
+                    sleep(Duration::from_millis(14)).await;
+                    hid.set_main_keyboard_usages(kb, [shift_usage])
+                        .await
+                        .map_err(err)?;
+                    sleep(Duration::from_millis(8)).await;
                 } else {
-                    hid.set_main_keyboard_usages(&mut kb, [key]).await
-                };
-                if let Err(e) = press {
-                    result = Err(err(e));
-                    break;
+                    hid.set_main_keyboard_usages(kb, [key]).await.map_err(err)?;
+                    sleep(Duration::from_millis(14)).await;
                 }
-                sleep(Duration::from_millis(12)).await;
-                if let Err(e) = hid
-                    .set_main_keyboard_usages(&mut kb, std::iter::empty())
+                hid.set_main_keyboard_usages(kb, std::iter::empty())
                     .await
-                {
-                    result = Err(err(e));
-                    break;
-                }
+                    .map_err(err)?;
                 sleep(Duration::from_millis(12)).await;
             }
-            let reset = hid.reset_main_keyboard(&mut kb).await.map_err(err);
-            let remove = hid.remove_main_keyboard(&mut kb).await.map_err(err);
-            result.and(reset).and(remove)
+            Ok(())
         }
         .await;
         if res.is_ok() {
@@ -272,12 +273,18 @@ pub(super) async fn scroll(
     }
     if core.services().buttons {
         let mut buttons = core.buttons.lock().await;
+        if buttons
+            .as_ref()
+            .is_some_and(|(_, last)| last.elapsed() >= Duration::from_secs(45))
+        {
+            *buttons = None;
+        }
         if buttons.is_none()
             && let Ok(client) = core.service::<cd::IndigoHidClient<Wire>>().await
         {
-            *buttons = Some(client);
+            *buttons = Some((client, Instant::now()));
         }
-        if let Some(indigo) = buttons.as_mut() {
+        if let Some((indigo, last_used)) = buttons.as_mut() {
             let dx = f64::from(hs);
             let dy = f64::from(vs);
             let sent = async {
@@ -308,7 +315,10 @@ pub(super) async fn scroll(
             }
             .await;
             match sent {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    *last_used = Instant::now();
+                    return Ok(());
+                }
                 Err(e) => {
                     tracing::debug!("iOS Indigo scroll failed, falling back to touch drag: {e}");
                     *buttons = None;
@@ -317,7 +327,10 @@ pub(super) async fn scroll(
         }
     }
     if let Some((from, to)) = scroll_drag_points(x, y, w, h, hs, vs) {
-        core.gesture(from, to, 120).await?;
+        let orient = core.orientation();
+        let p_from = display_to_physical_norm(from, w, h, orient);
+        let p_to = display_to_physical_norm(to, w, h, orient);
+        core.gesture(p_from, p_to, 120).await?;
     }
     Ok(())
 }
@@ -335,7 +348,8 @@ fn orientation_name(o: &cd::Orientation) -> String {
 }
 
 /// Rotate the iOS device 90 degrees via `com.apple.coredevice.devicecontrol`.
-pub(super) async fn rotate(core: &Core, clockwise: bool) -> Result<String> {
+/// Returns `(orientation_name, locked)`.
+pub(super) async fn rotate(core: &Core, clockwise: bool) -> Result<(String, bool)> {
     let mut client: cd::OrientationServiceClient<Wire> = core.service().await?;
     let dir = if clockwise {
         cd::RotationDirection::Right
@@ -350,7 +364,34 @@ pub(super) async fn rotate(core: &Core, clockwise: bool) -> Result<String> {
         cd::Orientation::FaceUp | cd::Orientation::FaceDown => &state.non_flat_orientation,
         _ => &state.orientation,
     };
-    Ok(orientation_name(target))
+    let mapped = ScreenOrientation::from_device_orientation(target);
+    if mapped != ScreenOrientation::Unknown {
+        core.set_orientation(mapped);
+    }
+    Ok((orientation_name(target), state.locked))
+}
+
+/// Poll the active UI interface orientation periodically so landscape games / auto-rotation
+/// keep physical touchscreen coordinate mapping accurate without user intervention.
+pub(super) async fn watch_orientation(core: &Core) {
+    let mut failures = 0u32;
+    loop {
+        match core.query_orientation().await {
+            Ok(_) => {
+                failures = 0;
+                sleep(Duration::from_millis(600)).await;
+            }
+            Err(e) => {
+                tracing::debug!("iOS orientation poll failed: {e}");
+                failures += 1;
+                if failures >= 5 {
+                    sleep(Duration::from_secs(5)).await;
+                } else {
+                    sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
 }
 
 /// Extract the highest-priority non-empty inline UTF-8 text entry from a pasteboard snapshot.
@@ -489,6 +530,9 @@ pub(super) async fn watch_clipboard(core: &Core, mirror: &crate::mirror::Mirror)
                         && last_text.as_deref() != Some(text.as_str())
                     {
                         last_text = Some(text.clone());
+                        if core.is_recent_injected_clip(&text) {
+                            continue;
+                        }
                         mirror.broadcast(&crate::mirror::text(json!({
                             "type": "clipboard",
                             "text": text,
@@ -588,9 +632,9 @@ impl Drop for DisplayGate {
 }
 
 /// Check whether `dtuhidd` already has registered HID surfaces; if empty and `DisplayService`
-/// is available, open a silent `DisplayGate` to authenticate HID routing.
-pub(super) async fn ensure_hid_gate(core: &Core) -> Option<DisplayGate> {
-    if !core.services().display {
+/// is available on iOS 27+, open a silent `DisplayGate` to authenticate HID routing.
+pub(super) async fn ensure_hid_gate(core: &Core, major: u32) -> Option<DisplayGate> {
+    if major < 27 || !core.services().display {
         return None;
     }
     let needs_gate = match core.list_hid_surfaces().await {

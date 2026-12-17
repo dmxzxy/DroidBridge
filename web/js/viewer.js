@@ -212,11 +212,7 @@ class Viewer {
       ib('recent', t('最近任务'), key(AKEY.APP_SWITCH)));
     // 拖文件进来时提示“松开以安装”，松开后在同一块地方显示进度和结果
     this.dropTxt = h('span', { class: 'drop-txt' }, this.dropHint());
-    const rotate = ib('rotate', t('旋转屏幕'), () => {
-      if (!this.ios) return this.send({ t: 'cmd', name: 'rotate' });
-      this.manualTurn = ((this.manualTurn || 0) + 90) % 360;
-      this.requestKeyFrame();
-    });
+    const rotate = ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' }));
     rotate.hidden = this.harmony;
     this.dropIco = h('span', { class: 'drop-ico', html: svg('check') });
     this.dropEl = h('div', { class: 'drop' }, h('span', { class: 'spin' }), this.dropIco, this.dropTxt);
@@ -656,7 +652,7 @@ class Viewer {
     if (this.decoder && this.decoder.state !== 'closed') try { this.decoder.close(); } catch {}
     this.decoder = null; this.decoderReady = false;
     this.iosConfig = this.nextImage = this.pendingConfig = null;
-    this.iosRotation = 0; this.streamRotation = 0; this.iosDecodeFailed = false;
+    this.iosRotation = 0; this.streamRotation = 0; this.manualTurn = 0; this.rawW = 0; this.rawH = 0; this.iosDecodeFailed = false;
     this.updateIosMode();
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
@@ -894,19 +890,26 @@ class Viewer {
       // 服务端发来的简短提示，例如控制通道还在启动时点了画面
       case 'notice': toast(m.msg); break;
       case 'meta': this.setDevNav(m.nav_buttons === true); if (m.device_name && !(typeof devAliasOf === 'function' && devAliasOf(this.dev))) this.nameEl.textContent = m.device_name; this.showOverlay(t('等待画面…'), { spin: true }); break;
-      case 'session':
-        this.vw = m.width; this.vh = m.height;
+      case 'session': {
+        if (this.ios && this.rawW && this.rawH && (m.width > m.height) !== (this.rawW > this.rawH)) {
+          this.manualTurn = 0;
+        }
+        this.rawW = m.width; this.rawH = m.height;
+        const turn = this.ios ? ((this.streamRotation || 0) + (this.manualTurn || 0)) % 360 : 0;
+        const w = turn % 180 ? m.height : m.width, ht = turn % 180 ? m.width : m.height;
+        this.vw = w; this.vh = ht;
         // 会话实际使用的参数（由第一个观看者的设置决定）
         this.sessionOpts = m.opts || null;
-        if (this.canvas.width !== m.width || this.canvas.height !== m.height) { this.canvas.width = m.width; this.canvas.height = m.height; }
+        if (this.canvas.width !== w || this.canvas.height !== ht) { this.canvas.width = w; this.canvas.height = ht; }
         this.fit();
         break;
+      }
       case 'error': this.lastError = m.msg; break;
       case 'audio':
         if (m.state === 'on') { if (this.audioOut) this.audioOut.close(); this.audioOut = new AudioOut(m.codec === 'raw' ? 'raw' : 'opus'); this.audioBtn.title = t('转发声音'); }
         else { toast(m.msg, { ms: 5000 }); this.audioBtn.title = m.msg; this.audioBtn.classList.remove('on'); }
         break;
-      case 'log': if (this.ios && /HID|DDI/.test(m.msg) && Date.now() - (this.iosWarnAt || 0) > 5000) { this.iosWarnAt = Date.now(); toast(m.msg); } console.log('[' + this.dev.serial + ']', m.msg); break;
+      case 'log': if (this.ios && /HID|DDI|剪贴板|Pasteboard|keyboard/i.test(m.msg) && Date.now() - (this.iosWarnAt || 0) > 5000) { this.iosWarnAt = Date.now(); toast(m.msg); } console.log('[' + this.dev.serial + ']', m.msg); break;
       case 'rotation':
         this.streamRotation = ((Number(m.rotation) || 0) % 360 + 360) % 360;
         break;
@@ -1098,6 +1101,10 @@ class Viewer {
     const f = this.pendingFrame; if (!f) return;
     this.pendingFrame = null;
     const fw = f.displayWidth || f.width, fh = f.displayHeight || f.height;
+    if (this.ios && this.rawW && this.rawH && (fw > fh) !== (this.rawW > this.rawH)) {
+      this.manualTurn = 0;
+    }
+    this.rawW = fw; this.rawH = fh;
     const turn = ((this.streamRotation || 0) + (this.manualTurn || 0)) % 360;
     this.iosRotation = (360 + turn) % 360;
     const w = turn % 180 ? fh : fw, ht = turn % 180 ? fw : fh;

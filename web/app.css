@@ -665,6 +665,49 @@ dialog.gallery .dlg-d{flex:none}
 .step>span:first-child{width:16px;height:16px;display:grid;place-items:center;flex:none}
 .step svg{width:14px;height:14px}
 .st-ok{color:var(--ok)}.st-bad{color:var(--bad)}
+/* iPhone 初始化向导 */
+dialog.ios-wiz{width:min(460px,calc(100vw - 24px))}
+dialog.ios-wiz .dlg-b{gap:10px}
+dialog.ios-wiz .dlg-f .ios-refresh{margin-right:auto;display:inline-flex;align-items:center;gap:6px;padding:0 10px;color:var(--sub)}
+dialog.ios-wiz .dlg-f .ios-refresh svg{width:13px;height:13px}
+.ios-banner{display:flex;align-items:flex-start;gap:8px;padding:9px 11px;border-radius:8px;border:1px solid var(--line);background:var(--raised);color:var(--sub);font-size:12px;line-height:1.5;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere}
+.ios-banner[hidden]{display:none}
+.ios-banner svg{width:15px;height:15px;flex:none;margin-top:2px}
+.ios-banner .spin{flex:none;margin-top:3px}
+.ios-banner.warn{border-color:rgba(214,160,60,.35);background:rgba(214,160,60,.1);color:var(--text)}
+.ios-banner.warn svg{color:var(--warn)}
+.ios-banner.bad{border-color:rgba(229,83,75,.38);background:rgba(229,83,75,.1);color:var(--text)}
+.ios-banner.bad svg{color:var(--bad)}
+.ios-banner.ok{border-color:rgba(63,178,127,.35);background:rgba(63,178,127,.1);color:var(--text)}
+.ios-banner.ok svg{color:var(--ok)}
+.ios-steps{display:grid;gap:8px}
+.ios-step{border:1px solid var(--line);border-radius:9px;background:var(--bg);transition:border-color .15s,background .15s}
+.ios-step.active{border-color:var(--accent);background:var(--raised)}
+.ios-step.done{background:var(--surface)}
+.ios-step.wait{opacity:.62}
+.ios-sh{display:flex;align-items:center;gap:10px;padding:10px 12px}
+.ios-badge{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;flex:none;font-size:11px;font-weight:700;background:var(--hover);color:var(--faint)}
+.ios-badge svg{width:12px;height:12px}
+.ios-step.active .ios-badge{background:var(--accent);color:#fff}
+.ios-step.done .ios-badge{background:rgba(63,178,127,.16);color:var(--ok)}
+.ios-stitle{font-size:13px;font-weight:600;color:var(--text);min-width:0;flex:1}
+.ios-step.wait .ios-stitle{font-weight:500;color:var(--sub)}
+.ios-tag{font-size:11px;color:var(--faint);flex:none;white-space:nowrap}
+.ios-step.done .ios-tag{color:var(--ok)}
+.ios-step.active .ios-tag{color:var(--accent)}
+.ios-sb{padding:0 12px 12px 42px;display:grid;gap:10px}
+.ios-sb[hidden]{display:none}
+.ios-desc{color:var(--sub);font-size:12px;line-height:1.55}
+.ios-acts{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ios-caps{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ios-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;background:var(--hover);color:var(--sub)}
+.ios-chip.ok{background:rgba(63,178,127,.14);color:var(--ok)}
+.ios-chip.warn{background:rgba(214,160,60,.16);color:var(--warn)}
+.ios-wifi{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:8px;border-top:1px solid var(--line);font-size:12px;color:var(--sub)}
+.ios-wifi[hidden]{display:none}
+.ios-wifi .btn{height:26px;padding:0 10px;font-size:12px}
+.ios-adv{margin-top:2px}
+.ios-adv .ios-acts{margin-top:8px;padding-left:12px;border-left:2px solid var(--line)}
 .spin.sm{width:12px;height:12px;border-width:1.5px;border-color:var(--line2);border-top-color:var(--accent)}
 .logline{min-height:16px;color:var(--faint);font:11px/1.4 Consolas,"SF Mono",monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .logbox{margin:0;max-height:220px;overflow:auto;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--sub);font:11px/1.5 Consolas,"SF Mono",monospace;white-space:pre-wrap;word-break:break-all}

@@ -111,7 +111,7 @@ async function test(page, base) {
   await button(/iPhone 初始化|iPhone setup/).click({ timeout: 5000 });
   const mount = button(/准备并挂载 DDI|Prepare and mount DDI/);
   await button(/显示入口|Show option/).waitFor();
-  assert.ok(await mount.isDisabled());
+  assert.ok(await mount.isHidden());
   await button(/显示入口|Show option/).click({ timeout: 5000 });
   await button(/检测服务|Check services/).click({ timeout: 5000 });
   await mount.click({ timeout: 5000 });

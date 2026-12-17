@@ -365,7 +365,18 @@ pub async fn capture(st: &AppState, s: &str) -> Result<Vec<u8>> {
 pub async fn gesture(st: &AppState, s: &str, a: Point, b: Point, ms: u32) -> Result<()> {
     let link = st.mirrors.ios.agent(s).await?;
     let _guard = link.input.lock().await;
-    link.core.gesture(a, b, ms).await
+    let orient = link
+        .core
+        .query_orientation()
+        .await
+        .unwrap_or_else(|_| link.core.orientation());
+    let (w, h) = match orient {
+        core::ScreenOrientation::LandscapeRight | core::ScreenOrientation::LandscapeLeft => (2, 1),
+        _ => (1, 2),
+    };
+    let pa = core::display_to_physical_norm(a, w, h, orient);
+    let pb = core::display_to_physical_norm(b, w, h, orient);
+    link.core.gesture(pa, pb, ms).await
 }
 pub async fn key(st: &AppState, s: &str, code: u32) -> Result<()> {
     let link = st.mirrors.ios.agent(s).await?;
@@ -678,7 +689,21 @@ async fn controls(
                 input::scroll(&link.core, x, y, w, h, hs, vs).await
             }
             Cmd::Ctl(Ctl::Cmd { name }) if name == "rotate" => {
-                input::rotate(&link.core, true).await.map(|_| ())
+                match input::rotate(&link.core, true).await {
+                    Ok((_, locked)) => {
+                        if locked {
+                            m.broadcast(&mirror::text(json!({
+                                "type": "notice",
+                                "msg": tr!(
+                                    "iPhone 已开启「竖屏方向锁定」，画面可能不会跟随旋转；可在手机控制中心关闭后重试",
+                                    "Portrait Orientation Lock is enabled on this iPhone; turn it off in Control Center to rotate"
+                                )
+                            })));
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Cmd::Ctl(Ctl::Cmd { name }) if name == "reset_video" => {
                 link.core.reset();
@@ -693,7 +718,19 @@ async fn controls(
                 h,
                 ..
             }) => {
-                let p = (x as f64 / w.max(1) as f64, y as f64 / h.max(1) as f64);
+                let mut orient = link.core.orientation();
+                let frame_landscape = w > h;
+                let orient_landscape = matches!(
+                    orient,
+                    core::ScreenOrientation::LandscapeRight
+                        | core::ScreenOrientation::LandscapeLeft
+                );
+                if action == 0 && frame_landscape != orient_landscape {
+                    if let Ok(fresh) = link.core.query_orientation().await {
+                        orient = fresh;
+                    }
+                }
+                let p = core::display_to_physical(x, y, w, h, orient);
                 match fingers.update(id, action, p) {
                     Ok(report) if !report.is_empty() => link.core.contacts(&report).await,
                     Ok(_) => Ok(()),
@@ -787,7 +824,7 @@ async fn run(ctx: SourceCtx) -> Result<()> {
     let hid_gate = if matches!(source, VideoSource::Display(_)) {
         None
     } else {
-        input::ensure_hid_gate(&link.core).await
+        input::ensure_hid_gate(&link.core, link.major).await
     };
     let mut source = Some(source);
     let result = tokio::select! {
@@ -795,9 +832,11 @@ async fn run(ctx: SourceCtx) -> Result<()> {
         _=mirror::agent_events(mirror.clone(), state)=>Ok(()),
         _=mirror::idle_ticker(mirror.clone())=>Ok(()),
         _=input::watch_clipboard(&link.core, &mirror)=>Ok(()),
+        _=input::watch_orientation(&link.core)=>Ok(()),
         result=controls(&mirror,&link,ctl)=>result,
         result=video(&mirror,&link,&mut source,opts.max_fps)=>result,
     };
+    link.core.close_keyboard().await;
     if let Some(gate) = hid_gate {
         gate.stop().await;
     }

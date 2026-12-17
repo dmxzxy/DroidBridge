@@ -2,12 +2,18 @@
 use super::{LIMIT, Point, Result, err};
 use bytes::{BufMut, Bytes, BytesMut};
 use idevice::{
-    IdeviceService, ReadWrite,
+    IdeviceService, ReadWrite, RemoteXpcClient,
     core_device::{self as cd, display_stream as dsp},
     core_device_proxy::CoreDeviceProxy,
     provider::UsbmuxdProvider,
     rsd::RsdHandshake,
+    springboardservices::{InterfaceOrientation, SpringBoardServicesClient},
     tcp::handle::{AdapterHandle, UdpSocketHandle},
+    xpc::{Dictionary as XpcDictionary, XPCObject},
+};
+use std::sync::{
+    Mutex as StdMutex,
+    atomic::{AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
@@ -84,9 +90,10 @@ pub(super) enum VideoKind {
 }
 
 /// Choose the video source priority order for an iOS device.
-/// - macOS USB iOS 18..26: native CoreMediaIO 60fps H.264 first, then DisplayService, then ScreenCaptureService.
+/// - macOS USB iOS 18..26: native CoreMediaIO 60fps H.264 first, then ScreenCaptureService
+///   (DisplayService requires iOS 27.0+ and returns CoreDeviceError 9021 on older iOS).
 /// - macOS USB iOS 27+: DisplayService HEVC first, then CoreMediaIO, then Images.
-/// - Windows/Linux/Wi-Fi (where CoreMediaIO is unavailable): DisplayService, then ScreenCaptureService.
+/// - Windows/Linux/Wi-Fi (where CoreMediaIO is unavailable): DisplayService on iOS 27+, then Images.
 pub(super) fn video_order(
     major: u32,
     mode: &str,
@@ -104,16 +111,13 @@ pub(super) fn video_order(
         "images" => vec![VideoKind::Images],
         _ => {
             let mut order = Vec::with_capacity(3);
-            if cmio_supported {
-                if major >= 27 {
-                    order.push(VideoKind::Display);
-                    order.push(VideoKind::Cmio);
-                } else {
-                    order.push(VideoKind::Cmio);
-                    order.push(VideoKind::Display);
-                }
-            } else {
+            if major >= 27 {
                 order.push(VideoKind::Display);
+                if cmio_supported {
+                    order.push(VideoKind::Cmio);
+                }
+            } else if cmio_supported {
+                order.push(VideoKind::Cmio);
             }
             order.push(VideoKind::Images);
             order
@@ -201,11 +205,109 @@ impl Fingers {
     }
 }
 
+/// Active UI interface orientation on the iOS device (matches Apple's `UIInterfaceOrientation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum ScreenOrientation {
+    Unknown = 0,
+    Portrait = 1,
+    PortraitUpsideDown = 2,
+    /// Landscape with Dynamic Island / earpiece on the LEFT, home/USB edge on the RIGHT.
+    /// This is Apple's standard default orientation for landscape games.
+    LandscapeRight = 3,
+    /// Landscape with Dynamic Island / earpiece on the RIGHT, home/USB edge on the LEFT.
+    LandscapeLeft = 4,
+}
+
+impl ScreenOrientation {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Portrait,
+            2 => Self::PortraitUpsideDown,
+            3 => Self::LandscapeRight,
+            4 => Self::LandscapeLeft,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(super) fn from_interface(o: InterfaceOrientation) -> Self {
+        match o {
+            InterfaceOrientation::Portrait => Self::Portrait,
+            InterfaceOrientation::PortraitUpsideDown => Self::PortraitUpsideDown,
+            InterfaceOrientation::LandscapeRight => Self::LandscapeRight,
+            InterfaceOrientation::LandscapeLeft => Self::LandscapeLeft,
+            InterfaceOrientation::Unknown => Self::Unknown,
+        }
+    }
+
+    /// Map `UIDeviceOrientation` (from `com.apple.coredevice.devicecontrol`) to `UIInterfaceOrientation`.
+    /// Note Apple's well-known inversion: `UIDeviceOrientation.landscapeLeft` (device rotated 90° CCW,
+    /// home/USB on right, notch on left) corresponds to `UIInterfaceOrientation.landscapeRight`.
+    pub(super) fn from_device_orientation(o: &cd::Orientation) -> Self {
+        match o {
+            cd::Orientation::Portrait => Self::Portrait,
+            cd::Orientation::PortraitUpsideDown => Self::PortraitUpsideDown,
+            cd::Orientation::LandscapeLeft => Self::LandscapeRight,
+            cd::Orientation::LandscapeRight => Self::LandscapeLeft,
+            cd::Orientation::FaceUp | cd::Orientation::FaceDown | cd::Orientation::Unknown(_) => {
+                Self::Unknown
+            }
+        }
+    }
+}
+
+/// Transform normalized display coordinates `(u, v) ∈ [0, 1]^2` from a video frame of dimensions `(w, h)`
+/// into physical portrait digitizer coordinates `(px, py) ∈ [0, 1]^2` expected by `mainTouchscreen`.
+pub(super) fn display_to_physical_norm(
+    (u, v): Point,
+    w: u16,
+    h: u16,
+    orient: ScreenOrientation,
+) -> Point {
+    let u = u.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    if w > h {
+        match orient {
+            ScreenOrientation::LandscapeLeft => (v, 1.0 - u),
+            _ => (1.0 - v, u),
+        }
+    } else {
+        match orient {
+            ScreenOrientation::PortraitUpsideDown => (1.0 - u, 1.0 - v),
+            _ => (u, v),
+        }
+    }
+}
+
+pub(super) fn display_to_physical(
+    x: i32,
+    y: i32,
+    w: u16,
+    h: u16,
+    orient: ScreenOrientation,
+) -> Point {
+    let u = x as f64 / w.max(1) as f64;
+    let v = y as f64 / h.max(1) as f64;
+    display_to_physical_norm((u, v), w, h, orient)
+}
+
+pub(super) struct HidSlot {
+    pub(super) client: Hid,
+    pub(super) keyboard: Option<cd::MainKeyboardService>,
+}
+
+const INDIGO_IDLE_RECONNECT: Duration = Duration::from_secs(45);
+const KEYBOARD_ATTACH_WARMUP: Duration = Duration::from_millis(250);
+
 pub(super) struct Core {
     adapter: AdapterHandle,
     pub(super) handshake: RsdHandshake,
-    pub(super) touch: Mutex<Option<Hid>>,
-    pub(super) buttons: Mutex<Option<cd::IndigoHidClient<Wire>>>,
+    pub(super) touch: Mutex<Option<HidSlot>>,
+    pub(super) buttons: Mutex<Option<(cd::IndigoHidClient<Wire>, Instant)>>,
+    sbs: Mutex<Option<SpringBoardServicesClient>>,
+    orient_xpc: Mutex<Option<RemoteXpcClient<Wire>>>,
+    orientation: AtomicU8,
+    injected_clip: StdMutex<Option<(String, Instant)>>,
     reset: watch::Sender<()>,
 }
 
@@ -235,8 +337,27 @@ impl Core {
             handshake,
             touch: Mutex::new(None),
             buttons: Mutex::new(None),
+            sbs: Mutex::new(None),
+            orient_xpc: Mutex::new(None),
+            orientation: AtomicU8::new(ScreenOrientation::Unknown as u8),
+            injected_clip: StdMutex::new(None),
             reset: watch::channel(()).0,
         })
+    }
+    pub(super) fn orientation(&self) -> ScreenOrientation {
+        ScreenOrientation::from_u8(self.orientation.load(Ordering::Relaxed))
+    }
+    pub(super) fn set_orientation(&self, o: ScreenOrientation) {
+        self.orientation.store(o as u8, Ordering::Relaxed);
+    }
+    pub(super) fn is_recent_injected_clip(&self, text: &str) -> bool {
+        let guard = self.injected_clip.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|(s, at)| s == text && at.elapsed() < Duration::from_secs(4))
+    }
+    fn note_injected_clip(&self, text: &str) {
+        *self.injected_clip.lock().unwrap() = Some((text.to_string(), Instant::now()));
     }
     pub fn has<T: idevice::RsdService>(&self) -> bool {
         self.handshake
@@ -281,7 +402,7 @@ impl Core {
     pub async fn capture(&self) -> Result<Capture> {
         Ok(Capture {
             client: self.service().await?,
-            format: cd::ImageFormat::Jpeg,
+            format: cd::ImageFormat::Png,
         })
     }
     pub fn reset(&self) {
@@ -298,21 +419,169 @@ impl Core {
         capture.format = cd::ImageFormat::Png;
         Ok(capture.read().await?.0)
     }
+    /// Query the live UI interface orientation via SpringBoardServices (tracks foreground apps & games
+    /// even when the phone lies flat), falling back to `devicecontrol` `currentOrientation`.
+    pub(super) async fn query_orientation(&self) -> Result<ScreenOrientation> {
+        if self.has::<SpringBoardServicesClient>() {
+            let mut sbs = self.sbs.lock().await;
+            for attempt in 0..2 {
+                let reused = sbs.is_some();
+                if sbs.is_none() {
+                    if let Ok(client) = self.service::<SpringBoardServicesClient>().await {
+                        *sbs = Some(client);
+                    } else {
+                        break;
+                    }
+                }
+                let res = timeout(
+                    Duration::from_secs(2),
+                    sbs.as_mut().unwrap().get_interface_orientation(),
+                )
+                .await
+                .map_err(err)
+                .and_then(|r| r.map_err(err));
+                match res {
+                    Ok(orient) if orient != InterfaceOrientation::Unknown => {
+                        let mapped = ScreenOrientation::from_interface(orient);
+                        self.set_orientation(mapped);
+                        return Ok(mapped);
+                    }
+                    Ok(_) => break,
+                    Err(_) => {
+                        *sbs = None;
+                        if !reused || attempt == 1 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(svc) = self.handshake.services.get("com.apple.coredevice.devicecontrol") else {
+            return Ok(self.orientation());
+        };
+        let port = svc.port;
+        let mut xpc_slot = self.orient_xpc.lock().await;
+        for attempt in 0..2 {
+            let reused = xpc_slot.is_some();
+            if xpc_slot.is_none() {
+                let mut adapter = self.adapter.clone();
+                let stream: Wire = Box::new(
+                    timeout(Duration::from_secs(4), adapter.connect(port))
+                        .await
+                        .map_err(err)?
+                        .map_err(err)?,
+                );
+                let mut xpc = RemoteXpcClient::new(stream).await.map_err(err)?;
+                timeout(Duration::from_secs(4), xpc.do_handshake())
+                    .await
+                    .map_err(err)?
+                    .map_err(err)?;
+                *xpc_slot = Some(xpc);
+            }
+            let xpc = xpc_slot.as_mut().unwrap();
+            let msg = idevice::xpc!({
+                "featureIdentifier": "com.apple.coredevice.feature.remote.devicecontrol.orientation",
+                "messageType": "OrientationRequest",
+                "payload": {
+                    "currentOrientation": XPCObject::Dictionary(XpcDictionary::new())
+                }
+            });
+            let res = timeout(Duration::from_secs(2), async {
+                xpc.send_object(msg, true).await?;
+                xpc.recv().await
+            })
+            .await
+            .map_err(err)
+            .and_then(|r| r.map_err(err));
+            match res {
+                Ok(reply) => {
+                    let dict = reply.as_dictionary();
+                    let raw = dict
+                        .and_then(|d| d.get("currentDeviceOrientation"))
+                        .and_then(|v| v.as_string())
+                        .and_then(|s| match s {
+                            "faceUp" | "faceDown" => dict
+                                .and_then(|d| d.get("currentDeviceNonFlatOrientation"))
+                                .and_then(|v| v.as_string()),
+                            other => Some(other),
+                        });
+                    let mapped = match raw {
+                        Some("portrait") => ScreenOrientation::Portrait,
+                        Some("portraitUpsideDown") => ScreenOrientation::PortraitUpsideDown,
+                        Some("landscapeLeft") => ScreenOrientation::LandscapeRight,
+                        Some("landscapeRight") => ScreenOrientation::LandscapeLeft,
+                        _ => ScreenOrientation::Unknown,
+                    };
+                    if mapped != ScreenOrientation::Unknown {
+                        self.set_orientation(mapped);
+                    }
+                    return Ok(mapped);
+                }
+                Err(e) => {
+                    *xpc_slot = None;
+                    if !reused || attempt == 1 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        unreachable!()
+    }
     pub(super) async fn connect_hid(&self) -> Result<Hid> {
         self.service::<Hid>()
             .await
             .map_err(|e| setup_error(format!("Universal HID: {e}")))
     }
+    pub(super) async fn ensure_hid_slot<'a>(
+        &self,
+        slot: &'a mut Option<HidSlot>,
+    ) -> Result<&'a mut HidSlot> {
+        if slot.is_none() {
+            *slot = Some(HidSlot {
+                client: self.connect_hid().await?,
+                keyboard: None,
+            });
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+    pub(super) async fn ensure_keyboard<'a>(
+        &self,
+        slot: &'a mut Option<HidSlot>,
+    ) -> Result<(&'a mut Hid, &'a mut cd::MainKeyboardService)> {
+        let entry = self.ensure_hid_slot(slot).await?;
+        let need_create = entry
+            .keyboard
+            .as_ref()
+            .is_none_or(|kb| !kb.is_active());
+        if need_create {
+            let kb = entry.client.create_main_keyboard().await.map_err(err)?;
+            entry.keyboard = Some(kb);
+            // Allow dtuhidd/backboardd/UIKitCore to finish attaching BKSHIDKeyboardDevice
+            // and creating the US hardware keyboard layout before the first key event.
+            sleep(KEYBOARD_ATTACH_WARMUP).await;
+        }
+        Ok((&mut entry.client, entry.keyboard.as_mut().unwrap()))
+    }
+    pub(super) async fn close_keyboard(&self) {
+        let mut slot = self.touch.lock().await;
+        if let Some(entry) = slot.as_mut()
+            && let Some(mut kb) = entry.keyboard.take()
+        {
+            let _ = timeout(
+                Duration::from_secs(2),
+                entry.client.remove_main_keyboard(&mut kb),
+            )
+            .await;
+        }
+    }
     pub(super) async fn list_hid_surfaces(&self) -> Result<usize> {
         let mut slot = self.touch.lock().await;
         for attempt in 0..2 {
             let reused = slot.is_some();
-            if slot.is_none() {
-                *slot = Some(self.connect_hid().await?);
-            }
+            let entry = self.ensure_hid_slot(&mut slot).await?;
             let res = timeout(
                 Duration::from_secs(4),
-                slot.as_mut().unwrap().list_connected_services(),
+                entry.client.list_connected_services(),
             )
             .await
             .map_err(err)
@@ -331,12 +600,9 @@ impl Core {
         let mut slot = self.touch.lock().await;
         for attempt in 0..2 {
             let reused = slot.is_some();
-            if slot.is_none() {
-                *slot = Some(self.connect_hid().await?);
-            }
-            let res = slot
-                .as_mut()
-                .unwrap()
+            let entry = self.ensure_hid_slot(&mut slot).await?;
+            let res = entry
+                .client
                 .send_multitouch(report, None)
                 .await
                 .map_err(err);
@@ -347,7 +613,10 @@ impl Core {
             if !reused || attempt == 1 {
                 return res;
             }
-            tracing::debug!("iOS Universal HID touch failed, reconnecting once: {:?}", res.as_ref().err());
+            tracing::debug!(
+                "iOS Universal HID touch failed, reconnecting once: {:?}",
+                res.as_ref().err()
+            );
         }
         unreachable!()
     }
@@ -357,15 +626,14 @@ impl Core {
         let mut slot = self.touch.lock().await;
         for attempt in 0..2 {
             let reused = slot.is_some();
-            if slot.is_none() {
-                *slot = Some(self.connect_hid().await?);
-            }
-            let hid = slot.as_mut().unwrap();
+            let entry = self.ensure_hid_slot(&mut slot).await?;
             let res = if ms == 0 {
-                hid.tap(x, y).await.map_err(err)
+                entry.client.tap(x, y).await.map_err(err)
             } else {
                 let steps = if a == b { 1 } else { (ms / 16).clamp(2, 120) };
-                hid.drag(x, y, u, v, steps, (ms / steps) as u64)
+                entry
+                    .client
+                    .drag(x, y, u, v, steps, (ms / steps) as u64)
                     .await
                     .map_err(err)
             };
@@ -376,34 +644,60 @@ impl Core {
             if !reused || attempt == 1 {
                 return res;
             }
-            tracing::debug!("iOS Universal HID gesture failed, reconnecting once: {:?}", res.as_ref().err());
+            tracing::debug!(
+                "iOS Universal HID gesture failed, reconnecting once: {:?}",
+                res.as_ref().err()
+            );
         }
         unreachable!()
     }
 
     pub(super) async fn keyboard_usages(&self, codes: &[u16]) -> Result<()> {
-        let usages = codes
-            .iter()
-            .map(|&code| cd::KeyboardUsage::new(code))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(err)?;
+        if codes.is_empty() {
+            return Ok(());
+        }
+        let mut mods = Vec::new();
+        let mut all = Vec::with_capacity(codes.len());
+        for &code in codes {
+            let usage = cd::KeyboardUsage::new(code).map_err(err)?;
+            if (224..=231).contains(&code) {
+                mods.push(usage);
+            }
+            all.push(usage);
+        }
+        let has_chord = !mods.is_empty() && mods.len() < all.len();
         let mut slot = self.touch.lock().await;
         for attempt in 0..2 {
-            let reused = slot.is_some();
-            if slot.is_none() {
-                *slot = Some(self.connect_hid().await?);
-            }
-            let hid = slot.as_mut().unwrap();
+            let reused = slot
+                .as_ref()
+                .is_some_and(|s| s.keyboard.as_ref().is_some_and(|kb| kb.is_active()));
+            let (hid, kb) = self.ensure_keyboard(&mut slot).await?;
             let res = async {
-                let mut kb = hid.create_main_keyboard().await.map_err(err)?;
-                let result = hid
-                    .set_main_keyboard_usages(&mut kb, usages.clone())
-                    .await
-                    .map_err(err);
-                sleep(Duration::from_millis(30)).await;
-                let release = hid.reset_main_keyboard(&mut kb).await.map_err(err);
-                let removed = hid.remove_main_keyboard(&mut kb).await.map_err(err);
-                result.and(release).and(removed)
+                if has_chord {
+                    hid.set_main_keyboard_usages(kb, mods.iter().copied())
+                        .await
+                        .map_err(err)?;
+                    sleep(Duration::from_millis(25)).await;
+                    hid.set_main_keyboard_usages(kb, all.iter().copied())
+                        .await
+                        .map_err(err)?;
+                    sleep(Duration::from_millis(45)).await;
+                    hid.set_main_keyboard_usages(kb, mods.iter().copied())
+                        .await
+                        .map_err(err)?;
+                    sleep(Duration::from_millis(25)).await;
+                    hid.set_main_keyboard_usages(kb, std::iter::empty())
+                        .await
+                        .map_err(err)
+                } else {
+                    hid.set_main_keyboard_usages(kb, all.iter().copied())
+                        .await
+                        .map_err(err)?;
+                    sleep(Duration::from_millis(35)).await;
+                    hid.set_main_keyboard_usages(kb, std::iter::empty())
+                        .await
+                        .map_err(err)
+                }
             }
             .await;
             if res.is_ok() {
@@ -413,41 +707,60 @@ impl Core {
             if !reused || attempt == 1 {
                 return res;
             }
-            tracing::debug!("iOS Universal HID keyboard failed, reconnecting once: {:?}", res.as_ref().err());
+            tracing::debug!(
+                "iOS Universal HID keyboard failed, reconnecting once: {:?}",
+                res.as_ref().err()
+            );
         }
         unreachable!()
     }
     pub async fn text(&self, s: &str) -> Result<()> {
+        if !self.services().pasteboard {
+            return Err(crate::tr!(
+                "当前 iOS 设备未提供剪贴板服务，暂无法输入非英文字符",
+                "Pasteboard service is unavailable on this iOS device; cannot inject non-ASCII text"
+            ));
+        }
+        self.note_injected_clip(s);
         let mut board: cd::PasteboardServiceClient<Wire> = self.service().await?;
         board
             .set_text(s, cd::GENERAL_PASTEBOARD)
             .await
             .map_err(err)?;
+        // Give dtpasteboardd a moment to commit the updated general pasteboard before Cmd+V.
+        sleep(Duration::from_millis(50)).await;
         self.keyboard_usages(&[227, 25]).await
     }
     pub async fn key(&self, key: u32) -> Result<()> {
         let (page, code) = match key {
-            3 => (12, 64),
-            24 => (12, 233),
-            25 => (12, 234),
-            26 => (1, 129),
+            3 => (12, 64),   // Consumer Menu / Home
+            24 => (12, 233), // Consumer Volume Increment
+            25 => (12, 234), // Consumer Volume Decrement
+            26 => (12, 48),  // Consumer Power / Side Lock button (0x0C / 0x30)
             66 => return self.keyboard_usages(&[40]).await,
             67 => return self.keyboard_usages(&[42]).await,
             _ => return Err("Unsupported iOS key".into()),
         };
         let mut buttons = self.buttons.lock().await;
+        // Indigo button events are one-way XPC; refresh connections that sat idle to avoid silent drops.
+        if buttons
+            .as_ref()
+            .is_some_and(|(_, last)| last.elapsed() >= INDIGO_IDLE_RECONNECT)
+        {
+            *buttons = None;
+        }
         for attempt in 0..2 {
             let reused = buttons.is_some();
             if buttons.is_none() {
-                *buttons = Some(self.service().await?);
+                *buttons = Some((self.service().await?, Instant::now()));
             }
-            let service = buttons.as_mut().unwrap();
+            let (service, last_used) = buttons.as_mut().unwrap();
             let res = async {
                 service
                     .send_button(page, code, cd::ButtonState::Down)
                     .await
                     .map_err(err)?;
-                sleep(Duration::from_millis(50)).await;
+                sleep(Duration::from_millis(80)).await;
                 service
                     .send_button(page, code, cd::ButtonState::Up)
                     .await
@@ -455,13 +768,17 @@ impl Core {
             }
             .await;
             if res.is_ok() {
+                *last_used = Instant::now();
                 return Ok(());
             }
             *buttons = None;
             if !reused || attempt == 1 {
                 return res;
             }
-            tracing::debug!("iOS Indigo button call failed, reconnecting once: {:?}", res.as_ref().err());
+            tracing::debug!(
+                "iOS Indigo button call failed, reconnecting once: {:?}",
+                res.as_ref().err()
+            );
         }
         unreachable!()
     }
@@ -828,7 +1145,7 @@ mod tests {
     fn video_order_prefers_cmio_on_ios_26_and_display_on_ios_27() {
         assert_eq!(
             video_order(26, "auto", true),
-            vec![VideoKind::Cmio, VideoKind::Display, VideoKind::Images]
+            vec![VideoKind::Cmio, VideoKind::Images]
         );
         assert_eq!(
             video_order(27, "auto", true),
@@ -836,10 +1153,45 @@ mod tests {
         );
         assert_eq!(
             video_order(26, "auto", false),
+            vec![VideoKind::Images]
+        );
+        assert_eq!(
+            video_order(27, "auto", false),
             vec![VideoKind::Display, VideoKind::Images]
         );
+        assert_eq!(video_order(26, "display", true), vec![VideoKind::Display]);
         assert_eq!(video_order(26, "images", true), vec![VideoKind::Images]);
         assert_eq!(video_order(26, "cmio", false), Vec::<VideoKind>::new());
+    }
+
+    #[test]
+    fn display_to_physical_maps_landscape_and_upside_down() {
+        // Portrait frame stays identity
+        let p = display_to_physical(100, 200, 400, 800, ScreenOrientation::Portrait);
+        assert!((p.0 - 0.25).abs() < 1e-6 && (p.1 - 0.25).abs() < 1e-6);
+
+        // Portrait upside-down rotates 180°
+        let p = display_to_physical(100, 200, 400, 800, ScreenOrientation::PortraitUpsideDown);
+        assert!((p.0 - 0.75).abs() < 1e-6 && (p.1 - 0.75).abs() < 1e-6);
+
+        // LandscapeRight (notch on left, default for landscape games): (u, v) -> (1 - v, u)
+        // Top-left (0, 0) -> physical top-right (1, 0); top-right (1, 0) -> physical bottom-right (1, 1)
+        let tl = display_to_physical(0, 0, 800, 400, ScreenOrientation::LandscapeRight);
+        assert!((tl.0 - 1.0).abs() < 1e-6 && tl.1.abs() < 1e-6);
+        let tr = display_to_physical(800, 0, 800, 400, ScreenOrientation::LandscapeRight);
+        assert!((tr.0 - 1.0).abs() < 1e-6 && (tr.1 - 1.0).abs() < 1e-6);
+        let bl = display_to_physical(0, 400, 800, 400, ScreenOrientation::LandscapeRight);
+        assert!(bl.0.abs() < 1e-6 && bl.1.abs() < 1e-6);
+
+        // Landscape frame with Unknown orientation defaults to LandscapeRight (notch left)
+        let def = display_to_physical(200, 100, 800, 400, ScreenOrientation::Unknown);
+        assert!((def.0 - 0.75).abs() < 1e-6 && (def.1 - 0.25).abs() < 1e-6);
+
+        // LandscapeLeft (notch on right): (u, v) -> (v, 1 - u)
+        let tl_l = display_to_physical(0, 0, 800, 400, ScreenOrientation::LandscapeLeft);
+        assert!(tl_l.0.abs() < 1e-6 && (tl_l.1 - 1.0).abs() < 1e-6);
+        let tr_l = display_to_physical(800, 0, 800, 400, ScreenOrientation::LandscapeLeft);
+        assert!(tr_l.0.abs() < 1e-6 && tr_l.1.abs() < 1e-6);
     }
 
     #[test]

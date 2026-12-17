@@ -397,108 +397,233 @@ async function iosEnableWifi(hst, dev) {
   }
 }
 
-/** 设备菜单项：不打开投屏也能管理应用和文件 */
+/** iPhone 初始化向导：按当前阶段聚焦唯一主操作，已完成与未轮到的步骤自动折叠 */
 function iosSetup(hst, dev) {
   const tr = (zh, en) => LANG === 'en' ? en : zh;
-  const label = (v, yes, no) => v == null ? tr('未知', 'Unknown') : v ? yes : no;
-  const note = h('div', { class: 'hint', role: 'status', style: 'white-space:pre-wrap;overflow-wrap:anywhere' });
-  const mode = h('b'), ddi = h('b'), services = h('div', { class: 'hint' });
-  const wifiState = h('b');
-  const button = (label, fn) => h('button', { class: 'btn', type: 'button', onclick: fn }, label);
-  const wifiBtn = button(t('开启 Wi-Fi 连接'), () => call('enable_wifi'));
-  wifiBtn.hidden = true;
-  const wifiRow = h('div', { hidden: true },
-    h('div', { class: 'hint', style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
-      h('span', {}, t('Wi-Fi 连接：'), wifiState), wifiBtn));
-  const reveal = button(tr('在手机设置中显示入口', 'Show option in Settings'), () => call('reveal'));
-  const refresh = button(tr('检测服务', 'Check services'), () => call('status'));
+  const btn = (text, fn, cls = 'btn') => h('button', { class: cls, type: 'button', onclick: fn }, text);
+
+  // 顶部状态/告警提示条
+  const banner = h('div', { class: 'ios-banner', role: 'status', hidden: true });
+  const setBanner = (kind, text) => {
+    banner.className = 'ios-banner' + (kind ? ' ' + kind : '');
+    if (!text) { banner.hidden = true; banner.replaceChildren(); return; }
+    banner.hidden = false;
+    const icon = kind === 'busy'
+      ? h('span', { class: 'spin sm' })
+      : h('span', { html: svg(kind === 'ok' ? 'check' : 'alert') }).firstChild;
+    banner.replaceChildren(icon, h('span', {}, text));
+  };
+
+  // 构建单个向导步骤卡片
+  const mkStep = (num, title) => {
+    const badge = h('span', { class: 'ios-badge' }, String(num));
+    const tag = h('span', { class: 'ios-tag' });
+    const body = h('div', { class: 'ios-sb', hidden: true });
+    const el = h('div', { class: 'ios-step wait' },
+      h('div', { class: 'ios-sh' }, badge, h('span', { class: 'ios-stitle' }, title), tag),
+      body);
+    const setState = (state, tagText) => {
+      el.className = 'ios-step ' + state;
+      badge.replaceChildren(state === 'done' ? h('span', { html: svg('check') }).firstChild : String(num));
+      tag.textContent = tagText || '';
+      body.hidden = state !== 'active';
+    };
+    return { el, body, setState };
+  };
+
+  const s1 = mkStep(1, tr('开启开发者模式', 'Enable Developer Mode'));
+  const s2 = mkStep(2, tr('准备投屏与触控环境', 'Prepare mirroring & touch'));
+  const s3 = mkStep(3, tr('开始投屏', 'Ready to mirror'));
+
+  // Step 1 控件
+  let revealedOnce = false;
+  const s1Desc = h('div', { class: 'ios-desc' });
+  const reveal = btn(tr('在手机设置中显示入口', 'Show option in Settings'), () => call('reveal'), 'btn primary');
+  const s1Recheck = btn(tr('我已开启，重新检测', 'I enabled it, check again'), () => call('status'), 'btn primary');
+  s1Recheck.hidden = true;
+  s1.body.append(s1Desc, h('div', { class: 'ios-acts' }, reveal, s1Recheck));
+
+  // Step 2 控件
+  const file = h('input', { type: 'file', accept: '.zip', hidden: true, onchange: () => {
+    const zip = file.files[0]; file.value = '';
+    if (!zip) return;
+    if (zip.size === 0 || zip.size > 24 * 1024 * 1024) {
+      setBanner('bad', tr('请选择 24 MiB 以内的非空 ZIP 文件。', 'Select a non-empty ZIP file up to 24 MiB.'));
+      return;
+    }
+    prepare(zip);
+  } });
   const prepare = async body => {
     if (current.ddi_mounted && !await confirmDialog(tr('更换开发者镜像', 'Replace developer image'),
       tr('若版本不匹配或无法识别，将卸载现有 DDI。请先关闭其他调试工具。', 'An unknown or different DDI will be removed. Close other debugging tools first.'),
       tr('继续', 'Continue'))) return;
     await call('mount_ddi', body);
   };
-  const mount = button(tr('准备并挂载 DDI', 'Prepare and mount DDI'), () => prepare());
-  const file = h('input', { type: 'file', accept: '.zip', hidden: true, onchange: () => {
-    const zip = file.files[0]; file.value = '';
-    if (!zip) return;
-    if (zip.size === 0 || zip.size > 24 * 1024 * 1024) { note.textContent = tr('请选择 24 MiB 以内的非空 ZIP。', 'Select a nonempty ZIP up to 24 MiB.'); return; }
-    prepare(zip);
-  } });
-  const local = button(tr('选择本地 ZIP', 'Select local ZIP'), () => file.click());
-  const open = button(tr('开始投屏', 'Mirror'), () => {
+  const mount = btn(tr('准备并挂载 DDI', 'Prepare and mount DDI'), () => prepare(), 'btn primary');
+  const local = btn(tr('离线导入本地 ZIP…', 'Import local ZIP…'), () => file.click(), 'linkbtn');
+  s2.body.append(
+    h('div', { class: 'ios-desc' }, tr('首次使用会自动下载并挂载开发者镜像（每台电脑仅需一次，后续自动复用）。', 'Downloads and mounts the developer image once per computer, then reuses it automatically.')),
+    h('div', { class: 'ios-acts' }, mount, local),
+  );
+
+  // Step 3 控件（就绪态）
+  const capsEl = h('div', { class: 'ios-caps' });
+  const wifiState = h('span');
+  const wifiBtn = btn(t('开启 Wi-Fi 连接'), () => call('enable_wifi'));
+  const wifiRow = h('div', { class: 'ios-wifi', hidden: true },
+    h('span', {}, tr('局域网无线连接：', 'Wi-Fi connection: '), wifiState),
+    wifiBtn);
+  const remount = btn(tr('重新挂载 DDI', 'Re-mount DDI'), () => prepare());
+  const localAdv = btn(tr('导入本地 ZIP…', 'Import local ZIP…'), () => file.click(), 'linkbtn');
+  const adv = h('details', { class: 'adv ios-adv', hidden: true },
+    h('summary', {}, tr('高级选项（重新挂载 / 离线镜像）', 'Advanced (re-mount / local ZIP)')),
+    h('div', { class: 'ios-acts' }, remount, localAdv));
+  s3.body.append(capsEl, wifiRow);
+
+  // 底部操作栏：左侧刷新检测，右侧关闭 + 开始投屏（仅就绪时高亮蓝色）
+  const refresh = h('button', { class: 'btn ios-refresh', type: 'button', onclick: () => call('status') },
+    h('span', { html: svg('refresh') }).firstChild, h('span', {}, tr('检测服务', 'Check services')));
+  const open = btn(tr('开始投屏', 'Mirror'), () => {
     dlg.close();
     const v = findViewer(hst, dev);
     if (v) v.reconnect(); else openViewer(hst, dev);
   });
-  open.classList.add('primary');
   const dlg = dialog({
+    cls: 'ios-wiz',
     title: tr('iPhone 初始化', 'iPhone setup'),
     desc: [hst.name, dev.model, 'iOS ' + dev.product].filter(Boolean).join(' · '),
     body: [
-      field(tr('1　开发者模式', '1　Developer Mode'), mode,
-        tr('解锁并信任电脑。显示入口后，在设置 → 隐私与安全性 → 开发者模式中开启。手机重启后确认，再点检测服务。', 'Unlock and trust the computer. In Settings → Privacy & Security, enable Developer Mode, restart and confirm. Check again here.')),
-      reveal,
-      field(tr('2　开发者镜像（DDI）', '2　Developer disk image (DDI)'), ddi,
-        tr('首次从 GitHub 下载 27B52 并校验，之后复用节点缓存。个性化可能需连接 Apple。也可选择同版本 ZIP。', 'Downloads and verifies 27B52 from GitHub once per host. Personalization may contact Apple. A matching ZIP also works.')),
-      h('div', {}, file, mount, ' ', local),
-      services, wifiRow, note
+      banner,
+      h('div', { class: 'ios-steps' }, s1.el, s2.el, s3.el),
+      file,
+      adv,
     ],
-    actions: [button(t('关闭'), () => dlg.close()), refresh, open]
+    actions: [refresh, btn(t('关闭'), () => dlg.close()), open],
   });
+
   let current = {};
-  const renderServices = (r) => {
-    const caps = r.services || {};
-    const major = parseInt(String(dev.product || '').split('.')[0], 10) || 0;
-    const video = (major >= 27 && caps.display) ? 'HEVC'
-      : caps.cmio ? tr('USB 视频流 (H.264)', 'USB video (H.264)')
-      : caps.display ? 'HEVC'
-      : caps.capture ? tr('截图帧（低帧率）', 'Screenshots (low FPS)')
-      : tr('无画面服务', 'No display or capture');
-    services.textContent = [video, caps.hid ? tr('触控可用', 'HID available') : tr('未发现触控服务', 'HID unavailable')].join(' · ');
-  };
+  let busy = false;
+  const allBtns = [refresh, reveal, s1Recheck, mount, local, remount, localAdv, wifiBtn, open];
+
+  function render() {
+    const devMode = current.developer_mode;
+    const caps = current.services || {};
+    const hasVideo = !!(caps.cmio || caps.display || caps.capture);
+    const hasHid = !!caps.hid;
+    const step1Done = devMode === true;
+    const step2Done = step1Done && (!!(current.ddi_mounted && hasVideo && hasHid) || (hasVideo && hasHid));
+    const canMirror = devMode !== false && hasVideo;
+
+    // Step 1：开发者模式
+    if (step1Done) {
+      s1.setState('done', tr('已开启', 'Enabled'));
+    } else if (current.services || devMode === false) {
+      s1.setState('active', devMode === false ? tr('未开启', 'Disabled') : tr('待确认', 'Check needed'));
+      if (revealedOnce) {
+        s1Desc.textContent = tr('入口已推送到手机。请在手机「设置 → 隐私与安全性」最底部开启「开发者模式」，重启并确认后，点击下方检测。',
+          'Option sent to your iPhone. Open Settings → Privacy & Security → Developer Mode, restart and confirm, then check again.');
+        reveal.className = 'btn';
+        reveal.textContent = tr('重新显示入口', 'Show option again');
+        s1Recheck.hidden = false;
+      } else {
+        s1Desc.textContent = tr('先解锁手机并点「信任此电脑」，再点击下方按钮在手机设置里显示「开发者模式」入口。',
+          'Unlock your iPhone and trust this computer, then tap below to reveal Developer Mode in Settings.');
+        reveal.className = 'btn primary';
+        reveal.textContent = tr('在手机设置中显示入口', 'Show option in Settings');
+        s1Recheck.hidden = true;
+      }
+    } else {
+      s1.setState('wait', tr('检测中…', 'Checking…'));
+    }
+
+    // Step 2：开发者镜像 DDI
+    const ddiMeta = [current.ddi_version, current.ddi_kind].filter(Boolean).join(' · ');
+    if (step2Done) {
+      s2.setState('done', ddiMeta ? tr('已就绪 · ', 'Ready · ') + ddiMeta : tr('已就绪', 'Ready'));
+    } else if (!step1Done) {
+      s2.setState('wait', tr('等待上一步', 'Waiting'));
+    } else {
+      s2.setState('active', current.ddi_mounted ? tr('等待服务就绪', 'Waiting for services') : tr('未挂载', 'Not mounted'));
+    }
+
+    // Step 3：就绪与投屏能力
+    if (step2Done || canMirror) {
+      s3.setState('active', tr('可以投屏', 'Ready'));
+      const major = parseInt(String(dev.product || '').split('.')[0], 10) || 0;
+      const videoInfo = (major >= 27 && caps.display) ? { text: 'HEVC ' + tr('高清视频流', 'video'), cls: 'ok' }
+        : caps.cmio ? { text: tr('USB 高清视频流 (H.264)', 'USB HD video (H.264)'), cls: 'ok' }
+        : caps.display ? { text: 'HEVC ' + tr('高清视频流', 'video'), cls: 'ok' }
+        : caps.capture ? { text: tr('截图模式 (低帧率)', 'Screenshots (low FPS)'), cls: 'warn' }
+        : { text: tr('无画面服务', 'No video service'), cls: 'warn' };
+      capsEl.replaceChildren(
+        h('span', { class: 'ios-chip ' + videoInfo.cls }, videoInfo.text),
+        h('span', { class: 'ios-chip ' + (hasHid ? 'ok' : 'warn') }, hasHid ? tr('触控已就绪', 'Touch ready') : tr('未发现触控服务', 'Touch unavailable')),
+      );
+      const hasWifi = current.wifi_enabled != null;
+      wifiRow.hidden = !hasWifi;
+      if (hasWifi) {
+        wifiState.textContent = current.wifi_enabled ? tr('已开启', 'Enabled') : tr('未开启', 'Off');
+        wifiState.style.color = current.wifi_enabled ? 'var(--ok)' : '';
+        wifiBtn.hidden = !!(dev.wireless || current.wifi_enabled);
+      }
+    } else {
+      s3.setState('wait', tr('准备完成后可用', 'Available when ready'));
+      wifiRow.hidden = true;
+    }
+
+    adv.hidden = !(step1Done && current.ddi_mounted);
+
+    // 禁用状态与唯一主按钮控制
+    for (const b of allBtns) b.disabled = busy;
+    if (!busy) {
+      reveal.disabled = step1Done;
+      mount.disabled = local.disabled = !current.services || !step1Done || step2Done;
+      open.disabled = !canMirror;
+    }
+    open.classList.toggle('primary', canMirror);
+  }
+
   async function call(action, body) {
-    for (const item of [refresh, reveal, mount, local, open, wifiBtn]) item.disabled = true;
-    note.textContent = action === 'mount_ddi'
-      ? tr('正在准备、校验并挂载镜像，请保持 USB 连接…', 'Preparing, verifying and mounting the DDI. Keep USB connected…')
-      : action === 'enable_wifi' ? t('正在开启 Wi-Fi 连接…') : tr('正在连接设备…', 'Contacting device…');
+    busy = true;
+    render();
+    setBanner('busy', action === 'mount_ddi'
+      ? tr('正在下载、校验并挂载开发者镜像，请保持 USB 连接…', 'Downloading, verifying and mounting the DDI. Keep USB connected…')
+      : action === 'enable_wifi' ? t('正在开启 Wi-Fi 连接…')
+      : action === 'reveal' ? tr('正在向手机推送「开发者模式」入口…', 'Revealing Developer Mode in Settings…')
+      : tr('正在检测 iPhone 状态…', 'Checking iPhone status…'));
     try {
       const q = new URLSearchParams({ peer: hst.id, serial: dev.serial, action });
       const r = await api('/api/ios/setup?' + q, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } });
       if (action === 'reveal') {
         if (!r || !r.revealed) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
-        note.textContent = tr('请重新打开手机的「隐私与安全性」，滑到底部查看。', 'Reopen Privacy & Security and scroll to the bottom.');
+        revealedOnce = true;
+        setBanner('ok', tr('已推送设置入口。请打开手机「设置 → 隐私与安全性」，滑到底部开启「开发者模式」并重启。',
+          'Reopen Settings → Privacy & Security on your iPhone, scroll to the bottom to enable Developer Mode, and restart.'));
       } else if (action === 'enable_wifi') {
         if (!r) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
-        if (r.services) { current = r; renderServices(r); }
+        if (r.services) current = r;
         else current = Object.assign({}, current, { wifi_enabled: r.wifi_enabled ?? true });
-        note.textContent = r.msg || t('已开启 Wi-Fi 连接，拔掉 USB 后可在同一局域网下自动连接');
+        setBanner('ok', r.msg || t('已开启 Wi-Fi 连接，拔掉 USB 后可在同一局域网下自动连接'));
         refreshHost(hst).then(() => renderSide());
       } else {
         if (!r || !r.services) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
         current = r;
-        renderServices(r);
         const caps = r.services;
-        note.textContent = (r.warnings || []).join('\n') || (r.ddi_mounted && (!caps.hid || !(caps.cmio || caps.display || caps.capture))
-          ? tr('请等待几秒再检测服务。若仍缺少服务，请检查镜像和系统兼容性。', 'Check services again in a few seconds. If still missing, check DDI and OS compatibility.') : '');
+        const warnText = (r.warnings || []).join('\n');
+        if (warnText) {
+          setBanner('warn', warnText);
+        } else if (r.ddi_mounted && (!caps.hid || !(caps.cmio || caps.display || caps.capture))) {
+          setBanner('warn', tr('镜像已挂载，等待系统启动服务。请几秒后再点左下角「检测服务」。',
+            'Image mounted; waiting for services to start. Click Check services again in a few seconds.'));
+        } else {
+          setBanner('', '');
+        }
       }
     } catch (e) {
-      note.textContent = e.status === 404 || e.status === 405 ? tr('请更新连接手机的电脑上的 DroidBridge。', 'Update DroidBridge on the USB host.') : e.message;
+      setBanner('bad', e.status === 404 || e.status === 405 ? tr('请更新连接手机的电脑上的 DroidBridge。', 'Update DroidBridge on the USB host.') : e.message);
     } finally {
-      mode.textContent = label(current.developer_mode, tr('已开启', 'Enabled'), tr('未开启', 'Disabled'));
-      ddi.textContent = [label(current.ddi_mounted, tr('已挂载', 'Mounted'), tr('未挂载', 'Not mounted')), current.ddi_version, current.ddi_kind].filter(Boolean).join(' · ');
-      const hasWifi = current.wifi_enabled != null;
-      wifiRow.hidden = !hasWifi;
-      if (hasWifi) {
-        wifiState.textContent = current.wifi_enabled ? tr('已开启', 'Enabled') : tr('未开启', 'Disabled');
-        wifiBtn.hidden = !!(dev.wireless || current.wifi_enabled);
-        wifiBtn.disabled = false;
-      }
-      refresh.disabled = false;
-      reveal.disabled = current.developer_mode === true;
-      const video = current.services?.cmio || current.services?.display || current.services?.capture;
-      mount.disabled = local.disabled = !current.services || current.developer_mode === false || !!(current.ddi_mounted && video && current.services.hid);
-      open.disabled = current.developer_mode === false || !video;
+      busy = false;
+      render();
     }
   }
   call('status');
