@@ -129,7 +129,6 @@ async fn status(
     udid: &str,
     name: &str,
     total_ios: usize,
-    sidecar: Option<&sidecar::Sidecar>,
 ) -> Value {
     let enabled = timeout(Duration::from_secs(5), developer(provider))
         .await
@@ -184,25 +183,9 @@ async fn status(
             Err(e) => warnings.push(format!("CMIO: {e}")),
         }
     }
-    let sidecar_info = if let Some(sc) = sidecar {
-        let rt = sc.runtime();
-        if rt.state == "absent" && rt.detail.is_empty() && !sidecar::Sidecar::disabled() {
-            timeout(Duration::from_secs(5), sc.probe())
-                .await
-                .unwrap_or_else(|_| sc.status_json())
-        } else {
-            sc.status_json()
-        }
-    } else {
-        json!({"available": false, "state": "absent", "has_av": false, "detail": ""})
-    };
-    services.sidecar = sidecar_info
-        .get("available")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let wifi_enabled = wireless::wifi_enabled(provider).await;
     json!({"developer_mode":enabled,"ddi_mounted":mounted.mounted,"ddi_version":mounted.version,
-        "services":services,"sidecar":sidecar_info,"warnings":warnings,"wifi_enabled":wifi_enabled,"ddi_kind":if use_cryptex(version){"Cryptex"}else{"Personalized"}})
+        "services":services,"warnings":warnings,"wifi_enabled":wifi_enabled,"ddi_kind":if use_cryptex(version){"Cryptex"}else{"Personalized"}})
 }
 
 fn use_cryptex(version: &str) -> bool {
@@ -357,25 +340,6 @@ pub(crate) async fn execute(
     body: bytes::Bytes,
 ) -> Result<Value> {
     let hub = &st.mirrors.ios;
-    if action == "install_sidecar" {
-        let sc = hub.sidecar().ok_or_else(|| {
-            tr!(
-                "iOS 高速投屏组件未初始化",
-                "The iOS streaming sidecar is not initialized"
-            )
-        })?;
-        let sidecar_info = sc.install().await?;
-        if let Ok(dev) = hub.find(serial)
-            && let Ok(p) = provider_for(st, serial).await
-        {
-            let total_ios = hub.devices().len().max(1);
-            let mut st_json = status(&p, &dev.product, &serial[4..], &dev.model, total_ios, Some(&sc)).await;
-            st_json["sidecar"] = sidecar_info;
-            st_json["installed"] = json!(true);
-            return Ok(st_json);
-        }
-        return Ok(json!({ "installed": true, "sidecar": sidecar_info }));
-    }
     let dev = hub.find(serial)?;
     if action == "enable_wifi" {
         return wireless::enable_wifi(st, serial).await;
@@ -383,13 +347,12 @@ pub(crate) async fn execute(
     let total_ios = hub.devices().len().max(1);
     let udid = &serial[4..];
     let p = provider_for(st, serial).await?;
-    let sc = hub.sidecar();
     match action {
         "reveal" => {
             reveal(&p).await?;
             Ok(json!({"revealed":true}))
         }
-        "status" => Ok(status(&p, &dev.product, udid, &dev.model, total_ios, sc.as_deref()).await),
+        "status" => Ok(status(&p, &dev.product, udid, &dev.model, total_ios).await),
         "mount_ddi" => {
             let slot = hub
                 .slots
@@ -407,7 +370,7 @@ pub(crate) async fn execute(
             }
             mount(&p, &dev.product, &st.cfg.data_dir, body).await?;
             sleep(Duration::from_millis(800)).await;
-            Ok(status(&p, &dev.product, udid, &dev.model, total_ios, sc.as_deref()).await)
+            Ok(status(&p, &dev.product, udid, &dev.model, total_ios).await)
         }
         _ => Err("Unknown iOS action".into()),
     }
@@ -477,7 +440,7 @@ pub async fn probe(args: Vec<String>) -> Result<()> {
         mount(&provider, version, &data, bytes::Bytes::new()).await?;
         sleep(Duration::from_secs(1)).await;
     }
-    println!("{}", status(&provider, version, &udid, name, total_ios, None).await);
+    println!("{}", status(&provider, version, &udid, name, total_ios).await);
     if cmio_bench {
         let opts = crate::mirror::StreamOpts {
             max_size: 1920,

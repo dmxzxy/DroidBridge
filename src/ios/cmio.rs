@@ -44,6 +44,9 @@ impl Stream {
         Err("CoreMediaIO is only available on macOS".into())
     }
     pub fn request_keyframe(&self) {}
+    pub fn diag(&self) -> String {
+        String::new()
+    }
     pub async fn stop(self) {}
 }
 
@@ -68,6 +71,8 @@ mod imp {
 
     unsafe extern "C" {
         fn db_cmio_init();
+        fn db_cmio_run_main_loop();
+        fn db_cmio_stop_main_loop();
         fn db_cmio_probe(
             udid: *const c_char,
             device_name: *const c_char,
@@ -89,6 +94,7 @@ mod imp {
             err_len: usize,
         ) -> *mut c_void;
         fn db_cmio_request_keyframe(handle: *mut c_void);
+        fn db_cmio_diag(handle: *mut c_void, buf: *mut c_char, len: usize);
         fn db_cmio_stop(handle: *mut c_void);
     }
 
@@ -182,6 +188,14 @@ mod imp {
 
     pub(crate) fn init() {
         unsafe { db_cmio_init() };
+    }
+
+    pub(crate) fn run_main_loop() {
+        unsafe { db_cmio_run_main_loop() };
+    }
+
+    pub(crate) fn stop_main_loop() {
+        unsafe { db_cmio_stop_main_loop() };
     }
 
     pub(crate) fn probe(udid: &str, name: &str, total_usb_ios: usize) -> Result<()> {
@@ -283,6 +297,17 @@ mod imp {
             }
         }
 
+        pub fn diag(&self) -> String {
+            if self.raw.handle.is_null() {
+                return String::new();
+            }
+            let mut buf = [0 as c_char; 512];
+            unsafe { db_cmio_diag(self.raw.handle, buf.as_mut_ptr(), buf.len()) };
+            unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        }
+
         pub async fn stop(self) {
             let _ = tokio::task::spawn_blocking(move || drop(self)).await;
         }
@@ -290,4 +315,4 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use imp::{Stream, init, probe};
+pub(super) use imp::{Stream, init, probe, run_main_loop, stop_main_loop};

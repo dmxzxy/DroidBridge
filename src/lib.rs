@@ -13,6 +13,14 @@ pub mod files;
 pub mod harmony;
 pub mod hdc;
 mod ios;
+#[cfg(target_os = "macos")]
+pub fn run_ios_main_loop() {
+    ios::run_main_loop();
+}
+#[cfg(target_os = "macos")]
+pub fn stop_ios_main_loop() {
+    ios::stop_main_loop();
+}
 #[doc(hidden)]
 pub use ios::setup::probe as ios_probe;
 pub mod icon;
@@ -2069,9 +2077,7 @@ where
             Ok(p) => p,
             Err(r) => return r,
         };
-        let seconds = if path.starts_with("/api/ios/setup?") && path.ends_with("&action=install_sidecar") {
-            615
-        } else if path.starts_with("/api/ios/setup?") && path.ends_with("&action=mount_ddi") {
+        let seconds = if path.starts_with("/api/ios/setup?") && path.ends_with("&action=mount_ddi") {
             315
         } else {
             60
@@ -2465,17 +2471,13 @@ async fn ios_setup(State(st): State<Shared>, ident: Option<axum::Extension<acces
     if let Err(r) = require_manage(&ident) { return r; }
     let serial = q.get("serial").cloned().unwrap_or_default();
     let action = q.get("action").cloned().unwrap_or_default();
-    if !ios::matches(&serial) || !matches!(action.as_str(), "status" | "reveal" | "mount_ddi" | "enable_wifi" | "install_sidecar") || (action != "mount_ddi" && !body.is_empty()) {
+    if !ios::matches(&serial) || !matches!(action.as_str(), "status" | "reveal" | "mount_ddi" | "enable_wifi") || (action != "mount_ddi" && !body.is_empty()) {
         return err(StatusCode::BAD_REQUEST, "Invalid iOS request");
     }
     let path = format!("/api/ios/setup?serial={}&action={action}", util::url_encode(&serial));
     let state = st.clone();
     let data = body.clone();
-    let secs = match action.as_str() {
-        "install_sidecar" => 600,
-        "mount_ddi" => 300,
-        _ => 35,
-    };
+    let secs = if action == "mount_ddi" { 300 } else { 35 };
     local_or_peer(&st, &q, "POST", &path, &body, || async move {
         tokio::time::timeout(std::time::Duration::from_secs(secs), ios::setup::execute(&state, &serial, &action, data))
             .await.map_err(|_| "iOS setup timed out".to_string())?

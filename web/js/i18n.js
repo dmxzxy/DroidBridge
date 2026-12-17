@@ -841,8 +841,6 @@ const EN = {"外观":"Appearance",
   "根目录":"Root",
   "媒体目录":"Media",
   "请先进入媒体目录或应用目录再操作":"Open the Media folder or an app folder first",
-  "iOS 高速 H.264 视频流":"iOS high-FPS H.264 video stream",
-  "当前使用系统截图帧传输（帧率较低），点击前往「iPhone 初始化」安装高速投屏组件":"Using system screenshot frames (low FPS). Click to open iPhone Setup and install the high-FPS component",
 };
 // 界面语言：?lang= > 手动选择 > 服务端语言（桌面版通过 ?lang= 传入）> 浏览器语言
 let LANG = (() => {

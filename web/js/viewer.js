@@ -983,14 +983,14 @@ class Viewer {
       title: t('iOS 硬件 HEVC 视频流'),
     };
     if (/^avc1\./i.test(codec)) return {
-      label: 'H.264',
+      label: 'USB H.264',
       warn: false,
-      title: t('iOS 高速 H.264 视频流'),
+      title: t('iOS USB 硬件 H.264 视频流'),
     };
     if (codec === 'image') return {
       label: t('截图模式 (低帧率)'),
       warn: true,
-      title: t('当前使用系统截图帧传输（帧率较低），点击前往「iPhone 初始化」安装高速投屏组件'),
+      title: t('iOS 18–26 在 Windows/Linux 上未开放高速视频流，当前使用系统截图帧传输（帧率较低）'),
     };
     return { label: codec, warn: false, title: codec };
   }

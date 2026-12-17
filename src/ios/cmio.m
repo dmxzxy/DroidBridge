@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef void (*DbCmioFrameCb)(
     void *ctx,
@@ -52,7 +53,32 @@ static NSString *db_norm_udid(NSString *raw) {
 
 static OSStatus g_cmio_allow_status = -1;
 static AVCaptureDeviceDiscoverySession *g_cmio_discovery = nil;
+static id g_cmio_conn_observer = nil;
 static NSThread *g_cmio_thread = nil;
+static atomic_int g_main_loop_running = 0;
+static atomic_int g_main_loop_stop = 0;
+
+void db_cmio_run_main_loop(void) {
+    @autoreleasepool {
+        if (atomic_load(&g_main_loop_stop) != 0) {
+            return;
+        }
+        NSRunLoop *rl = [NSRunLoop mainRunLoop];
+        [rl addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode];
+        atomic_store(&g_main_loop_running, 1);
+        while (atomic_load(&g_main_loop_stop) == 0) {
+            @autoreleasepool {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+            }
+        }
+        atomic_store(&g_main_loop_running, 0);
+    }
+}
+
+void db_cmio_stop_main_loop(void) {
+    atomic_store(&g_main_loop_stop, 1);
+    CFRunLoopStop(CFRunLoopGetMain());
+}
 
 static NSArray<AVCaptureDeviceType> *db_external_device_types(void) {
     NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray array];
@@ -86,6 +112,43 @@ static uint32_t db_cmio_raw_device_count(void) {
     return dataSize / (UInt32)sizeof(CMIOObjectID);
 }
 
+static void db_cmio_setup_here(void) {
+    CMIOObjectPropertyAddress prop = {
+        kCMIOHardwarePropertyAllowScreenCaptureDevices,
+        kCMIOObjectPropertyScopeGlobal,
+        0
+    };
+    UInt32 allow = 1;
+    g_cmio_allow_status = CMIOObjectSetPropertyData(
+        kCMIOObjectSystemObject,
+        &prop,
+        0,
+        NULL,
+        sizeof(allow),
+        &allow
+    );
+    // Register connection observer and trigger an initial warm-up query so
+    // macOS wakes up iOSScreenCaptureAssistant for USB-attached iOS devices.
+    if (!g_cmio_conn_observer) {
+        g_cmio_conn_observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVCaptureDeviceWasConnectedNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                    }];
+    }
+    if (!g_cmio_discovery) {
+        g_cmio_discovery =
+            [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:db_external_device_types()
+                                                                   mediaType:nil
+                                                                    position:AVCaptureDevicePositionUnspecified];
+    }
+    (void)g_cmio_discovery.devices;
+    (void)[AVCaptureDevice devices];
+    (void)db_cmio_raw_device_count();
+}
+
 @interface DbCmioRunLoopHost : NSObject
 - (void)runLoopMain:(id)readySem;
 @end
@@ -95,28 +158,7 @@ static uint32_t db_cmio_raw_device_count(void) {
     @autoreleasepool {
         NSRunLoop *rl = [NSRunLoop currentRunLoop];
         [rl addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode];
-
-        CMIOObjectPropertyAddress prop = {
-            kCMIOHardwarePropertyAllowScreenCaptureDevices,
-            kCMIOObjectPropertyScopeGlobal,
-            0
-        };
-        UInt32 allow = 1;
-        g_cmio_allow_status = CMIOObjectSetPropertyData(
-            kCMIOObjectSystemObject,
-            &prop,
-            0,
-            NULL,
-            sizeof(allow),
-            &allow
-        );
-        // Keep a live discovery session attached to this running RunLoop so
-        // CoreMediaIO's iOSScreenCaptureAssistant receives async device arrivals
-        // even in headless CLI / launchd processes without NSApplicationMain.
-        g_cmio_discovery =
-            [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:db_external_device_types()
-                                                                   mediaType:nil
-                                                                    position:AVCaptureDevicePositionUnspecified];
+        db_cmio_setup_here();
         if (readySem) {
             dispatch_semaphore_signal((dispatch_semaphore_t)readySem);
         }
@@ -132,6 +174,23 @@ static uint32_t db_cmio_raw_device_count(void) {
 void db_cmio_init(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // Wait briefly if the server main thread is just entering db_cmio_run_main_loop().
+        for (int i = 0; i < 20 && atomic_load(&g_main_loop_running) == 0; i++) {
+            usleep(10000);
+        }
+        if (atomic_load(&g_main_loop_running) != 0) {
+            if ([NSThread isMainThread]) {
+                db_cmio_setup_here();
+            } else {
+                dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    db_cmio_setup_here();
+                    dispatch_semaphore_signal(ready);
+                });
+                dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            }
+            return;
+        }
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
         DbCmioRunLoopHost *host = [[DbCmioRunLoopHost alloc] init];
         g_cmio_thread = [[NSThread alloc] initWithTarget:host selector:@selector(runLoopMain:) object:ready];
@@ -149,7 +208,8 @@ static NSArray<AVCaptureDevice *> *db_all_external_devices(void) {
         [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:db_external_device_types()
                                                                mediaType:nil
                                                                 position:AVCaptureDevicePositionUnspecified];
-    for (NSArray<AVCaptureDevice *> *list in @[fromGlobal, fresh.devices ?: @[]]) {
+    NSArray<AVCaptureDevice *> *legacy = [AVCaptureDevice devices] ?: @[];
+    for (NSArray<AVCaptureDevice *> *list in @[fromGlobal, fresh.devices ?: @[], legacy]) {
         for (AVCaptureDevice *dev in list) {
             if (!dev.isConnected) continue;
             NSString *uid = dev.uniqueID ?: @"";
@@ -208,8 +268,9 @@ static AVCaptureDevice *db_find_device(
             }
             AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
             *reasonOut = [NSString stringWithFormat:
-                @"No macOS CoreMediaIO iOS capture device found (cmio_allow=%d, auth=%s, raw_cmio=%u, external=%lu: [%@])",
+                @"No macOS CoreMediaIO iOS capture device found (cmio_allow=%d, main_rl=%d, auth=%s, raw_cmio=%u, external=%lu: [%@])",
                 (int)g_cmio_allow_status,
+                atomic_load(&g_main_loop_running),
                 db_auth_name(auth),
                 (unsigned)db_cmio_raw_device_count(),
                 (unsigned long)all.count,
@@ -314,6 +375,14 @@ static void db_vt_output_cb(
     char _lastCodec[32];
     atomic_int _forceKey;
     atomic_int _stopped;
+    atomic_int _useSwEncoder;
+    atomic_uint _sampleCount;
+    atomic_uint _dropCount;
+    atomic_uint _nilImgCount;
+    atomic_uint _vtOutCount;
+    atomic_int _vtCreateErr;
+    atomic_int _vtEncodeErr;
+    atomic_int _vtCbErr;
     DbCmioFrameCb _onFrame;
     DbCmioErrorCb _onError;
     void *_ctx;
@@ -323,6 +392,7 @@ static void db_vt_output_cb(
 - (BOOL)ensureEncoderForWidth:(uint32_t)w height:(uint32_t)h;
 - (void)encodeBuffer:(CVPixelBufferRef)buf forceKey:(BOOL)forceKey nowUs:(uint64_t)nowUs;
 - (void)requestKeyframe;
+- (void)diagToBuf:(char *)buf len:(size_t)len;
 - (void)stop;
 @end
 
@@ -372,18 +442,60 @@ static void db_vt_output_cb(
     if (outH < 16) outH = 16;
 
     VTCompressionSessionRef vt = NULL;
+    BOOL useSw = atomic_load(&_useSwEncoder) != 0;
+    CFDictionaryRef encSpec = NULL;
+    if (useSw) {
+        const void *keys[] = { kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder };
+        const void *vals[] = { kCFBooleanFalse };
+        encSpec = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            keys,
+            vals,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks
+        );
+    }
     OSStatus st = VTCompressionSessionCreate(
         kCFAllocatorDefault,
         (int32_t)outW,
         (int32_t)outH,
         kCMVideoCodecType_H264,
-        NULL,
+        encSpec,
         NULL,
         kCFAllocatorDefault,
         db_vt_output_cb,
         (__bridge void *)self,
         &vt
     );
+    if (encSpec) CFRelease(encSpec);
+    if ((st != noErr || !vt) && !useSw) {
+        atomic_store(&_useSwEncoder, 1);
+        const void *keys[] = { kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder };
+        const void *vals[] = { kCFBooleanFalse };
+        encSpec = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            keys,
+            vals,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks
+        );
+        st = VTCompressionSessionCreate(
+            kCFAllocatorDefault,
+            (int32_t)outW,
+            (int32_t)outH,
+            kCMVideoCodecType_H264,
+            encSpec,
+            NULL,
+            kCFAllocatorDefault,
+            db_vt_output_cb,
+            (__bridge void *)self,
+            &vt
+        );
+        if (encSpec) CFRelease(encSpec);
+    }
+    atomic_store(&_vtCreateErr, (int)st);
     if (st != noErr || !vt) {
         [self notifyError:[NSString stringWithFormat:@"VTCompressionSessionCreate failed (%d)", (int)st]];
         return NO;
@@ -472,7 +584,9 @@ static void db_vt_output_cb(
     OSStatus st = VTCompressionSessionEncodeFrame(_vt, buf, pts, kCMTimeInvalid, props, NULL, NULL);
     if (props) CFRelease(props);
     if (st != noErr) {
-        // Recreate encoder on transient hardware error.
+        atomic_store(&_vtEncodeErr, (int)st);
+        // Fall back to software H.264 encoder on hardware encode failure (e.g. headless Mac).
+        atomic_store(&_useSwEncoder, 1);
         if (_vt) {
             VTCompressionSessionInvalidate(_vt);
             CFRelease(_vt);
@@ -485,15 +599,53 @@ static void db_vt_output_cb(
 - (void)captureOutput:(AVCaptureOutput *)output
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
+    (void)output;
+    (void)connection;
     if (atomic_load(&_stopped)) return;
+    atomic_fetch_add(&_sampleCount, 1);
     CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!img) return;
+    if (!img) {
+        atomic_fetch_add(&_nilImgCount, 1);
+        return;
+    }
     CVPixelBufferRetain(img);
     if (_lastBuffer) {
         CVPixelBufferRelease(_lastBuffer);
     }
     _lastBuffer = img;
     [self encodeBuffer:img forceKey:NO nowUs:db_now_us()];
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+  didDropSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection {
+    (void)output;
+    (void)sampleBuffer;
+    (void)connection;
+    atomic_fetch_add(&_dropCount, 1);
+}
+
+- (void)diagToBuf:(char *)buf len:(size_t)len {
+    if (!buf || len == 0) return;
+    AVCaptureConnection *conn = _output ? [_output connectionWithMediaType:AVMediaTypeVideo] : nil;
+    snprintf(
+        buf,
+        len,
+        "main_rl=%d, running=%d, connected=%d, conn_active=%d, conn_enabled=%d, samples=%u, drops=%u, nil_img=%u, vt_out=%u, vt_create=%d, vt_enc=%d, vt_cb=%d, sw=%d",
+        atomic_load(&g_main_loop_running),
+        (_session && _session.isRunning) ? 1 : 0,
+        (_device && _device.isConnected) ? 1 : 0,
+        (conn && conn.isActive) ? 1 : 0,
+        (conn && conn.isEnabled) ? 1 : 0,
+        atomic_load(&_sampleCount),
+        atomic_load(&_dropCount),
+        atomic_load(&_nilImgCount),
+        atomic_load(&_vtOutCount),
+        atomic_load(&_vtCreateErr),
+        atomic_load(&_vtEncodeErr),
+        atomic_load(&_vtCbErr),
+        atomic_load(&_useSwEncoder)
+    );
 }
 
 - (void)requestKeyframe {
@@ -554,9 +706,15 @@ static void db_vt_output_cb(
 ) {
     (void)sourceFrameRefCon;
     (void)infoFlags;
-    if (status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) return;
-
     DbCmioRunner *runner = (__bridge DbCmioRunner *)outputCallbackRefCon;
+    if (status != noErr) {
+        if (runner) {
+            atomic_store(&runner->_vtCbErr, (int)status);
+            atomic_store(&runner->_useSwEncoder, 1);
+        }
+        return;
+    }
+    if (!sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) return;
     if (!runner || atomic_load(&runner->_stopped)) return;
 
     BOOL isKey = YES;
@@ -643,6 +801,7 @@ static void db_vt_output_cb(
     CMTime ptsUsTime = CMTimeConvertScale(pts, 1000000, kCMTimeRoundingMethod_Default);
     uint64_t ptsUs = ptsUsTime.value > 0 ? (uint64_t)ptsUsTime.value : 0;
     const char *codec = runner->_lastCodec[0] ? runner->_lastCodec : "avc1.64002a";
+    atomic_fetch_add(&runner->_vtOutCount, 1);
     if (runner->_onFrame) {
         runner->_onFrame(
             runner->_ctx,
@@ -745,6 +904,10 @@ void *db_cmio_start(
             return NULL;
         }
         [session addOutput:output];
+        AVCaptureConnection *conn = [output connectionWithMediaType:AVMediaTypeVideo];
+        if (conn) {
+            conn.enabled = YES;
+        }
         [session commitConfiguration];
 
         DbCmioRunner *runner = [[DbCmioRunner alloc] init];
@@ -760,6 +923,14 @@ void *db_cmio_start(
         runner->_startUs = db_now_us();
         atomic_init(&runner->_forceKey, 1);
         atomic_init(&runner->_stopped, 0);
+        atomic_init(&runner->_useSwEncoder, 0);
+        atomic_init(&runner->_sampleCount, 0);
+        atomic_init(&runner->_dropCount, 0);
+        atomic_init(&runner->_nilImgCount, 0);
+        atomic_init(&runner->_vtOutCount, 0);
+        atomic_init(&runner->_vtCreateErr, 0);
+        atomic_init(&runner->_vtEncodeErr, 0);
+        atomic_init(&runner->_vtCbErr, 0);
         runner->_onFrame = on_frame;
         runner->_onError = on_error;
         runner->_ctx = ctx;
@@ -796,6 +967,16 @@ void db_cmio_request_keyframe(void *handle) {
     @autoreleasepool {
         DbCmioRunner *runner = (__bridge DbCmioRunner *)handle;
         [runner requestKeyframe];
+    }
+}
+
+void db_cmio_diag(void *handle, char *buf, size_t len) {
+    if (!buf || len == 0) return;
+    buf[0] = '\0';
+    if (!handle) return;
+    @autoreleasepool {
+        DbCmioRunner *runner = (__bridge DbCmioRunner *)handle;
+        [runner diagToBuf:buf len:len];
     }
 }
 

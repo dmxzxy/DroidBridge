@@ -35,6 +35,7 @@ fn main() {
             .compile("droidbridge_ios_cmio");
         for fw in [
             "AVFoundation",
+            "CoreFoundation",
             "CoreMedia",
             "CoreMediaIO",
             "CoreVideo",

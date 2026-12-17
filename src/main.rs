@@ -7,11 +7,6 @@ fn main() {
     if droidbridge::plugin_host::hook() {
         return;
     }
-    run();
-}
-
-#[tokio::main]
-async fn run() {
     // 作为 SSH_ASKPASS 被 ssh 调用时，只输出密码后退出
     if droidbridge::remote::askpass_hook() {
         return;
@@ -20,6 +15,47 @@ async fn run() {
     if let Some(code) = droidbridge::authorize_cli(std::env::args().skip(1).collect()) {
         std::process::exit(code);
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        // macOS CoreMediaIO / AVFoundation 需要主线程运行 CFRunLoop（排空 dispatch_get_main_queue），
+        // 否则 iOSScreenCaptureAssistant 无法通知无头服务进程发现 USB 连接的 iPhone。
+        let exit_code = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let exit_for_worker = exit_code.clone();
+        let worker = std::thread::Builder::new()
+            .name("droidbridge-rt".into())
+            .spawn(move || {
+                let code = run_blocking();
+                exit_for_worker.store(code, std::sync::atomic::Ordering::SeqCst);
+                droidbridge::stop_ios_main_loop();
+            })
+            .expect("spawn tokio worker thread");
+        droidbridge::run_ios_main_loop();
+        let _ = worker.join();
+        let code = exit_code.load(std::sync::atomic::Ordering::SeqCst);
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let code = run_blocking();
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }
+}
+
+fn run_blocking() -> i32 {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(run())
+}
+
+async fn run() -> i32 {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -31,11 +67,11 @@ async fn run() {
         Ok(Some(c)) => c,
         Ok(None) => {
             print!("{}", droidbridge::help());
-            return;
+            return 0;
         }
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            return 2;
         }
     };
     let has_token = cfg.token.is_some();
@@ -45,7 +81,7 @@ async fn run() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(1);
+            return 1;
         }
     };
 
@@ -69,4 +105,5 @@ async fn run() {
     println!();
 
     let _ = tokio::signal::ctrl_c().await;
+    0
 }

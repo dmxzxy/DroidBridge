@@ -70,7 +70,6 @@ pub(super) fn setup_error(e: String) -> String {
 pub(super) struct Services {
     pub display: bool,
     pub cmio: bool,
-    pub sidecar: bool,
     pub capture: bool,
     pub hid: bool,
     pub buttons: bool,
@@ -79,32 +78,21 @@ pub(super) struct Services {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VideoKind {
-    Sidecar,
     Display,
     Cmio,
     Images,
 }
 
 /// Choose the video source priority order for an iOS device.
-/// - macOS USB iOS 18..26: native CoreMediaIO 60fps H.264 first, then Sidecar (if available),
-///   then DisplayService, then ScreenCaptureService.
-/// - macOS USB iOS 27+: DisplayService HEVC first, then CoreMediaIO, then Sidecar, then Images.
-/// - Windows/Linux/Wi-Fi (where CoreMediaIO is unavailable): Sidecar (`pymobiledevice3` + PyAV
-///   H.264 60fps) first when available, then native DisplayService, then ScreenCaptureService.
+/// - macOS USB iOS 18..26: native CoreMediaIO 60fps H.264 first, then DisplayService, then ScreenCaptureService.
+/// - macOS USB iOS 27+: DisplayService HEVC first, then CoreMediaIO, then Images.
+/// - Windows/Linux/Wi-Fi (where CoreMediaIO is unavailable): DisplayService, then ScreenCaptureService.
 pub(super) fn video_order(
     major: u32,
     mode: &str,
     cmio_supported: bool,
-    sidecar_supported: bool,
 ) -> Vec<VideoKind> {
     match mode {
-        "sidecar" => {
-            if sidecar_supported {
-                vec![VideoKind::Sidecar]
-            } else {
-                vec![]
-            }
-        }
         "display" => vec![VideoKind::Display],
         "cmio" => {
             if cmio_supported {
@@ -115,25 +103,16 @@ pub(super) fn video_order(
         }
         "images" => vec![VideoKind::Images],
         _ => {
-            let mut order = Vec::with_capacity(4);
+            let mut order = Vec::with_capacity(3);
             if cmio_supported {
                 if major >= 27 {
                     order.push(VideoKind::Display);
                     order.push(VideoKind::Cmio);
-                    if sidecar_supported {
-                        order.push(VideoKind::Sidecar);
-                    }
                 } else {
                     order.push(VideoKind::Cmio);
-                    if sidecar_supported {
-                        order.push(VideoKind::Sidecar);
-                    }
                     order.push(VideoKind::Display);
                 }
             } else {
-                if sidecar_supported {
-                    order.push(VideoKind::Sidecar);
-                }
                 order.push(VideoKind::Display);
             }
             order.push(VideoKind::Images);
@@ -268,7 +247,6 @@ impl Core {
         Services {
             display: self.has::<dsp::DisplayServiceClient<Wire>>(),
             cmio: false,
-            sidecar: false,
             capture: self.has::<Screen>(),
             hid: self.has::<Hid>(),
             buttons: self.has::<cd::IndigoHidClient<Wire>>(),
@@ -849,47 +827,19 @@ mod tests {
     #[test]
     fn video_order_prefers_cmio_on_ios_26_and_display_on_ios_27() {
         assert_eq!(
-            video_order(26, "auto", true, false),
+            video_order(26, "auto", true),
             vec![VideoKind::Cmio, VideoKind::Display, VideoKind::Images]
         );
         assert_eq!(
-            video_order(27, "auto", true, false),
+            video_order(27, "auto", true),
             vec![VideoKind::Display, VideoKind::Cmio, VideoKind::Images]
         );
         assert_eq!(
-            video_order(26, "auto", false, false),
+            video_order(26, "auto", false),
             vec![VideoKind::Display, VideoKind::Images]
         );
-        assert_eq!(
-            video_order(26, "auto", false, true),
-            vec![VideoKind::Sidecar, VideoKind::Display, VideoKind::Images]
-        );
-        assert_eq!(
-            video_order(17, "auto", false, true),
-            vec![VideoKind::Sidecar, VideoKind::Display, VideoKind::Images]
-        );
-        assert_eq!(
-            video_order(26, "auto", true, true),
-            vec![
-                VideoKind::Cmio,
-                VideoKind::Sidecar,
-                VideoKind::Display,
-                VideoKind::Images
-            ]
-        );
-        assert_eq!(
-            video_order(26, "images", true, true),
-            vec![VideoKind::Images]
-        );
-        assert_eq!(video_order(26, "cmio", false, true), Vec::<VideoKind>::new());
-        assert_eq!(
-            video_order(26, "sidecar", false, true),
-            vec![VideoKind::Sidecar]
-        );
-        assert_eq!(
-            video_order(26, "sidecar", false, false),
-            Vec::<VideoKind>::new()
-        );
+        assert_eq!(video_order(26, "images", true), vec![VideoKind::Images]);
+        assert_eq!(video_order(26, "cmio", false), Vec::<VideoKind>::new());
     }
 
     #[test]
