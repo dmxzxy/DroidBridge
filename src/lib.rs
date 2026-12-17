@@ -2069,7 +2069,13 @@ where
             Ok(p) => p,
             Err(r) => return r,
         };
-        let seconds = if path.starts_with("/api/ios/setup?") && path.ends_with("&action=mount_ddi") { 315 } else { 60 };
+        let seconds = if path.starts_with("/api/ios/setup?") && path.ends_with("&action=install_sidecar") {
+            615
+        } else if path.starts_with("/api/ios/setup?") && path.ends_with("&action=mount_ddi") {
+            315
+        } else {
+            60
+        };
         return match peers::forward(&peer, method, path, body, std::time::Duration::from_secs(seconds)).await {
             Ok((code, b)) => peer_reply(code, "application/json".into(), b),
             Err(e) => err(StatusCode::BAD_GATEWAY, e),
@@ -2201,6 +2207,8 @@ async fn files_save(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<std
                 let target = format!("/api/files/download?serial={}&path={}", util::url_encode(&serial), util::url_encode(&p));
                 let resp = peers::forward_download_stream(&peer, &target, std::time::Duration::from_secs(900)).await?;
                 peers::save_body_to_file(resp.into_body(), &dest, peers::UPLOAD_MAX).await.map(|_| ())
+            } else if ios::matches(&serial) {
+                ios::files::download(&st, &serial, &p, &dest).await
             } else if harmony {
                 harmony::files::download(&st, &serial, &p, &dest).await
             } else {
@@ -2457,14 +2465,19 @@ async fn ios_setup(State(st): State<Shared>, ident: Option<axum::Extension<acces
     if let Err(r) = require_manage(&ident) { return r; }
     let serial = q.get("serial").cloned().unwrap_or_default();
     let action = q.get("action").cloned().unwrap_or_default();
-    if !ios::matches(&serial) || !matches!(action.as_str(), "status" | "reveal" | "mount_ddi" | "enable_wifi") || (action != "mount_ddi" && !body.is_empty()) {
+    if !ios::matches(&serial) || !matches!(action.as_str(), "status" | "reveal" | "mount_ddi" | "enable_wifi" | "install_sidecar") || (action != "mount_ddi" && !body.is_empty()) {
         return err(StatusCode::BAD_REQUEST, "Invalid iOS request");
     }
     let path = format!("/api/ios/setup?serial={}&action={action}", util::url_encode(&serial));
     let state = st.clone();
     let data = body.clone();
+    let secs = match action.as_str() {
+        "install_sidecar" => 600,
+        "mount_ddi" => 300,
+        _ => 35,
+    };
     local_or_peer(&st, &q, "POST", &path, &body, || async move {
-        tokio::time::timeout(std::time::Duration::from_secs(if action == "mount_ddi" { 300 } else { 35 }), ios::setup::execute(&state, &serial, &action, data))
+        tokio::time::timeout(std::time::Duration::from_secs(secs), ios::setup::execute(&state, &serial, &action, data))
             .await.map_err(|_| "iOS setup timed out".to_string())?
     }).await
 }

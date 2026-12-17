@@ -9,3 +9,4 @@ tmp_*
 *.pem
 peers.json
 /third_party/tailcat/
+__pycache__/

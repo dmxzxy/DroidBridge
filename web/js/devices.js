@@ -402,9 +402,10 @@ function iosSetup(hst, dev) {
   const tr = (zh, en) => LANG === 'en' ? en : zh;
   const label = (v, yes, no) => v == null ? tr('未知', 'Unknown') : v ? yes : no;
   const note = h('div', { class: 'hint', role: 'status', style: 'white-space:pre-wrap;overflow-wrap:anywhere' });
-  const mode = h('b'), ddi = h('b'), services = h('div', { class: 'hint' });
+  const mode = h('b'), ddi = h('b'), sidecarState = h('b'), services = h('div', { class: 'hint' });
   const wifiState = h('b');
   const button = (label, fn) => h('button', { class: 'btn', type: 'button', onclick: fn }, label);
+  const sidecarBtn = button(tr('安装高速投屏组件', 'Install high-FPS component'), () => call('install_sidecar'));
   const wifiBtn = button(t('开启 Wi-Fi 连接'), () => call('enable_wifi'));
   wifiBtn.hidden = true;
   const wifiRow = h('div', { hidden: true },
@@ -441,32 +442,47 @@ function iosSetup(hst, dev) {
       reveal,
       field(tr('2　开发者镜像（DDI）', '2　Developer disk image (DDI)'), ddi,
         tr('首次从 GitHub 下载 27B52 并校验，之后复用节点缓存。个性化可能需连接 Apple。也可选择同版本 ZIP。', 'Downloads and verifies 27B52 from GitHub once per host. Personalization may contact Apple. A matching ZIP also works.')),
-      h('div', {}, file, mount, ' ', local), services, wifiRow, note
+      h('div', {}, file, mount, ' ', local),
+      field(tr('3　高速投屏组件（Windows / Linux 60 FPS）', '3　High-FPS component (Windows / Linux 60 FPS)'), sidecarState,
+        tr('安装 Python 边车（pymobiledevice3 + PyAV）以在 Windows/Linux 上启用 60 FPS H.264 视频流，无需商店 HEVC 扩展。需要本机已安装 Python 3.10+。', 'Installs the Python sidecar (pymobiledevice3 + PyAV) for 60 FPS H.264 mirroring on Windows/Linux without the HEVC extension. Requires Python 3.10+.')),
+      h('div', {}, sidecarBtn),
+      services, wifiRow, note
     ],
     actions: [button(t('关闭'), () => dlg.close()), refresh, open]
   });
   let current = {};
   const renderServices = (r) => {
-    const caps = r.services;
+    const caps = r.services || {};
+    const sc = r.sidecar || {};
     const major = parseInt(String(dev.product || '').split('.')[0], 10) || 0;
-    const video = (major >= 27 && caps.display) ? 'HEVC'
+    const video = (major >= 27 && caps.display && !sc.available) ? 'HEVC'
       : caps.cmio ? tr('USB 视频流 (H.264)', 'USB video (H.264)')
+      : (caps.sidecar || sc.available) ? (sc.has_av ? tr('高速视频流 (H.264)', 'High-FPS video (H.264)') : tr('高速视频流 (HEVC)', 'High-FPS video (HEVC)'))
       : caps.display ? 'HEVC'
       : caps.capture ? tr('截图帧（低帧率）', 'Screenshots (low FPS)')
       : tr('无画面服务', 'No display or capture');
-    services.textContent = [video, caps.hid ? tr('触控可用', 'HID available') : tr('未发现触控服务', 'HID unavailable')].join(' · ');
+    services.textContent = [video, (caps.hid || caps.sidecar || sc.available) ? tr('触控可用', 'HID available') : tr('未发现触控服务', 'HID unavailable')].join(' · ');
   };
   async function call(action, body) {
-    for (const item of [refresh, reveal, mount, local, open, wifiBtn]) item.disabled = true;
+    for (const item of [refresh, reveal, mount, local, sidecarBtn, open, wifiBtn]) item.disabled = true;
     note.textContent = action === 'mount_ddi'
       ? tr('正在准备、校验并挂载镜像，请保持 USB 连接…', 'Preparing, verifying and mounting the DDI. Keep USB connected…')
-      : action === 'enable_wifi' ? t('正在开启 Wi-Fi 连接…') : tr('正在连接设备…', 'Contacting device…');
+      : action === 'install_sidecar'
+        ? tr('正在创建 Python 虚拟环境并安装 pymobiledevice3 / PyAV（首次可能需要 1–3 分钟）…', 'Installing pymobiledevice3 / PyAV into a virtual environment (may take 1–3 minutes)…')
+        : action === 'enable_wifi' ? t('正在开启 Wi-Fi 连接…') : tr('正在连接设备…', 'Contacting device…');
     try {
       const q = new URLSearchParams({ peer: hst.id, serial: dev.serial, action });
       const r = await api('/api/ios/setup?' + q, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } });
       if (action === 'reveal') {
         if (!r || !r.revealed) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
         note.textContent = tr('请重新打开手机的「隐私与安全性」，滑到底部查看。', 'Reopen Privacy & Security and scroll to the bottom.');
+      } else if (action === 'install_sidecar') {
+        if (!r || !r.sidecar) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
+        if (r.services) { current = r; renderServices(r); }
+        else { current = Object.assign({}, current, { sidecar: r.sidecar }); renderServices(current); }
+        note.textContent = r.sidecar.has_av
+          ? tr('高速投屏组件已就绪（H.264 转码已启用），现在可以点击「开始投屏」。', 'High-FPS component is ready (H.264 transcoding enabled). Click Mirror to start.')
+          : tr('高速投屏组件已就绪（HEVC 模式），现在可以点击「开始投屏」。', 'High-FPS component is ready (HEVC mode). Click Mirror to start.');
       } else if (action === 'enable_wifi') {
         if (!r) throw new Error(tr('请更新 USB 节点的 DroidBridge。', 'Update DroidBridge on the USB host.'));
         if (r.services) { current = r; renderServices(r); }
@@ -493,10 +509,19 @@ function iosSetup(hst, dev) {
         wifiBtn.hidden = !!(dev.wireless || current.wifi_enabled);
         wifiBtn.disabled = false;
       }
+      const sc = current.sidecar;
+      if (sc && sc.available) {
+        sidecarState.textContent = [tr('已就绪', 'Ready'), sc.pymobiledevice3 ? 'pymobiledevice3 ' + sc.pymobiledevice3 : '', sc.has_av ? 'H.264' : 'HEVC'].filter(Boolean).join(' · ');
+        sidecarBtn.textContent = tr('更新 / 修复高速投屏组件', 'Update / repair high-FPS component');
+      } else {
+        sidecarState.textContent = sc ? tr('未安装', 'Not installed') : tr('未知', 'Unknown');
+        sidecarBtn.textContent = tr('安装高速投屏组件', 'Install high-FPS component');
+      }
+      sidecarBtn.disabled = false;
       refresh.disabled = false;
       reveal.disabled = current.developer_mode === true;
-      const video = current.services?.cmio || current.services?.display || current.services?.capture;
-      mount.disabled = local.disabled = !current.services || current.developer_mode === false || !!(current.ddi_mounted && video && current.services.hid);
+      const video = current.services?.cmio || current.services?.sidecar || current.sidecar?.available || current.services?.display || current.services?.capture;
+      mount.disabled = local.disabled = !current.services || current.developer_mode === false || !!(current.ddi_mounted && (current.services.cmio || current.services.display || current.services.capture) && current.services.hid);
       open.disabled = current.developer_mode === false || !video;
     }
   }

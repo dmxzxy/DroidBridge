@@ -34,6 +34,9 @@ const FILE_PLACES = [
 ];
 // 鸿蒙设备只能访问“文档”目录
 const HOS_ROOT = '/storage/media/100/local/files/Docs';
+const IOS_PLACES = [
+  ['/', '根目录'], ['/Media', '媒体目录'], ['/Media/DCIM', '相机'], ['/Media/Downloads', '下载'],
+];
 
 // ---------------- 下载保存位置 ----------------
 // browser：浏览器的下载目录（默认）；ask：每次选择位置（浏览器支持时）；folder：这台电脑上的文件夹（仅本机，由 DroidBridge 直接从设备取回）
@@ -239,10 +242,12 @@ class FileBrowser {
   /** opts.compact：侧栏模式（窄）；opts.onClose：侧栏的关闭按钮 */
   constructor(hst, dev, opts = {}) {
     this.hst = hst; this.dev = dev; this.opts = opts;
-    // 鸿蒙设备：只能浏览“文档”目录，不能新建文件夹、重命名
+    // 鸿蒙设备：只能浏览“文档”目录，不能新建文件夹、重命名；iOS 设备：根目录为 /（含媒体目录与应用目录）
     this.harmony = dev.kind === 'harmony';
-    this.root = this.harmony ? HOS_ROOT : '/sdcard';
-    this.path = pref.get('files_path_' + dev.serial, this.root);
+    this.ios = dev.kind === 'ios' || dev.serial.startsWith('ios:');
+    this.root = this.harmony ? HOS_ROOT : this.ios ? '/' : '/sdcard';
+    const savedPath = pref.get('files_path_' + dev.serial, this.root);
+    this.path = (this.ios && (!savedPath || savedPath === '/sdcard' || savedPath.startsWith('/sdcard/'))) ? '/' : savedPath;
     this.parent = null; this.entries = []; this.space = null;
     this.cache = new Map();          // 目录内容缓存：返回已看过的目录时立即显示，后台再刷新
     this.history = [];               // 后退
@@ -285,7 +290,7 @@ class FileBrowser {
       '-',
       { icon: this.showHidden ? 'check' : 'blank', label: t('显示隐藏文件'), fn: () => { this.showHidden = !this.showHidden; pref.set('files_hidden', this.showHidden ? '1' : '0'); this.render(); } },
     ]);
-    const places = this.harmony ? [[HOS_ROOT, '文档']] : FILE_PLACES;
+    const places = this.harmony ? [[HOS_ROOT, '文档']] : this.ios ? IOS_PLACES : FILE_PLACES;
     const placesMenu = (e) => menu(e.currentTarget, places.map(([p, l]) => ({ icon: 'folder', label: t(l), fn: () => this.go(p) })));
     this.head = h('div', { class: 'fb-head' },
       c ? h('span', { class: 'ltitle' }, t('文件')) : null,
@@ -418,7 +423,9 @@ class FileBrowser {
     const q = this.filter.value.trim().toLowerCase();
     let arr = this.entries.filter(e => (this.showHidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)));
     const by = this.sort;
-    arr = arr.slice().sort((a, b) => (b.dir - a.dir)
+    const pinMedia = this.ios && this.path === '/';
+    arr = arr.slice().sort((a, b) => (pinMedia ? ((b.name === 'Media') - (a.name === 'Media')) : 0)
+      || (b.dir - a.dir)
       || (by === 'time' ? b.mtime - a.mtime : by === 'size' ? b.size - a.size : 0)
       || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
     return arr;
@@ -427,13 +434,16 @@ class FileBrowser {
     if (this.editingPath) return;
     const parts = this.path.split('/').filter(Boolean);
     const out = [];
+    if (this.ios) {
+      out.push(h('button', { class: 'fb-crumb' + (!parts.length ? ' cur' : ''), type: 'button', title: '/', onclick: () => this.go('/') }, t('根目录')));
+    }
     let acc = '';
     parts.forEach((p, i) => {
       acc += '/' + p;
       const target = acc;
       // /sdcard 显示成“存储”，/storage/emulated/0 同理；鸿蒙的文档目录上面的层级不显示
       if (this.harmony && acc !== HOS_ROOT && !acc.startsWith(HOS_ROOT + '/')) return;
-      const label = acc === HOS_ROOT ? t('文档') : (i === 0 && p === 'sdcard') ? t('存储') : (acc === '/storage/emulated/0' ? t('存储') : p);
+      const label = (this.ios && i === 0 && p === 'Media') ? t('媒体目录') : acc === HOS_ROOT ? t('文档') : (i === 0 && p === 'sdcard') ? t('存储') : (acc === '/storage/emulated/0' ? t('存储') : p);
       if (acc === '/storage' || acc === '/storage/emulated') return;
       if (out.length) out.push(h('span', { class: 'fb-sep' }, '›'));
       out.push(h('button', { class: 'fb-crumb' + (i === parts.length - 1 ? ' cur' : ''), type: 'button', title: target, onclick: () => this.go(target) }, label));
@@ -535,7 +545,7 @@ class FileBrowser {
       onclick: (ev) => this.onClick(ev, e),
       ondblclick: () => this.open(e),
     }, icon,
-      h('div', { class: 'fb-t' }, h('b', {}, e.name), h('small', {}, (e.dir ? '' : fmtSize(e.size) + ' · ') + fmtTime(e.mtime))),
+      h('div', { class: 'fb-t' }, h('b', {}, (this.ios && this.path === '/' && e.name === 'Media') ? t('媒体目录') + ' (Media)' : e.name), h('small', {}, (e.dir ? '' : fmtSize(e.size) + ' · ') + fmtTime(e.mtime))),
       h('div', { class: 'fb-acts' },
         e.dir ? null : ib('download', t('下载到电脑'), (ev) => { ev.stopPropagation(); this.download(e); }),
         ib('more', t('更多'), (ev) => { ev.stopPropagation(); this.select(e.name, false); menu(ev.currentTarget, this.items(e)); })));
@@ -551,18 +561,19 @@ class FileBrowser {
       '-',
       { icon: 'trash', label: t('删除所选（{0} 项）', this.selected.size), danger: true, fn: () => this.removeSelected() },
     ];
+    const iosVirtualRoot = this.ios && this.path === '/';
     return [
       e.dir ? { icon: 'folder', label: t('打开'), fn: () => this.go(full) }
         : ['image', 'video', 'audio', 'text'].includes(kind) ? { icon: 'max', label: t('预览'), fn: () => this.open(e) } : null,
-      (kind === 'apk' || (this.harmony && /\.(hap|hsp)$/i.test(e.name))) ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
+      (kind === 'apk' || (this.harmony && /\.(hap|hsp)$/i.test(e.name)) || (this.ios && /\.ipa$/i.test(e.name))) ? { icon: 'package', label: t('安装到设备'), fn: () => this.installApk(full, e) } : null,
       e.dir ? null : { icon: 'download', label: t('下载到电脑'), fn: () => this.download(e) },
-      save,
+      iosVirtualRoot ? null : save,
       '-',
-      this.harmony ? null : { icon: 'edit', label: t('重命名…'), fn: () => this.rename(e) },
+      (this.harmony || iosVirtualRoot) ? null : { icon: 'edit', label: t('重命名…'), fn: () => this.rename(e) },
       { icon: 'copy', label: t('复制路径'), fn: () => copyText(full) },
       ...pluginMenuItems(this.hst, 'file', { serial: this.dev.serial, path: full, isDir: !!e.dir }),
       '-',
-      { icon: 'trash', label: t('删除…'), danger: true, fn: () => this.remove([e]) },
+      iosVirtualRoot ? null : { icon: 'trash', label: t('删除…'), danger: true, fn: () => this.remove([e]) },
     ];
   }
 
@@ -666,7 +677,7 @@ class FileBrowser {
     if (e.dir) { this.go(this.full(e)); return; }
     const kind = FILE_KIND(e.name, e.dir);
     if (['image', 'video', 'audio', 'text'].includes(kind)) this.preview(e, kind);
-    else if (kind === 'apk') this.installApk(this.full(e), e);
+    else if (kind === 'apk' || (this.ios && /\.ipa$/i.test(e.name))) this.installApk(this.full(e), e);
     else this.download(e);
   }
   preview(e, kind) {
@@ -765,6 +776,7 @@ class FileBrowser {
   // ---------------- 操作 ----------------
   upload(files) {
     if (!files.length) return;
+    if (this.ios && this.path === '/') { toast(t('请先进入媒体目录或应用目录再操作'), { kind: 'bad' }); return; }
     // 上传的行排在列表最前面：先滚回最上面，让它们出现在眼前
     this.list.scrollTop = 0;
     addUploads(this.uq, files, this.path);
@@ -920,6 +932,7 @@ class FileBrowser {
   }
   removeSelected() { const arr = (this.shown || []).filter(e => this.selected.has(e.name)); if (arr.length) this.remove(arr); }
   async newFolder() {
+    if (this.ios && this.path === '/') { toast(t('请先进入媒体目录或应用目录再操作'), { kind: 'bad' }); return; }
     const name = await promptDialog(t('新建文件夹'), null, { placeholder: t('文件夹名称') });
     if (name === null || !name.trim()) return;
     try {

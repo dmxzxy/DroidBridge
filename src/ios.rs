@@ -6,6 +6,7 @@ use crate::{
     mirror::{self, Cmd, Mirror, Source, SourceCtx},
 };
 pub(crate) mod apps;
+mod client;
 mod cmio;
 mod core;
 mod ddi;
@@ -13,6 +14,7 @@ pub(crate) mod files;
 mod input;
 pub(crate) mod logs;
 pub(crate) mod setup;
+pub(crate) mod sidecar;
 pub(crate) mod wireless;
 use bytes::{BufMut, BytesMut};
 use futures_util::{StreamExt, stream};
@@ -66,8 +68,13 @@ fn parse_device(v: &Value) -> Option<Device> {
         return None;
     }
     let version = v["ProductVersion"].as_str()?;
-    let major = version.split('.').next()?.parse::<u32>().ok()?;
-    if major < 18 {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if major < 17 || (major == 17 && minor < 4) {
         return None;
     }
     let serial = format!("ios:{id}");
@@ -93,8 +100,15 @@ fn parse_device(v: &Value) -> Option<Device> {
 pub struct Hub {
     inventory: Mutex<Vec<Device>>,
     slots: Mutex<HashMap<String, Arc<AsyncMutex<Weak<Bridge>>>>>,
+    sidecar: std::sync::OnceLock<Arc<sidecar::Sidecar>>,
 }
 impl Hub {
+    pub(super) fn init_sidecar(&self, data_dir: &std::path::Path) {
+        let _ = self.sidecar.set(Arc::new(sidecar::Sidecar::new(data_dir)));
+    }
+    fn sidecar(&self) -> Option<Arc<sidecar::Sidecar>> {
+        self.sidecar.get().cloned()
+    }
     pub fn devices(&self) -> Vec<Device> {
         self.inventory.lock().unwrap().clone()
     }
@@ -242,6 +256,7 @@ pub fn start(state: &Arc<AppState>) {
         return;
     }
     cmio::init();
+    state.mirrors.ios.init_sidecar(&state.cfg.data_dir);
     let state = Arc::downgrade(state);
     tokio::spawn(async move {
         loop {
@@ -419,13 +434,19 @@ async fn open_video(
     opts: &crate::mirror::StreamOpts,
 ) -> Result<VideoSource> {
     let mode = std::env::var("DROIDBRIDGE_IOS_VIDEO").unwrap_or_else(|_| "auto".into());
-    let order = core::video_order(link.major, &mode, cmio::supported() && !link.wireless);
+    let order = core::video_order(
+        link.major,
+        &mode,
+        cmio::supported() && !link.wireless,
+        false,
+    );
     if order.is_empty() {
         return Err(format!("Unsupported DROIDBRIDGE_IOS_VIDEO={mode} on this host"));
     }
     let mut last_err = String::from("No iOS video source available");
     for kind in order {
         match kind {
+            core::VideoKind::Sidecar => continue,
             core::VideoKind::Display => {
                 if !link.core.services().display {
                     last_err = "DDI service unavailable: com.apple.coredevice.displayservice".into();
@@ -661,6 +682,291 @@ fn metadata(m: &Mirror, codec: &str) -> Value {
     json!({"type":"meta","serial":m.serial,"kind":"ios","codec":codec,"audio":false})
 }
 
+fn norm_u16(v: f64) -> u16 {
+    (65535.0 * v.clamp(0.0, 1.0)).round() as u16
+}
+
+fn touch_json(kind: &str, x: u16, y: u16) -> Vec<u8> {
+    json!({"type": kind, "x": x, "y": y})
+        .to_string()
+        .into_bytes()
+}
+
+struct SidecarCodec {
+    codec: String,
+    description: String,
+    rotation: i64,
+    width: u32,
+    height: u32,
+}
+
+async fn wait_sidecar_codec(port: u16) -> Result<SidecarCodec> {
+    for _ in 0..100 {
+        match client::request(port, "GET", "/codec", &[], Duration::from_secs(8)).await {
+            Ok(r) if r.status == 200 => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                    let codec = v
+                        .get("codec")
+                        .and_then(Value::as_str)
+                        .unwrap_or("avc1.42001f")
+                        .to_string();
+                    let description = v
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let disp = v.get("display");
+                    let rotation = disp
+                        .and_then(|d| d.get("rotation"))
+                        .or_else(|| v.get("rotation"))
+                        .and_then(Value::as_i64)
+                        .map(|n| n.rem_euclid(360))
+                        .unwrap_or(0);
+                    let width = disp
+                        .and_then(|d| d.get("width"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    let height = disp
+                        .and_then(|d| d.get("height"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    return Ok(SidecarCodec {
+                        codec,
+                        description,
+                        rotation,
+                        width,
+                        height,
+                    });
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!("ios sidecar /codec not ready: {e}"),
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    Err(tr!(
+        "iPhone 没有给出视频参数，请重插数据线后重试",
+        "The iPhone did not provide video parameters; reconnect the cable and retry"
+    ))
+}
+
+async fn pump_sidecar(m: &Mirror, port: u16, initial_codec: &str, initial_desc: &str) -> Result<()> {
+    let start = Instant::now();
+    let mut cfg = json!({"codec": initial_codec});
+    if !initial_desc.is_empty() {
+        cfg["description"] = json!(initial_desc);
+    }
+    publish(m, start, 1, cfg.to_string().as_bytes());
+
+    let mut stream = None;
+    for _ in 0..60 {
+        match client::Stream::open(port).await {
+            Ok((200, Some(s))) => {
+                stream = Some(s);
+                break;
+            }
+            Ok((code, _)) => tracing::debug!("ios sidecar /stream.bin HTTP {code}, retrying"),
+            Err(e) => tracing::debug!("ios sidecar /stream.bin connect error: {e}"),
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    let mut stream = stream.ok_or_else(|| {
+        tr!(
+            "无法连接 iOS 高速视频流，请重试",
+            "Could not connect to the iOS video stream; please retry"
+        )
+    })?;
+
+    let mut acc = Vec::with_capacity(128 * 1024);
+    let mut pts: u64 = 0;
+    loop {
+        match stream.next_chunk().await? {
+            Some(chunk) => {
+                acc.extend_from_slice(&chunk);
+                loop {
+                    match client::take_frame(&mut acc)? {
+                        Some((4, payload)) => {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&payload)
+                                && let Some(rot) = v.get("rotation").and_then(Value::as_i64)
+                            {
+                                let deg = rot.rem_euclid(360);
+                                m.broadcast(&mirror::text(
+                                    json!({"type": "rotation", "rotation": deg}),
+                                ));
+                            }
+                        }
+                        Some((3, payload)) => {
+                            use base64::Engine as _;
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+                            let upd = json!({"codec": initial_codec, "description": b64});
+                            publish_pts(m, pts, 1, upd.to_string().as_bytes());
+                        }
+                        Some((ty, payload)) => {
+                            pts += 16_666;
+                            let flag = if ty != 1 { 2 } else { 0 };
+                            publish_pts(m, pts, flag, &payload);
+                        }
+                        None => break,
+                    }
+                }
+                if acc.len() > client::MAX_FRAME {
+                    acc.clear();
+                }
+            }
+            None => return Err(tr!("iPhone 的画面流已中断", "The iPhone video stream stopped")),
+        }
+    }
+}
+
+async fn sidecar_send_key(port: u16, usages: &[u16]) -> Result<()> {
+    let down = json!({"usages": usages}).to_string().into_bytes();
+    client::post_json(port, "/key", &down).await?;
+    sleep(Duration::from_millis(20)).await;
+    let up = json!({"usages": []}).to_string().into_bytes();
+    client::post_json(port, "/key", &up).await
+}
+
+async fn sidecar_controls(
+    m: &Mirror,
+    port: u16,
+    mut ctl: tokio::sync::mpsc::Receiver<Cmd>,
+) -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Vec<u8>)>();
+    let move_slot: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
+    let move_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w_slot = move_slot.clone();
+    let w_queued = move_queued.clone();
+    let writer = tokio::spawn(async move {
+        while let Some((path, body)) = rx.recv().await {
+            let body = if path == "/touch" && body.is_empty() {
+                w_queued.store(false, std::sync::atomic::Ordering::SeqCst);
+                match w_slot.lock().unwrap().take() {
+                    Some((x, y)) => touch_json("contact", x, y),
+                    None => continue,
+                }
+            } else {
+                body
+            };
+            if let Err(e) = client::post_json(port, &path, &body).await {
+                tracing::debug!("ios sidecar ctl {path}: {e}");
+            }
+        }
+    });
+
+    while let Some(cmd) = ctl.recv().await {
+        match cmd {
+            Cmd::ResetVideo => {
+                let _ = tx.send(("/pli".into(), Vec::new()));
+            }
+            Cmd::Ctl(Ctl::Cmd { name }) => match name.as_str() {
+                "reset_video" => {
+                    let _ = tx.send(("/pli".into(), Vec::new()));
+                }
+                "rotate" => {
+                    let _ = tx.send(("/rotate".into(), Vec::new()));
+                }
+                _ => {}
+            },
+            Cmd::Ctl(Ctl::Touch {
+                action,
+                x,
+                y,
+                w,
+                h,
+                ..
+            }) => {
+                let ux = norm_u16(x as f64 / w.max(1) as f64);
+                let uy = norm_u16(y as f64 / h.max(1) as f64);
+                match action {
+                    0 => {
+                        let _ = tx.send(("/touch".into(), touch_json("contact", ux, uy)));
+                    }
+                    2 => {
+                        *move_slot.lock().unwrap() = Some((ux, uy));
+                        if !move_queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            let _ = tx.send(("/touch".into(), Vec::new()));
+                        }
+                    }
+                    1 | 3 => {
+                        if let Some((mx, my)) = move_slot.lock().unwrap().take() {
+                            let _ = tx.send(("/touch".into(), touch_json("contact", mx, my)));
+                        }
+                        let _ = tx.send(("/touch".into(), touch_json("release", ux, uy)));
+                    }
+                    _ => {}
+                }
+            }
+            Cmd::Ctl(Ctl::Scroll { x, y, w, h, hs, vs }) => {
+                let cx = (x as f64 / w.max(1) as f64).clamp(0.05, 0.95);
+                let cy = (y as f64 / h.max(1) as f64).clamp(0.05, 0.95);
+                let dx = (hs as f64 * 0.08).clamp(-0.35, 0.35);
+                let dy = (vs as f64 * 0.08).clamp(-0.35, 0.35);
+                let ex = (cx + dx).clamp(0.05, 0.95);
+                let ey = (cy + dy).clamp(0.05, 0.95);
+                let steps = 6;
+                for i in 0..=steps {
+                    let t = i as f64 / steps as f64;
+                    let px = norm_u16(cx + (ex - cx) * t);
+                    let py = norm_u16(cy + (ey - cy) * t);
+                    let _ = tx.send(("/touch".into(), touch_json("contact", px, py)));
+                }
+                let _ = tx.send(("/touch".into(), touch_json("release", norm_u16(ex), norm_u16(ey))));
+            }
+            Cmd::Ctl(Ctl::Key {
+                code,
+                action: 0,
+                meta,
+                ..
+            }) => {
+                let button = match code {
+                    3 => Some("home"),
+                    24 => Some("volume_up"),
+                    25 => Some("volume_down"),
+                    26 => Some("lock"),
+                    _ => None,
+                };
+                if let Some(name) = button {
+                    let body = json!({"name": name, "state": "press"})
+                        .to_string()
+                        .into_bytes();
+                    let _ = tx.send(("/button".into(), body));
+                } else if let Some(usage) = input::android_key_to_hid(code) {
+                    let mut usages = input::android_meta_to_hid(meta);
+                    usages.push(usage);
+                    if let Err(e) = sidecar_send_key(port, &usages).await {
+                        m.broadcast(&mirror::text(json!({"type":"log","msg":e})));
+                    }
+                }
+            }
+            Cmd::Ctl(Ctl::Text { text }) | Cmd::Ctl(Ctl::Clipboard { text, paste: true, .. }) => {
+                if text.chars().all(|c| input::ascii_to_hid(c).is_some()) {
+                    for ch in text.chars() {
+                        if let Some((shift, usage)) = input::ascii_to_hid(ch) {
+                            let usages: Vec<u16> = if shift { vec![225, usage] } else { vec![usage] };
+                            if let Err(e) = sidecar_send_key(port, &usages).await {
+                                m.broadcast(&mirror::text(json!({"type":"log","msg":e})));
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    m.broadcast(&mirror::text(json!({
+                        "type": "log",
+                        "msg": tr!(
+                            "高速投屏模式暂仅支持直接输入英文/数字字符",
+                            "Direct typing in high-FPS sidecar mode currently supports ASCII characters"
+                        )
+                    })));
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(tx);
+    writer.abort();
+    Ok(())
+}
+
 async fn run(ctx: SourceCtx) -> Result<()> {
     let SourceCtx {
         state,
@@ -670,6 +976,99 @@ async fn run(ctx: SourceCtx) -> Result<()> {
         mut stop,
         ctl,
     } = ctx;
+
+    let mode = std::env::var("DROIDBRIDGE_IOS_VIDEO").unwrap_or_else(|_| "auto".into());
+    let dev_info = state.mirrors.ios.find(&mirror.serial);
+    let sidecar = state.mirrors.ios.sidecar();
+    let try_sidecar = match &dev_info {
+        Ok(dev) => {
+            let major = dev
+                .product
+                .split('.')
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(18);
+            let can_sidecar = sidecar
+                .as_ref()
+                .is_some_and(|s| mode == "sidecar" || s.can_try());
+            let order = core::video_order(
+                major,
+                &mode,
+                cmio::supported() && !dev.wireless,
+                can_sidecar,
+            );
+            order.first() == Some(&core::VideoKind::Sidecar)
+        }
+        Err(_) => false,
+    };
+
+    let mut sidecar_err: Option<String> = None;
+    if try_sidecar
+        && let (Ok(dev), Some(sc)) = (&dev_info, sidecar.clone())
+    {
+        let udid = mirror.serial[4..].to_string();
+        let started = tokio::select! {
+            _ = &mut stop => return Ok(()),
+            r = sc.start_session(&udid, dev.wireless) => r,
+        };
+        match started {
+            Ok(sess) => {
+                let codec_res = tokio::select! {
+                    _ = &mut stop => {
+                        sc.stop_session(&sess.session).await;
+                        return Ok(());
+                    }
+                    r = wait_sidecar_codec(sess.port) => r,
+                };
+                match codec_res {
+                    Ok(info) => {
+                        mirror.publish_meta(metadata(&mirror, &info.codec));
+                        if info.width > 0 && info.height > 0 {
+                            mirror.publish_session(info.width, info.height);
+                        }
+                        let _ = ready.send(Ok(()));
+                        if info.rotation != 0 {
+                            mirror.broadcast(&mirror::text(
+                                json!({"type": "rotation", "rotation": info.rotation}),
+                            ));
+                        }
+                        let result = tokio::select! {
+                            _ = &mut stop => Ok(()),
+                            _ = mirror::agent_events(mirror.clone(), state) => Ok(()),
+                            _ = mirror::idle_ticker(mirror.clone()) => Ok(()),
+                            result = sidecar_controls(&mirror, sess.port, ctl) => result,
+                            result = pump_sidecar(&mirror, sess.port, &info.codec, &info.description) => result,
+                        };
+                        sc.stop_session(&sess.session).await;
+                        return result;
+                    }
+                    Err(e) => {
+                        sc.stop_session(&sess.session).await;
+                        if mode == "sidecar" {
+                            let _ = ready.send(Err(e.clone()));
+                            return Err(e);
+                        }
+                        tracing::warn!("iOS sidecar codec failed, falling back to native: {e}");
+                        sidecar_err = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if mode == "sidecar" {
+                    let msg = e.msg;
+                    let _ = ready.send(Err(msg.clone()));
+                    return Err(msg);
+                }
+                if !e.is_env_missing() {
+                    tracing::warn!("iOS sidecar session failed, falling back to native: {}", e.msg);
+                    sidecar_err = Some(e.msg);
+                } else {
+                    tracing::debug!("iOS sidecar unavailable ({}), using native backend", e.code);
+                }
+            }
+        }
+    }
+
     let init = async {
         let total_ios = state.mirrors.ios.devices().len();
         let link = state.mirrors.ios.open(&mirror.serial).await?;
@@ -682,8 +1081,13 @@ async fn run(ctx: SourceCtx) -> Result<()> {
     let (link, source) = match start {
         Ok(pair) => pair,
         Err(e) => {
-            let _ = ready.send(Err(e.clone()));
-            return Err(e);
+            let msg = if let Some(se) = sidecar_err {
+                format!("{se}\n({e})")
+            } else {
+                e
+            };
+            let _ = ready.send(Err(msg.clone()));
+            return Err(msg);
         }
     };
     mirror.publish_meta(metadata(&mirror, source.codec()));
@@ -720,10 +1124,12 @@ mod tests {
         let d = parse_device(&v).unwrap();
         assert_eq!(d.device, "coredevice");
         assert_eq!(serde_json::to_value(&d).unwrap()["kind"], "ios");
-        for version in ["18.0", "26.6", "27.2"] {
+        for version in ["17.4", "18.0", "26.6", "27.2"] {
             v["ProductVersion"] = json!(version);
             assert_eq!(parse_device(&v).unwrap().device, "coredevice");
         }
+        v["ProductVersion"] = json!("17.3");
+        assert!(parse_device(&v).is_none());
         v["ProductVersion"] = json!("16.7");
         assert!(parse_device(&v).is_none());
         v["ProductVersion"] = json!("26.6");

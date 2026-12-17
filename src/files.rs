@@ -257,7 +257,7 @@ pub async fn delete(st: &AppState, r: DeleteReq) -> Result<serde_json::Value, St
 pub async fn app_dirs(st: &AppState, r: PkgReq) -> Result<serde_json::Value, String> {
     if crate::ios::matches(&r.serial) {
         let pkg = r.pkg.trim();
-        let path = crate::ios::files::check_path(&format!("/{pkg}"), false)?;
+        let path = crate::ios::files::check_path(&format!("/{pkg}"), true)?;
         return Ok(json!({ "dirs": [path] }));
     }
     if crate::is_harmony(st, &r.serial).await {
@@ -330,7 +330,12 @@ pub async fn upload_body(st: &AppState, serial: &str, dir: &str, name: &str, bod
     // 鸿蒙/iOS 设备的路径由对应后端校验
     let harmony = !ios && crate::is_harmony(st, serial).await;
     let dir = if ios {
-        crate::ios::files::check_path(dir, false)?
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            "/Media/Downloads".to_string()
+        } else {
+            crate::ios::files::check_path(trimmed, true)?
+        }
     } else if harmony {
         dir.to_string()
     } else {

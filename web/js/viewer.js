@@ -656,7 +656,7 @@ class Viewer {
     if (this.decoder && this.decoder.state !== 'closed') try { this.decoder.close(); } catch {}
     this.decoder = null; this.decoderReady = false;
     this.iosConfig = this.nextImage = this.pendingConfig = null;
-    this.iosRotation = 0; this.iosDecodeFailed = false;
+    this.iosRotation = 0; this.streamRotation = 0; this.iosDecodeFailed = false;
     this.updateIosMode();
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
@@ -907,6 +907,9 @@ class Viewer {
         else { toast(m.msg, { ms: 5000 }); this.audioBtn.title = m.msg; this.audioBtn.classList.remove('on'); }
         break;
       case 'log': if (this.ios && /HID|DDI/.test(m.msg) && Date.now() - (this.iosWarnAt || 0) > 5000) { this.iosWarnAt = Date.now(); toast(m.msg); } console.log('[' + this.dev.serial + ']', m.msg); break;
+      case 'rotation':
+        this.streamRotation = ((Number(m.rotation) || 0) % 360 + 360) % 360;
+        break;
       case 'agent': this.onAgent(m); break;
       case 'clipboard': {
         const manual = this.clipRequestedAt && Date.now() - this.clipRequestedAt < 5000;
@@ -980,14 +983,14 @@ class Viewer {
       title: t('iOS 硬件 HEVC 视频流'),
     };
     if (/^avc1\./i.test(codec)) return {
-      label: 'USB H.264',
+      label: 'H.264',
       warn: false,
-      title: t('iOS USB 硬件 H.264 视频流'),
+      title: t('iOS 高速 H.264 视频流'),
     };
     if (codec === 'image') return {
       label: t('截图模式 (低帧率)'),
       warn: true,
-      title: t('iOS 18–26 在 Windows/Linux 上未开放高速视频流，当前使用系统截图帧传输（帧率较低）'),
+      title: t('当前使用系统截图帧传输（帧率较低），点击前往「iPhone 初始化」安装高速投屏组件'),
     };
     return { label: codec, warn: false, title: codec };
   }
@@ -1000,6 +1003,8 @@ class Viewer {
     this.modeEl.title = m.title;
     this.modeEl.style.color = m.warn ? 'var(--warn)' : 'var(--accent)';
     this.modeEl.style.background = m.warn ? 'rgba(214,160,60,.16)' : 'var(--active)';
+    this.modeEl.style.cursor = m.warn ? 'pointer' : '';
+    this.modeEl.onclick = m.warn ? () => iosSetup(this.host, this.dev) : null;
   }
   configureIOS(data) {
     try {
@@ -1012,14 +1017,20 @@ class Viewer {
         if (old && old.codec !== 'image') this.gotFrame = false;
         return;
       }
-      if (this.decoderReady && old?.codec === cfg.codec) return;
+      if (this.decoderReady && old?.codec === cfg.codec && (old?.description || '') === (cfg.description || '')) return;
       this.ensureDecoder();
-      // The native depacketizer keeps VPS/SPS/PPS in-band (HEVC Annex B).
-      this.decoder.configure({ codec: cfg.codec, optimizeForLatency: true });
+      const decCfg = { codec: cfg.codec, optimizeForLatency: true };
+      if (cfg.description) {
+        const bin = atob(cfg.description);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        decCfg.description = bytes;
+      }
+      this.decoder.configure(decCfg);
       this.decoderReady = true; this.needKey = true;
       if (/^(?:hev1|hvc1)\./i.test(cfg.codec) && typeof VideoDecoder?.isConfigSupported === 'function') {
         const expected = cfg.codec;
-        VideoDecoder.isConfigSupported({ codec: expected }).then(res => {
+        VideoDecoder.isConfigSupported(decCfg).then(res => {
           if (res && !res.supported && !this.closed && !this.gotFrame && this.iosConfig?.codec === expected) {
             this.iosError(new Error(t('当前系统或浏览器缺少 HEVC 解码支持')));
           }
@@ -1087,7 +1098,7 @@ class Viewer {
     const f = this.pendingFrame; if (!f) return;
     this.pendingFrame = null;
     const fw = f.displayWidth || f.width, fh = f.displayHeight || f.height;
-    const turn = this.manualTurn || 0;
+    const turn = ((this.streamRotation || 0) + (this.manualTurn || 0)) % 360;
     this.iosRotation = (360 + turn) % 360;
     const w = turn % 180 ? fh : fw, ht = turn % 180 ? fw : fh;
     if (this.canvas.width !== w || this.canvas.height !== ht) { this.canvas.width = w; this.canvas.height = ht; this.vw = w; this.vh = ht; this.fit(); }
