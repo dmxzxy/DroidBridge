@@ -443,8 +443,8 @@ function iosSetup(hst, dev) {
       field(tr('2　开发者镜像（DDI）', '2　Developer disk image (DDI)'), ddi,
         tr('首次从 GitHub 下载 27B52 并校验，之后复用节点缓存。个性化可能需连接 Apple。也可选择同版本 ZIP。', 'Downloads and verifies 27B52 from GitHub once per host. Personalization may contact Apple. A matching ZIP also works.')),
       h('div', {}, file, mount, ' ', local),
-      field(tr('3　高速投屏组件（Windows / Linux 60 FPS）', '3　High-FPS component (Windows / Linux 60 FPS)'), sidecarState,
-        tr('安装 Python 边车（pymobiledevice3 + PyAV）以在 Windows/Linux 上启用 60 FPS H.264 视频流，无需商店 HEVC 扩展。需要本机已安装 Python 3.10+。', 'Installs the Python sidecar (pymobiledevice3 + PyAV) for 60 FPS H.264 mirroring on Windows/Linux without the HEVC extension. Requires Python 3.10+.')),
+      field(tr('3　高速投屏组件（60 FPS 边车）', '3　High-FPS component (60 FPS sidecar)'), sidecarState,
+        tr('安装 Python 边车（pymobiledevice3 + PyAV）以在 Windows / Linux / 无头 Mac 或 Wi-Fi 下启用 60 FPS H.264 视频流，无需商店 HEVC 扩展或 Mac 相机权限。需要本机已安装 Python 3.10+。', 'Installs the Python sidecar (pymobiledevice3 + PyAV) for 60 FPS H.264 mirroring on Windows, Linux, headless Mac, or Wi-Fi without the HEVC extension or macOS Camera permission. Requires Python 3.10+.')),
       h('div', {}, sidecarBtn),
       services, wifiRow, note
     ],

@@ -533,8 +533,8 @@ impl Sidecar {
         let candidates = self.launch_candidates();
         if candidates.is_empty() {
             let msg = crate::tr!(
-                "未找到 Python 3（如需 Windows/Linux 高帧率投屏，请安装 Python 3.10+ 并在「iPhone 初始化」中安装高速投屏组件）",
-                "Python 3 not found (install Python 3.10+ and run sidecar setup in iPhone Setup for high-FPS mirroring)"
+                "未找到 Python 3.10+（如需高帧率投屏，请先安装 Python 3.10–3.13，再在「iPhone 初始化」中安装高速投屏组件）",
+                "Python 3.10+ not found (install Python 3.10–3.13, then install the high-FPS component in iPhone Setup)"
             );
             self.set_state("absent", "", "", Some(false), msg.clone());
             return Err(SidecarError::new("no_python", msg));
@@ -812,26 +812,96 @@ fn venv_python(venv: &Path) -> PathBuf {
 
 /// Find usable system Python 3 launchers (`(program, prefix_args)`).
 /// Prefer Python 3.10–3.13 first when choosing a base for creating a venv (better wheel coverage
-/// for PyAV/pymobiledevice3), then fall back to generic `python3` / `python` / `py -3`.
+/// for PyAV/pymobiledevice3), and on macOS/Linux also probe standard Homebrew/Framework/pyenv/conda/uv
+/// locations because launchd/SSH server processes often run with a minimal PATH containing only Apple Python 3.9.
 fn base_pythons() -> Vec<(OsString, Vec<&'static str>)> {
-    let mut out = Vec::new();
-    let probe_list: &[(&str, &[&str])] = if cfg!(windows) {
-        &[
-            ("py", &["-3.12"]),
-            ("py", &["-3.11"]),
-            ("py", &["-3.13"]),
-            ("py", &["-3.10"]),
-            ("python", &[]),
-            ("py", &["-3"]),
-            ("python3", &[]),
-        ]
+    let mut candidates: Vec<(OsString, Vec<&'static str>)> = Vec::new();
+    if cfg!(windows) {
+        for (prog, pre) in [
+            ("py", &["-3.12"][..]),
+            ("py", &["-3.11"][..]),
+            ("py", &["-3.13"][..]),
+            ("py", &["-3.10"][..]),
+            ("python", &[][..]),
+            ("py", &["-3"][..]),
+            ("python3", &[][..]),
+        ] {
+            candidates.push((OsString::from(prog), pre.to_vec()));
+        }
     } else {
-        &[("python3", &[]), ("python", &[])]
-    };
+        for name in [
+            "python3.12",
+            "python3.11",
+            "python3.13",
+            "python3.10",
+            "python3",
+            "python",
+        ] {
+            candidates.push((OsString::from(name), Vec::new()));
+        }
+        // Standard macOS / Linux absolute paths for headless launchd / SSH environments.
+        for path in [
+            "/opt/homebrew/bin/python3.12",
+            "/opt/homebrew/bin/python3.11",
+            "/opt/homebrew/bin/python3.13",
+            "/opt/homebrew/bin/python3.10",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3.12",
+            "/usr/local/bin/python3.11",
+            "/usr/local/bin/python3.13",
+            "/usr/local/bin/python3.10",
+            "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.10/bin/python3",
+            "/opt/anaconda3/bin/python3",
+            "/opt/miniconda3/bin/python3",
+        ] {
+            if Path::new(path).is_file() {
+                candidates.push((OsString::from(path), Vec::new()));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for rel in [
+                ".pyenv/shims/python3",
+                ".local/bin/python3.12",
+                ".local/bin/python3.11",
+                ".local/bin/python3.13",
+                ".local/bin/python3.10",
+                ".local/bin/python3",
+                "miniconda3/bin/python3",
+                "miniforge3/bin/python3",
+                "anaconda3/bin/python3",
+                "mambaforge/bin/python3",
+            ] {
+                let p = home.join(rel);
+                if p.is_file() {
+                    candidates.push((p.into_os_string(), Vec::new()));
+                }
+            }
+            // Check uv-managed Python installs (`~/.local/share/uv/python/cpython-3.*/bin/python3`).
+            let uv_dir = home.join(".local/share/uv/python");
+            if let Ok(rd) = std::fs::read_dir(uv_dir) {
+                let mut uv_bins: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path().join("bin/python3"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                uv_bins.sort();
+                uv_bins.reverse();
+                for p in uv_bins {
+                    candidates.push((p.into_os_string(), Vec::new()));
+                }
+            }
+        }
+    }
 
-    for (prog, pre) in probe_list {
-        let mut cmd = std::process::Command::new(prog);
-        cmd.args(*pre)
+    let mut out = Vec::new();
+    let mut seen_exe = std::collections::HashSet::new();
+    for (prog, pre) in candidates {
+        let mut cmd = std::process::Command::new(&prog);
+        cmd.args(&pre)
             .args([
                 "-c",
                 "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)",
@@ -845,7 +915,10 @@ fn base_pythons() -> Vec<(OsString, Vec<&'static str>)> {
             cmd.creation_flags(0x0800_0000);
         }
         if cmd.status().is_ok_and(|s| s.success()) {
-            out.push((OsString::from(prog), pre.to_vec()));
+            let key = (prog.clone(), pre.clone());
+            if seen_exe.insert(key) {
+                out.push((prog, pre));
+            }
         }
     }
     out

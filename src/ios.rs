@@ -991,12 +991,19 @@ async fn run(ctx: SourceCtx) -> Result<()> {
             let can_sidecar = sidecar
                 .as_ref()
                 .is_some_and(|s| mode == "sidecar" || s.can_try());
-            let order = core::video_order(
-                major,
-                &mode,
-                cmio::supported() && !dev.wireless,
-                can_sidecar,
-            );
+            // On macOS, CoreMediaIO may be unavailable in headless SSH/launchd sessions or before
+            // Camera permission is granted; probe it first so Sidecar can act as a real fallback.
+            let cmio_ready = if cmio::supported() && !dev.wireless && can_sidecar && mode == "auto" {
+                let u = mirror.serial[4..].to_string();
+                let n = dev.model.clone();
+                let total = state.mirrors.ios.devices().len().max(1);
+                tokio::task::spawn_blocking(move || cmio::probe(&u, &n, total).is_ok())
+                    .await
+                    .unwrap_or(false)
+            } else {
+                cmio::supported() && !dev.wireless
+            };
+            let order = core::video_order(major, &mode, cmio_ready, can_sidecar);
             order.first() == Some(&core::VideoKind::Sidecar)
         }
         Err(_) => false,
