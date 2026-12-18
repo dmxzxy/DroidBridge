@@ -1924,6 +1924,7 @@ async fn ws_stream(State(st): State<Shared>, ident: Option<axum::Extension<acces
         audio: q.get("audio").is_some_and(|v| v == "1" || v == "true"),
         audio_codec: q.get("audio_codec").cloned().unwrap_or_else(|| "opus".into()),
         audio_dup: q.get("audio_dup").is_some_and(|v| v == "1" || v == "true"),
+        hevc: q.get("hevc").map(|v| v != "0" && v != "false").unwrap_or(true),
     };
     // 观看者身份（多人共享投屏）：id 与名称由前端提供，非法时后端生成 / 清洗
     let guest = scrcpy::Guest {

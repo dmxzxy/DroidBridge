@@ -411,8 +411,13 @@ impl Core {
     pub fn subscribe_reset(&self) -> watch::Receiver<()> {
         self.reset.subscribe()
     }
-    pub async fn stream(&self, m: &crate::mirror::Mirror, media: &mut Media) -> Result<()> {
-        media.pump(m, self.reset.subscribe()).await
+    pub async fn stream(
+        &self,
+        m: &crate::mirror::Mirror,
+        media: &mut Media,
+        transcode: Option<TranscodeOpts>,
+    ) -> Result<()> {
+        media.pump(m, self.reset.subscribe(), transcode).await
     }
     pub async fn image(&self) -> Result<Vec<u8>> {
         let mut capture = self.capture().await?;
@@ -788,6 +793,21 @@ fn units((x, y): Point) -> (u16, u16) {
     (norm(x), norm(y))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TranscodeOpts {
+    pub bit_rate: u32,
+    pub max_fps: u32,
+}
+
+async fn recv_encoded(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<super::transcode::EncodedFrame>>,
+) -> Option<super::transcode::EncodedFrame> {
+    match rx {
+        Some(ch) => ch.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(super) struct Media {
     display: dsp::DisplayServiceClient<Wire>,
     pub(super) video: UdpSocketHandle,
@@ -858,7 +878,22 @@ impl Media {
         &mut self,
         mirror: &crate::mirror::Mirror,
         mut reset: watch::Receiver<()>,
+        transcode: Option<TranscodeOpts>,
     ) -> Result<()> {
+        let (transcoder, mut transcode_rx) = match transcode {
+            Some(cfg) => {
+                tracing::info!(
+                    "iOS DisplayService: transcoding HEVC -> H.264 on demand ({} bps, {} fps)",
+                    cfg.bit_rate,
+                    cfg.max_fps
+                );
+                let (tx, rx) = super::transcode::Transcoder::start(cfg.bit_rate, cfg.max_fps);
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
+        let mut cur_codec = super::transcode::FALLBACK_AVC_CODEC.to_string();
+        let mut last_size = (0u32, 0u32);
         let mut frames = Frames::default();
         let mut rtcp = RtcpState::new();
         let mut source = None;
@@ -872,7 +907,28 @@ impl Media {
             tokio::select! {
                 event=reset.changed()=> {
                     if event.is_err(){break;}
-                    need_key=true;
+                    if let Some(tx) = &transcoder {
+                        tx.request_keyframe();
+                    } else {
+                        need_key=true;
+                    }
+                }
+                encoded=recv_encoded(&mut transcode_rx), if transcode_rx.is_some() => {
+                    let Some(f) = encoded else {
+                        return Err("iOS HEVC->H.264 transcoder stopped unexpectedly".into());
+                    };
+                    if f.codec != cur_codec {
+                        cur_codec = f.codec.clone();
+                        mirror.publish_meta(super::metadata(mirror, &cur_codec));
+                        let cfg = serde_json::json!({"codec": cur_codec, "transcoded": true});
+                        super::publish_pts(mirror, f.pts_us, 1, cfg.to_string().as_bytes());
+                    }
+                    let sz = (f.width, f.height);
+                    if sz != last_size && sz.0 > 0 && sz.1 > 0 {
+                        mirror.publish_session(sz.0, sz.1);
+                        last_size = sz;
+                    }
+                    super::publish_pts(mirror, f.pts_us, if f.key { 2 } else { 0 }, &f.data);
                 }
                 // Audio is required for negotiation. Drain it without retaining or forwarding it.
                 packet=self.audio.recv()=> {packet.map_err(err)?;}
@@ -918,7 +974,17 @@ impl Media {
                             .await
                             .map_err(err)?;
                         if key {need_key=false;}
-                        if !need_key {last_video=Instant::now();mirror.publish_video(frame,false,key); }
+                        if !need_key {
+                            last_video=Instant::now();
+                            if let Some(tx) = &transcoder {
+                                let pts_us = u64::from_be_bytes(frame[1..9].try_into().unwrap());
+                                if tx.push(frame.slice(9..), pts_us, key) {
+                                    need_key = true;
+                                }
+                            } else {
+                                mirror.publish_video(frame,false,key);
+                            }
+                        }
                     }
                 }
             }

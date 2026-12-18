@@ -2,6 +2,14 @@
 // 由 web/index.html 拆分而来；经典脚本，按 index.html 中的顺序加载，共享全局作用域。
 'use strict';
 
+// 探测当前浏览器是否原生支持 WebCodecs HEVC 解码（不支持时通知服务端按需转码 H.264）
+let HEVC_OK = null;
+const HEVC_PROBE = (window.VideoDecoder && typeof VideoDecoder.isConfigSupported === 'function')
+  ? VideoDecoder.isConfigSupported({ codec: 'hev1.1.6.L93.B0', optimizeForLatency: true })
+      .then(r => { HEVC_OK = !!(r && r.supported); return HEVC_OK; })
+      .catch(() => { HEVC_OK = false; return false; })
+  : Promise.resolve(HEVC_OK = false);
+
 function avcCodecString(data) {
   for (let i = 0; i + 4 < data.length; i++) {
     if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
@@ -588,6 +596,7 @@ class Viewer {
     }
     const p = new URLSearchParams({ serial: this.dev.serial, peer: this.host.id, lang: LANG, max_size: String(maxSize), bit_rate: String(bitRate), max_fps: String(maxFps), stay_awake: pref.get('awake', '1'),
       audio: this.audioOn ? '1' : '0', audio_codec: AUDIO_CODEC, audio_dup: pref.get('audiodup', '0'),
+      hevc: (window.VideoDecoder && HEVC_OK !== false) ? '1' : '0',
       vid: this.vid, who: viewerWho(), force: this.forceNext ? '1' : '0' });
     this.forceNext = false;   // 只用于这一次连接
     const tk = pref.get('token', ''); if (tk) p.set('token', tk);
@@ -598,6 +607,13 @@ class Viewer {
     this.closed = false; this.gotFrame = false; this.pendingConfig = null; this.needKey = true; this.lastError = '';
     this.showOverlay(t('正在连接…'), { spin: true });
     this.setDot('warn');
+    if (this.ios && HEVC_OK === null) {
+      HEVC_PROBE.then(() => { if (!this.closed && !this.ws) this.openSocket(); });
+      return;
+    }
+    this.openSocket();
+  }
+  openSocket() {
     const ws = this.ws = new WebSocket(this.wsUrl());
     ws.binaryType = 'arraybuffer';
     ws.onmessage = e => typeof e.data === 'string' ? this.onText(JSON.parse(e.data)) : this.onBinary(e.data);
@@ -969,9 +985,16 @@ class Viewer {
     this.send({ t: 'cmd', name: 'reset_video' });
   }
   iosError(e) {
+    const isHevc = /^(?:hev1|hvc1)\./i.test(this.iosConfig?.codec || '');
+    if (isHevc && !this.gotFrame && !this.hevcFallbackTried) {
+      HEVC_OK = false;
+      this.hevcFallbackTried = true;
+      this.showOverlay(t('正在切换 H.264 兼容模式…'), { spin: true });
+      this.reconnect(true);
+      return;
+    }
     this.iosDecodeFailed = true;
     this.setDot('warn');
-    const isHevc = /^(?:hev1|hvc1)\./i.test(this.iosConfig?.codec || '');
     const hint = isHevc && !this.gotFrame
       ? '\n' + t('Windows 请确认已安装微软商店的「HEVC 视频扩展」，或改用支持 HEVC 的浏览器。')
       : '';
@@ -985,11 +1008,17 @@ class Viewer {
       warn: false,
       title: t('iOS 硬件 HEVC 视频流'),
     };
-    if (/^avc1\./i.test(codec)) return {
-      label: 'USB H.264',
-      warn: false,
-      title: t('iOS USB 硬件 H.264 视频流'),
-    };
+    if (/^avc1\./i.test(codec)) return this.iosConfig?.transcoded
+      ? {
+        label: 'H.264',
+        warn: false,
+        title: t('iOS HEVC 已在服务端转为 H.264 兼容流'),
+      }
+      : {
+        label: 'USB H.264',
+        warn: false,
+        title: t('iOS USB 硬件 H.264 视频流'),
+      };
     if (codec === 'image') return {
       label: t('截图模式 (低帧率)'),
       warn: true,

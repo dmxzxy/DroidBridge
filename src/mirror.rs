@@ -63,6 +63,8 @@ pub struct StreamOpts {
     pub audio_codec: String,
     /// 同时在手机上播放（Android 13+）
     pub audio_dup: bool,
+    /// 浏览器是否支持 HEVC WebCodecs 解码（false 时 iOS DisplayService 自动转码为 H.264）
+    pub hevc: bool,
 }
 
 /// 加入共享会话的观看者（来自 `/ws/stream` 的查询参数）
@@ -335,6 +337,8 @@ struct Viewer {
     ident: Option<crate::access::Ident>,
     /// 是否要声音
     audio: bool,
+    /// 是否支持 HEVC 解码
+    hevc: bool,
     tx: Out,
     /// 队列满时的丢帧恢复状态
     lag: LagState,
@@ -1283,6 +1287,7 @@ impl Mirror {
                 name: guest.name.clone(),
                 ident: guest.ident.clone(),
                 audio: opts.audio,
+                hevc: opts.hevc,
                 tx,
                 lag: LagState::default(),
                 busy_sent: None,
@@ -1311,9 +1316,20 @@ impl Mirror {
                 st.opts.audio_codec = opts.audio_codec.clone();
                 st.opts.audio_dup = opts.audio_dup;
                 restart = true;
+            } else if !opts.hevc
+                && st.opts.hevc
+                && st.meta
+                    .as_ref()
+                    .and_then(|m| m.get("codec"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|c| c.starts_with("hev1.") || c.starts_with("hvc1."))
+            {
+                // 当前是 HEVC 流，但新加入的浏览器不支持 HEVC：切到服务端转码 H.264
+                restart = true;
             }
-            // 重启时的 audio 取所有观看者中是否有人要声音
+            // 重启时的 audio / hevc 取所有观看者的共同能力
             st.opts.audio = st.viewers.iter().any(|v| v.audio);
+            st.opts.hevc = st.viewers.iter().all(|v| v.hevc);
             (was_running, restart)
         };
 
@@ -1653,7 +1669,7 @@ mod tests {
     }
 
     fn opts() -> StreamOpts {
-        StreamOpts { max_size: 0, bit_rate: 0, max_fps: 0, stay_awake: false, audio: false, audio_codec: "opus".into(), audio_dup: false }
+        StreamOpts { max_size: 0, bit_rate: 0, max_fps: 0, stay_awake: false, audio: false, audio_codec: "opus".into(), audio_dup: false, hevc: true }
     }
 
     fn viewer(id: &str, name: &str, audio: bool) -> (Viewer, mpsc::Receiver<Message>) {
@@ -1664,6 +1680,7 @@ mod tests {
             name: name.into(),
             ident: None,
             audio,
+            hevc: true,
             tx,
             lag: LagState::default(),
             busy_sent: None,

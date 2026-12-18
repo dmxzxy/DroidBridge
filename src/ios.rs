@@ -13,6 +13,7 @@ pub(crate) mod files;
 mod input;
 pub(crate) mod logs;
 pub(crate) mod setup;
+mod transcode;
 pub(crate) mod wireless;
 use bytes::{BufMut, BytesMut};
 use futures_util::{StreamExt, stream};
@@ -435,8 +436,17 @@ fn publish(m: &Mirror, origin: Instant, flag: u8, data: &[u8]) {
     publish_pts(m, origin.elapsed().as_micros() as u64, flag, data);
 }
 
+fn should_transcode_hevc(opts: &crate::mirror::StreamOpts) -> bool {
+    !opts.hevc
+        || std::env::var("DROIDBRIDGE_IOS_HEVC_TRANSCODE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 enum VideoSource {
-    Display(Box<core::Media>),
+    Display {
+        media: Box<core::Media>,
+        transcode: bool,
+    },
     Cmio {
         stream: cmio::Stream,
         first: Option<cmio::Frame>,
@@ -447,14 +457,28 @@ enum VideoSource {
 impl VideoSource {
     fn codec(&self) -> &str {
         match self {
-            Self::Display(_) => "hev1.1.6.L93.B0",
+            Self::Display { transcode, .. } => {
+                if *transcode {
+                    transcode::FALLBACK_AVC_CODEC
+                } else {
+                    "hev1.1.6.L93.B0"
+                }
+            }
             Self::Cmio { codec, .. } => codec,
             Self::Images(_) => "image",
         }
     }
+    fn config_json(&self) -> Value {
+        match self {
+            Self::Display {
+                transcode: true, ..
+            } => json!({"codec": self.codec(), "transcoded": true}),
+            _ => json!({"codec": self.codec()}),
+        }
+    }
     async fn stop(self) {
         match self {
-            Self::Display(mut media) => media.stop().await,
+            Self::Display { mut media, .. } => media.stop().await,
             Self::Cmio { stream, .. } => stream.stop().await,
             Self::Images(_) => {}
         }
@@ -516,7 +540,12 @@ async fn open_video(
                     continue;
                 }
                 match link.core.display_media().await {
-                    Ok(media) => return Ok(VideoSource::Display(Box::new(media))),
+                    Ok(media) => {
+                        return Ok(VideoSource::Display {
+                            media: Box::new(media),
+                            transcode: should_transcode_hevc(opts),
+                        });
+                    }
                     Err(e) => {
                         tracing::warn!("iOS DisplayService unavailable: {e}");
                         last_err = e;
@@ -582,17 +611,25 @@ async fn pump_cmio(
     Ok(())
 }
 
-async fn video(m: &Mirror, link: &Bridge, source: &mut Option<VideoSource>, fps: u32) -> Result<()> {
+async fn video(
+    m: &Mirror,
+    link: &Bridge,
+    source: &mut Option<VideoSource>,
+    opts: &crate::mirror::StreamOpts,
+) -> Result<()> {
     let start = Instant::now();
-    let codec = source
+    let config = source
         .as_ref()
-        .map(|s| s.codec().to_string())
-        .unwrap_or_else(|| "image".into());
-    let config = json!({"codec": codec});
+        .map(|s| s.config_json())
+        .unwrap_or_else(|| json!({"codec": "image"}));
     publish(m, start, 1, config.to_string().as_bytes());
     match source.as_mut() {
-        Some(VideoSource::Display(media)) => {
-            let result = link.core.stream(m, media).await;
+        Some(VideoSource::Display { media, transcode }) => {
+            let tc = (*transcode).then_some(core::TranscodeOpts {
+                bit_rate: opts.bit_rate,
+                max_fps: opts.max_fps,
+            });
+            let result = link.core.stream(m, media, tc).await;
             if result.is_ok() || !link.core.services().capture {
                 return result;
             }
@@ -630,7 +667,8 @@ async fn video(m: &Mirror, link: &Bridge, source: &mut Option<VideoSource>, fps:
         unreachable!()
     };
     // One request in flight, shared by all viewers.
-    let mut tick = tokio::time::interval(Duration::from_millis(1000 / fps.clamp(1, 10) as u64));
+    let mut tick =
+        tokio::time::interval(Duration::from_millis(1000 / opts.max_fps.clamp(1, 10) as u64));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = (0, 0);
     loop {
@@ -821,7 +859,7 @@ async fn run(ctx: SourceCtx) -> Result<()> {
     };
     mirror.publish_meta(metadata(&mirror, source.codec()));
     let _ = ready.send(Ok(()));
-    let hid_gate = if matches!(source, VideoSource::Display(_)) {
+    let hid_gate = if matches!(source, VideoSource::Display { .. }) {
         None
     } else {
         input::ensure_hid_gate(&link.core, link.major).await
@@ -834,7 +872,7 @@ async fn run(ctx: SourceCtx) -> Result<()> {
         _=input::watch_clipboard(&link.core, &mirror)=>Ok(()),
         _=input::watch_orientation(&link.core)=>Ok(()),
         result=controls(&mirror,&link,ctl)=>result,
-        result=video(&mirror,&link,&mut source,opts.max_fps)=>result,
+        result=video(&mirror,&link,&mut source,&opts)=>result,
     };
     link.core.close_keyboard().await;
     if let Some(gate) = hid_gate {

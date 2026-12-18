@@ -90,6 +90,7 @@ const SOURCES: &[(&str, &[u8])] = &[
     src!("src/ios/input.rs"),
     src!("src/ios/logs.rs"),
     src!("src/ios/setup.rs"),
+    src!("src/ios/transcode.rs"),
     src!("src/ios/wireless.rs"),
     src!("src/harmony/mod.rs"),
     src!("src/harmony/grpc.rs"),

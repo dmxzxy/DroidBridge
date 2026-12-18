@@ -450,6 +450,7 @@ pub async fn probe(args: Vec<String>) -> Result<()> {
             audio: false,
             audio_codec: String::new(),
             audio_dup: false,
+            hevc: true,
         };
         let mut stream = cmio::Stream::start(&udid, name, total_ios, &opts).await?;
         let start = Instant::now();

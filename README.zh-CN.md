@@ -7,7 +7,7 @@
 ![DroidBridge](docs/screenshots/zh/1-desktop-dark.png)
 
 - **投屏与操作**：基于 [scrcpy](https://github.com/Genymobile/scrcpy) 的设备端硬件编码，低延迟；支持点击、多指触控、滚轮、键盘、剪贴板、截图、录屏
-- **[iOS USB 投屏（实验性）](docs/ios.zh-CN.md)** 面向 iOS / iPadOS 17.4 及以上设备。内置 Rust CoreDevice 后端，初始化向导可检测开发者模式、校验并挂载开发者镜像，按设备实际服务选择 HEVC 视频流或截图帧。在 Mac 上，iOS 18 至 26 设备可走最高 60 帧的 H.264 视频流；在 Windows 和 Linux 上，设备提供 HEVC 显示服务时走视频流，否则回退到低帧率截图帧。真机兼容性仍待验证。
+- **[iOS USB 投屏（实验性）](docs/ios.zh-CN.md)** 面向 iOS / iPadOS 17.4 及以上设备。内置 Rust CoreDevice 后端，初始化向导可检测开发者模式、校验并挂载开发者镜像，按设备实际服务选择 HEVC 视频流或截图帧。在 Mac 上，iOS 18 至 26 设备可走最高 60 帧的 H.264 视频流；在 Windows 和 Linux 上，设备提供 HEVC 显示服务时走视频流，否则回退到低帧率截图帧。浏览器无法解码 HEVC 时，由服务端把视频流转成 H.264，投屏照常可用。真机兼容性仍待验证。
 - **多电脑统一管理**：每台插着手机的电脑运行一个 DroidBridge；同一局域网内的电脑会被自动发现，点一下即可添加
 - **无线 adb**：扫码或配对码配对（Android 11+）、按 IP 连接，或把 USB 设备切换为无线
 - **断线自动重连**：重新插拔、手机重启或 Wi-Fi 断开后自动恢复投屏；同一台手机另有 USB / 无线连接时会自动切换过去

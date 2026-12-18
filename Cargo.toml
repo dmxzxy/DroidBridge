@@ -1,6 +1,6 @@
 [package]
 name = "droidbridge"
-version = "0.13.7"
+version = "0.13.8"
 edition = "2024"
 description = "Mirror and control Android devices attached to any computer on your LAN, from a desktop app or browser."
 repository = "https://github.com/dmxzxy/DroidBridge"
@@ -40,6 +40,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wry = { version = "0.57.1", optional = true }
 tray-icon = { version = "0.26", optional = true }
 mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
+openh264 = "0.9.10"
+rusty_h265 = "1.0.0"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 flate2 = "1"
 zip = { version = "7", default-features = false, features = ["deflate-flate2"] }
