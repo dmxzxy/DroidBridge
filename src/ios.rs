@@ -410,12 +410,16 @@ impl Source for IosSource {
                 code,
                 action: 0 | 1,
                 ..
-            } if matches!(*code, 3 | 24 | 25 | 26) || input::android_key_to_hid(*code).is_some() => {
+            } if matches!(*code, 3 | 4 | 24 | 25 | 26 | 187) || input::android_key_to_hid(*code).is_some() => {
                 Ok(())
             }
             Ctl::Clipboard { text, .. } | Ctl::Text { text } if text.len() <= 65536 => Ok(()),
             Ctl::GetClipboard => Ok(()),
-            Ctl::Cmd { name } if matches!(name.as_str(), "rotate" | "reset_video") => Ok(()),
+            Ctl::Cmd { name }
+                if matches!(name.as_str(), "rotate" | "reset_video" | "switch_display") =>
+            {
+                Ok(())
+            }
             _ => Err(tr!("iOS 暂不支持这项操作", "Unsupported iOS control")),
         }
     }
@@ -618,67 +622,122 @@ async fn video(
     opts: &crate::mirror::StreamOpts,
 ) -> Result<()> {
     let start = Instant::now();
-    let config = source
-        .as_ref()
-        .map(|s| s.config_json())
-        .unwrap_or_else(|| json!({"codec": "image"}));
-    publish(m, start, 1, config.to_string().as_bytes());
-    match source.as_mut() {
-        Some(VideoSource::Display { media, transcode }) => {
-            let tc = (*transcode).then_some(core::TranscodeOpts {
-                bit_rate: opts.bit_rate,
-                max_fps: opts.max_fps,
-            });
-            let result = link.core.stream(m, media, tc).await;
-            if result.is_ok() || !link.core.services().capture {
-                return result;
-            }
-            tracing::warn!("Display stream failed, switching to screenshots: {result:?}");
-            if let Some(old) = source.take() {
-                old.stop().await;
-            }
-            *source = Some(VideoSource::Images(Box::new(link.core.capture().await?)));
-            m.publish_meta(metadata(m, "image"));
-            publish(m, start, 1, br#"{"codec":"image"}"#);
-        }
-        Some(VideoSource::Cmio {
-            stream,
-            first,
-            codec,
-        }) => {
-            let first = first.take();
-            let init_codec = codec.clone();
-            let result = pump_cmio(m, link, stream, first, &init_codec).await;
-            if result.is_ok() || !link.core.services().capture {
-                return result;
-            }
-            tracing::warn!("CoreMediaIO stream failed, switching to screenshots: {result:?}");
-            if let Some(old) = source.take() {
-                old.stop().await;
-            }
-            *source = Some(VideoSource::Images(Box::new(link.core.capture().await?)));
-            m.publish_meta(metadata(m, "image"));
-            publish(m, start, 1, br#"{"codec":"image"}"#);
-        }
-        Some(VideoSource::Images(_)) => {}
-        None => return Err("iOS video source closed".into()),
-    }
-    let Some(VideoSource::Images(capture)) = source.as_mut() else {
-        unreachable!()
-    };
-    // One request in flight, shared by all viewers.
-    let mut tick =
-        tokio::time::interval(Duration::from_millis(1000 / opts.max_fps.clamp(1, 10) as u64));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last = (0, 0);
+    let mut last_auto_switch = Instant::now() - Duration::from_secs(30);
     loop {
-        tick.tick().await;
-        let (image, size) = capture.next(&link.core).await?;
-        if size != last {
-            m.publish_session(size.0, size.1);
-            last = size;
+        let config = source
+            .as_ref()
+            .map(|s| s.config_json())
+            .unwrap_or_else(|| json!({"codec": "image"}));
+        publish(m, start, 1, config.to_string().as_bytes());
+        match source.as_mut() {
+            Some(VideoSource::Display { media, transcode }) => {
+                let tc = (*transcode).then_some(core::TranscodeOpts {
+                    bit_rate: opts.bit_rate,
+                    max_fps: opts.max_fps,
+                });
+                let result = link.core.stream(m, media, tc).await;
+                let auto_switch = result.as_ref().is_err_and(|e| e == "display_inactive")
+                    && last_auto_switch.elapsed() >= Duration::from_secs(8);
+                if auto_switch {
+                    last_auto_switch = Instant::now();
+                    let id = link.core.switch_display();
+                    *link.core.touch.lock().await = None;
+                    *link.core.buttons.lock().await = None;
+                    tracing::info!("Auto-switched iOS display to Display {id}");
+                }
+                if auto_switch || result.as_ref().is_err_and(|e| e == "display_switched") {
+                    if let Some(old) = source.take() {
+                        old.stop().await;
+                    }
+                    match link.core.display_media().await {
+                        Ok(next_media) => {
+                            let next = VideoSource::Display {
+                                media: Box::new(next_media),
+                                transcode: should_transcode_hevc(opts),
+                            };
+                            m.publish_meta(metadata(m, next.codec()));
+                            *source = Some(next);
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!("Display switch failed: {e}");
+                            if auto_switch {
+                                link.core.switch_display();
+                            }
+                        }
+                    }
+                }
+                if result.is_ok() || !link.core.services().capture {
+                    return result;
+                }
+                tracing::warn!("Display stream failed, switching to screenshots: {result:?}");
+                if let Some(old) = source.take() {
+                    old.stop().await;
+                }
+                *source = Some(VideoSource::Images(Box::new(link.core.capture().await?)));
+                m.publish_meta(metadata(m, "image"));
+                publish(m, start, 1, br#"{"codec":"image"}"#);
+            }
+            Some(VideoSource::Cmio {
+                stream,
+                first,
+                codec,
+            }) => {
+                let first = first.take();
+                let init_codec = codec.clone();
+                let result = pump_cmio(m, link, stream, first, &init_codec).await;
+                if result.is_ok() || !link.core.services().capture {
+                    return result;
+                }
+                tracing::warn!("CoreMediaIO stream failed, switching to screenshots: {result:?}");
+                if let Some(old) = source.take() {
+                    old.stop().await;
+                }
+                *source = Some(VideoSource::Images(Box::new(link.core.capture().await?)));
+                m.publish_meta(metadata(m, "image"));
+                publish(m, start, 1, br#"{"codec":"image"}"#);
+            }
+            Some(VideoSource::Images(_)) => {}
+            None => return Err("iOS video source closed".into()),
         }
-        publish(m, start, 2, &image);
+        let Some(VideoSource::Images(capture)) = source.as_mut() else {
+            unreachable!()
+        };
+        // One request in flight, shared by all viewers.
+        let mut tick =
+            tokio::time::interval(Duration::from_millis(1000 / opts.max_fps.clamp(1, 10) as u64));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last = (0, 0);
+        let mut last_upgrade = Instant::now();
+        let can_display = link.core.services().display;
+        loop {
+            tick.tick().await;
+            let (image, size) = capture.next(&link.core).await?;
+            if size != last {
+                m.publish_session(size.0, size.1);
+                last = size;
+            }
+            publish(m, start, 2, &image);
+            // 降级到截图模式后，每 10 秒尝试自动恢复 60fps DisplayService 视频流
+            if can_display && last_upgrade.elapsed() >= Duration::from_secs(10) {
+                last_upgrade = Instant::now();
+                match link.core.display_media().await {
+                    Ok(media) => {
+                        tracing::info!("DisplayService recovered, switching back from screenshots to high-FPS stream");
+                        let next = VideoSource::Display {
+                            media: Box::new(media),
+                            transcode: should_transcode_hevc(opts),
+                        };
+                        m.publish_meta(metadata(m, next.codec()));
+                        *source = Some(next);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!("DisplayService retry failed, staying in screenshots: {e}");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -726,6 +785,18 @@ async fn controls(
             Cmd::Ctl(Ctl::Scroll { x, y, w, h, hs, vs }) => {
                 input::scroll(&link.core, x, y, w, h, hs, vs).await
             }
+            Cmd::Ctl(Ctl::Cmd { name }) if name == "switch_display" => {
+                let id = link.core.switch_display();
+                *link.core.touch.lock().await = None;
+                *link.core.buttons.lock().await = None;
+                let label = if id == 1 {
+                    tr!("已切换至外屏 (Display 1)", "Switched to outer display (Display 1)")
+                } else {
+                    tr!("已切换至内屏 (Display 2)", "Switched to inner display (Display 2)")
+                };
+                m.broadcast(&mirror::text(json!({ "type": "notice", "msg": label })));
+                Ok(())
+            }
             Cmd::Ctl(Ctl::Cmd { name }) if name == "rotate" => {
                 match input::rotate(&link.core, true).await {
                     Ok((_, locked)) => {
@@ -756,7 +827,15 @@ async fn controls(
                 h,
                 ..
             }) => {
-                let mut orient = link.core.orientation();
+                let disp = link.core.display_id();
+                if disp != 1 {
+                    let nx = (x as f64 / w.max(1) as f64).clamp(0.0, 1.0);
+                    let ny = (y as f64 / h.max(1) as f64).clamp(0.0, 1.0);
+                    link.core
+                        .touch_display(action, nx, ny, disp as u64)
+                        .await
+                } else {
+                    let mut orient = link.core.orientation();
                 let frame_landscape = w > h;
                 let orient_landscape = matches!(
                     orient,
@@ -768,11 +847,12 @@ async fn controls(
                         orient = fresh;
                     }
                 }
-                let p = core::display_to_physical(x, y, w, h, orient);
-                match fingers.update(id, action, p) {
-                    Ok(report) if !report.is_empty() => link.core.contacts(&report).await,
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(e),
+                    let p = core::display_to_physical(x, y, w, h, orient);
+                    match fingers.update(id, action, p) {
+                        Ok(report) if !report.is_empty() => link.core.contacts(&report).await,
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e),
+                    }
                 }
             }
             _ => Ok(()),
@@ -870,7 +950,8 @@ async fn run(ctx: SourceCtx) -> Result<()> {
         _=mirror::agent_events(mirror.clone(), state)=>Ok(()),
         _=mirror::idle_ticker(mirror.clone())=>Ok(()),
         _=input::watch_clipboard(&link.core, &mirror)=>Ok(()),
-        _=input::watch_orientation(&link.core)=>Ok(()),
+        _=input::watch_orientation(&link.core, &mirror)=>Ok(()),
+        _=input::watch_fold_display(&link.core, &mirror)=>Ok(()),
         result=controls(&mirror,&link,ctl)=>result,
         result=video(&mirror,&link,&mut source,&opts)=>result,
     };
