@@ -19,11 +19,60 @@ use openh264::{
 };
 use rusty_h265::Decoder as HevcDecoder;
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{SyncSender, TrySendError, sync_channel},
 };
 use tokio::sync::mpsc as async_mpsc;
+
+struct LatestFrameSlot {
+    state: Mutex<(Option<DecodedFrame>, bool)>,
+    cv: Condvar,
+}
+
+impl LatestFrameSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((None, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Store the latest decoded frame without blocking the decoder.
+    /// If the encoder is busy and an unencoded frame is waiting, overwrite it
+    /// (preserving `key = true` if either frame requested an IDR).
+    fn publish(&self, mut frame: DecodedFrame) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if guard.1 {
+            return false;
+        }
+        if let Some(prev) = guard.0.take() {
+            frame.key |= prev.key;
+        }
+        guard.0 = Some(frame);
+        self.cv.notify_one();
+        true
+    }
+
+    fn take(&self) -> Option<DecodedFrame> {
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            if let Some(frame) = guard.0.take() {
+                return Some(frame);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+}
 
 pub(super) const FALLBACK_AVC_CODEC: &str = "avc1.42c02a";
 
@@ -72,8 +121,9 @@ impl Transcoder {
             max_fps.clamp(15, 60)
         };
 
-        let (in_tx, in_rx) = sync_channel::<HevcJob>(4);
-        let (mid_tx, mid_rx) = sync_channel::<DecodedFrame>(2);
+        let (in_tx, in_rx) = sync_channel::<HevcJob>(16);
+        let mid_slot = Arc::new(LatestFrameSlot::new());
+        let mid_slot_enc = mid_slot.clone();
         let (out_tx, out_rx) = async_mpsc::channel::<EncodedFrame>(8);
 
         let force_key = Arc::new(AtomicBool::new(true));
@@ -81,13 +131,19 @@ impl Transcoder {
         let dropped_dec = dropped_delta.clone();
         let force_key_enc = force_key.clone();
 
+        #[cfg(has_libde265)]
         let _ = std::thread::Builder::new()
             .name("ios-hevc-dec".into())
-            .spawn(move || decode_loop(in_rx, mid_tx, dropped_dec));
+            .spawn(move || de265_decode_loop(in_rx, mid_slot, dropped_dec));
+
+        #[cfg(not(has_libde265))]
+        let _ = std::thread::Builder::new()
+            .name("ios-hevc-dec".into())
+            .spawn(move || decode_loop(in_rx, mid_slot, dropped_dec));
 
         let _ = std::thread::Builder::new()
             .name("ios-h264-enc".into())
-            .spawn(move || encode_loop(mid_rx, out_tx, force_key_enc, bit_rate, max_fps));
+            .spawn(move || encode_loop(mid_slot_enc, out_tx, force_key_enc, bit_rate, max_fps));
 
         (
             Self {
@@ -137,9 +193,347 @@ impl Drop for Transcoder {
     }
 }
 
+#[cfg(has_libde265)]
+mod de265_ffi {
+    use std::ffi::{c_int, c_void};
+
+    #[repr(C)]
+    pub struct De265DecoderContext {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct De265Image {
+        _private: [u8; 0],
+    }
+
+    pub const DE265_OK: c_int = 0;
+    pub const DE265_ERROR_IMAGE_BUFFER_FULL: c_int = 9;
+    pub const DE265_ERROR_WAITING_FOR_INPUT_DATA: c_int = 13;
+
+    unsafe extern "C" {
+        pub fn de265_new_decoder() -> *mut De265DecoderContext;
+        pub fn de265_free_decoder(ctx: *mut De265DecoderContext) -> c_int;
+        pub fn de265_start_worker_threads(ctx: *mut De265DecoderContext, number_of_threads: c_int) -> c_int;
+        pub fn de265_push_data(
+            ctx: *mut De265DecoderContext,
+            data: *const c_void,
+            length: c_int,
+            pts: i64,
+            user_data: *mut c_void,
+        ) -> c_int;
+        pub fn de265_push_end_of_frame(ctx: *mut De265DecoderContext);
+        pub fn de265_flush_data(ctx: *mut De265DecoderContext) -> c_int;
+        pub fn de265_decode(ctx: *mut De265DecoderContext, more: *mut c_int) -> c_int;
+        pub fn de265_get_next_picture(ctx: *mut De265DecoderContext) -> *const De265Image;
+        pub fn de265_get_image_width(img: *const De265Image, channel: c_int) -> c_int;
+        pub fn de265_get_image_height(img: *const De265Image, channel: c_int) -> c_int;
+        pub fn de265_get_image_plane(
+            img: *const De265Image,
+            channel: c_int,
+            out_stride: *mut c_int,
+        ) -> *const u8;
+        pub fn de265_get_bits_per_pixel(img: *const De265Image, channel: c_int) -> c_int;
+        pub fn de265_get_image_PTS(img: *const De265Image) -> i64;
+    }
+}
+
+#[cfg(has_libde265)]
+fn compute_target_size(src_w: usize, src_h: usize, max_dim: usize) -> (usize, usize) {
+    let mut w = src_w;
+    let mut h = src_h;
+    if max_dim > 0 {
+        let longest = w.max(h);
+        if longest > max_dim {
+            if w >= h {
+                w = max_dim;
+                h = (src_h * max_dim + src_w / 2) / src_w;
+            } else {
+                h = max_dim;
+                w = (src_w * max_dim + src_h / 2) / src_h;
+            }
+        }
+    }
+    w = (w & !1).max(2);
+    h = (h & !1).max(2);
+    (w, h)
+}
+
+#[cfg(has_libde265)]
+fn scale_plane_bilinear(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    bpp: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    let shift = bpp.saturating_sub(8);
+    let read_px = |x: usize, y: usize| -> u32 {
+        if bpp <= 8 {
+            src[y * src_stride + x] as u32
+        } else {
+            let off = y * src_stride + x * 2;
+            (u16::from_le_bytes([src[off], src[off + 1]]) >> shift) as u32
+        }
+    };
+
+    if src_w == dst_w && src_h == dst_h {
+        if bpp <= 8 {
+            for y in 0..dst_h {
+                let s_off = y * src_stride;
+                let d_off = y * dst_w;
+                dst[d_off..d_off + dst_w].copy_from_slice(&src[s_off..s_off + dst_w]);
+            }
+        } else {
+            for y in 0..dst_h {
+                let d_off = y * dst_w;
+                for x in 0..dst_w {
+                    dst[d_off + x] = read_px(x, y) as u8;
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast fixed-point (16.16) bilinear scaling in pure Rust
+    let x_step = (((src_w.saturating_sub(1)) as u64) << 16) / (dst_w.saturating_sub(1).max(1) as u64);
+    let y_step = (((src_h.saturating_sub(1)) as u64) << 16) / (dst_h.saturating_sub(1).max(1) as u64);
+    let max_x = src_w - 1;
+    let max_y = src_h - 1;
+
+    for dy in 0..dst_h {
+        let sy_fp = (dy as u64) * y_step;
+        let sy0 = (sy_fp >> 16) as usize;
+        let sy1 = (sy0 + 1).min(max_y);
+        let fy = ((sy_fp & 0xFFFF) >> 8) as u32;
+        let iy = 256 - fy;
+        let d_row = dy * dst_w;
+
+        for dx in 0..dst_w {
+            let sx_fp = (dx as u64) * x_step;
+            let sx0 = (sx_fp >> 16) as usize;
+            let sx1 = (sx0 + 1).min(max_x);
+            let fx = ((sx_fp & 0xFFFF) >> 8) as u32;
+            let ix = 256 - fx;
+
+            let p00 = read_px(sx0, sy0);
+            let p10 = read_px(sx1, sy0);
+            let p01 = read_px(sx0, sy1);
+            let p11 = read_px(sx1, sy1);
+
+            let top = p00 * ix + p10 * fx;
+            let bot = p01 * ix + p11 * fx;
+            dst[d_row + dx] = ((top * iy + bot * fy + 32768) >> 16) as u8;
+        }
+    }
+}
+
+#[cfg(has_libde265)]
+fn scale_plane_simd_or_bilinear(
+    resizer: &mut fast_image_resize::Resizer,
+    scratch: &mut Vec<u8>,
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    bpp: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    if bpp <= 8 && (src_w != dst_w || src_h != dst_h) {
+        use fast_image_resize::{
+            FilterType, PixelType, ResizeAlg, ResizeOptions,
+            images::{Image, ImageRef},
+        };
+        let compact: &[u8] = if src_stride == src_w {
+            &src[..src_w * src_h]
+        } else {
+            scratch.clear();
+            scratch.reserve(src_w * src_h);
+            for y in 0..src_h {
+                let s_off = y * src_stride;
+                scratch.extend_from_slice(&src[s_off..s_off + src_w]);
+            }
+            scratch.as_slice()
+        };
+        if let (Ok(src_img), Ok(mut dst_img)) = (
+            ImageRef::new(src_w as u32, src_h as u32, compact, PixelType::U8),
+            Image::from_slice_u8(dst_w as u32, dst_h as u32, dst, PixelType::U8),
+        ) {
+            let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+            if resizer.resize(&src_img, &mut dst_img, &opts).is_ok() {
+                return;
+            }
+        }
+    }
+    scale_plane_bilinear(src, src_w, src_h, src_stride, bpp, dst, dst_w, dst_h);
+}
+
+#[cfg(has_libde265)]
+unsafe fn de265_image_to_i420(
+    img: *const de265_ffi::De265Image,
+    max_dim: usize,
+    resizer: &mut fast_image_resize::Resizer,
+    scratch: &mut Vec<u8>,
+) -> Option<(usize, usize, Vec<u8>)> {
+    let y_w = unsafe { de265_ffi::de265_get_image_width(img, 0) } as usize;
+    let y_h = unsafe { de265_ffi::de265_get_image_height(img, 0) } as usize;
+    let u_w = unsafe { de265_ffi::de265_get_image_width(img, 1) } as usize;
+    let u_h = unsafe { de265_ffi::de265_get_image_height(img, 1) } as usize;
+    let v_w = unsafe { de265_ffi::de265_get_image_width(img, 2) } as usize;
+    let v_h = unsafe { de265_ffi::de265_get_image_height(img, 2) } as usize;
+    if y_w < 2 || y_h < 2 || u_w == 0 || u_h == 0 || v_w == 0 || v_h == 0 {
+        return None;
+    }
+
+    let mut y_stride = 0;
+    let mut u_stride = 0;
+    let mut v_stride = 0;
+    let y_ptr = unsafe { de265_ffi::de265_get_image_plane(img, 0, &mut y_stride) };
+    let u_ptr = unsafe { de265_ffi::de265_get_image_plane(img, 1, &mut u_stride) };
+    let v_ptr = unsafe { de265_ffi::de265_get_image_plane(img, 2, &mut v_stride) };
+    if y_ptr.is_null() || u_ptr.is_null() || v_ptr.is_null() || y_stride <= 0 || u_stride <= 0 || v_stride <= 0 {
+        return None;
+    }
+
+    let y_bpp = unsafe { de265_ffi::de265_get_bits_per_pixel(img, 0) }.max(8) as usize;
+    let u_bpp = unsafe { de265_ffi::de265_get_bits_per_pixel(img, 1) }.max(8) as usize;
+    let v_bpp = unsafe { de265_ffi::de265_get_bits_per_pixel(img, 2) }.max(8) as usize;
+
+    let y_src = unsafe { std::slice::from_raw_parts(y_ptr, (y_stride as usize) * y_h) };
+    let u_src = unsafe { std::slice::from_raw_parts(u_ptr, (u_stride as usize) * u_h) };
+    let v_src = unsafe { std::slice::from_raw_parts(v_ptr, (v_stride as usize) * v_h) };
+
+    let (dst_w, dst_h) = compute_target_size(y_w, y_h, max_dim);
+    let y_size = dst_w * dst_h;
+    let uv_w = dst_w / 2;
+    let uv_h = dst_h / 2;
+    let uv_size = uv_w * uv_h;
+
+    let mut out = vec![0u8; y_size + uv_size * 2];
+    let (y_dst, uv_dst) = out.split_at_mut(y_size);
+    let (u_dst, v_dst) = uv_dst.split_at_mut(uv_size);
+
+    scale_plane_simd_or_bilinear(resizer, scratch, y_src, y_w, y_h, y_stride as usize, y_bpp, y_dst, dst_w, dst_h);
+    scale_plane_simd_or_bilinear(resizer, scratch, u_src, u_w, u_h, u_stride as usize, u_bpp, u_dst, uv_w, uv_h);
+    scale_plane_simd_or_bilinear(resizer, scratch, v_src, v_w, v_h, v_stride as usize, v_bpp, v_dst, uv_w, uv_h);
+
+    Some((dst_w, dst_h, out))
+}
+
+#[cfg(has_libde265)]
+fn de265_decode_loop(
+    in_rx: std::sync::mpsc::Receiver<HevcJob>,
+    mid_slot: Arc<LatestFrameSlot>,
+    dropped_delta: Arc<AtomicBool>,
+) {
+    let ctx = unsafe { de265_ffi::de265_new_decoder() };
+    if ctx.is_null() {
+        tracing::warn!("iOS libde265 HEVC decoder init failed");
+        mid_slot.close();
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4) as std::ffi::c_int;
+    unsafe {
+        de265_ffi::de265_start_worker_threads(ctx, threads);
+    }
+
+    let mut resizer = fast_image_resize::Resizer::new();
+    let mut scratch = Vec::new();
+
+    let mut drain = |ctx: *mut de265_ffi::De265DecoderContext, fallback_pts: u64, hint_key: bool| -> bool {
+        let mut more: std::ffi::c_int = 1;
+        while more != 0 {
+            let err = unsafe { de265_ffi::de265_decode(ctx, &mut more) };
+            while let Some(img) = unsafe { de265_ffi::de265_get_next_picture(ctx).as_ref() } {
+                let raw_pts = unsafe { de265_ffi::de265_get_image_PTS(img) };
+                let pts_us = if raw_pts > 0 { raw_pts as u64 } else { fallback_pts };
+                if let Some((width, height, yuv)) =
+                    unsafe { de265_image_to_i420(img, 1280, &mut resizer, &mut scratch) }
+                {
+                    let msg = DecodedFrame {
+                        yuv,
+                        width,
+                        height,
+                        pts_us,
+                        key: hint_key,
+                    };
+                    if !mid_slot.publish(msg) {
+                        return false;
+                    }
+                }
+            }
+            if err != de265_ffi::DE265_OK
+                && err != de265_ffi::DE265_ERROR_WAITING_FOR_INPUT_DATA
+                && err != de265_ffi::DE265_ERROR_IMAGE_BUFFER_FULL
+            {
+                break;
+            }
+            if err == de265_ffi::DE265_ERROR_WAITING_FOR_INPUT_DATA {
+                break;
+            }
+        }
+        true
+    };
+
+    let mut need_key = true;
+    let mut last_pts = 0u64;
+
+    while let Ok(job) = in_rx.recv() {
+        if dropped_delta.swap(false, Ordering::AcqRel) && !job.key {
+            need_key = true;
+        }
+        if need_key {
+            if !job.key {
+                continue;
+            }
+            need_key = false;
+        }
+        last_pts = job.pts_us;
+        let err = unsafe {
+            de265_ffi::de265_push_data(
+                ctx,
+                job.data.as_ptr().cast(),
+                job.data.len() as std::ffi::c_int,
+                job.pts_us as i64,
+                std::ptr::null_mut(),
+            )
+        };
+        if err != de265_ffi::DE265_OK {
+            tracing::debug!("iOS libde265 push error: {err}");
+            if !job.key {
+                need_key = true;
+            }
+            continue;
+        }
+        unsafe {
+            de265_ffi::de265_push_end_of_frame(ctx);
+        }
+        if !drain(ctx, job.pts_us, job.key) {
+            break;
+        }
+    }
+
+    unsafe {
+        de265_ffi::de265_flush_data(ctx);
+    }
+    let _ = drain(ctx, last_pts, false);
+    mid_slot.close();
+    unsafe {
+        de265_ffi::de265_free_decoder(ctx);
+    }
+}
+
+#[cfg(not(has_libde265))]
 fn decode_loop(
     in_rx: std::sync::mpsc::Receiver<HevcJob>,
-    mid_tx: SyncSender<DecodedFrame>,
+    mid_slot: Arc<LatestFrameSlot>,
     dropped_delta: Arc<AtomicBool>,
 ) {
     let mut dec = HevcDecoder::new();
@@ -162,7 +556,7 @@ fn decode_loop(
                 pts_us,
                 key: hint_key,
             };
-            if mid_tx.send(decoded).is_err() {
+            if !mid_slot.publish(decoded) {
                 return false;
             }
         }
@@ -188,16 +582,18 @@ fn decode_loop(
             continue;
         }
         if !emit_ready(&mut dec, job.pts_us, job.key) {
+            mid_slot.close();
             return;
         }
     }
 
     dec.flush();
     let _ = emit_ready(&mut dec, last_pts, false);
+    mid_slot.close();
 }
 
 fn encode_loop(
-    mid_rx: std::sync::mpsc::Receiver<DecodedFrame>,
+    mid_slot: Arc<LatestFrameSlot>,
     out_tx: async_mpsc::Sender<EncodedFrame>,
     force_key: Arc<AtomicBool>,
     bit_rate: u32,
@@ -206,7 +602,7 @@ fn encode_loop(
     let mut encoder: Option<(usize, usize, H264Encoder)> = None;
     let mut cur_codec = FALLBACK_AVC_CODEC.to_string();
 
-    while let Ok(frame) = mid_rx.recv() {
+    while let Some(frame) = mid_slot.take() {
         if frame.width < 2 || frame.height < 2 || frame.width % 2 != 0 || frame.height % 2 != 0 {
             continue;
         }

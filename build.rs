@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/ios/cmio.m");
+    println!("cargo:rustc-check-cfg=cfg(has_libde265)");
     println!("cargo:rerun-if-changed=web/index.html");
     println!("cargo:rerun-if-changed=web/app.css");
     for entry in std::fs::read_dir("web/js").into_iter().flatten().flatten() {
@@ -24,6 +25,62 @@ fn main() {
         if let Err(e) = res.compile() {
             // 缺少资源编译器时不阻断构建，只是没有图标
             println!("cargo:warning=failed to embed Windows icon: {e}");
+        }
+        let de265_dir = std::path::Path::new("third_party/libde265");
+        if de265_dir.join("libde265/de265.h").is_file() {
+            let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+            let gen_inc = out_dir.join("de265_inc");
+            let gen_sub = gen_inc.join("libde265");
+            std::fs::create_dir_all(&gen_sub).expect("create de265_inc");
+            std::fs::write(
+                gen_sub.join("de265-version.h"),
+                "#ifndef LIBDE265_VERSION_H\n#define LIBDE265_VERSION_H\n#define LIBDE265_NUMERIC_VERSION 0x01001000\n#define LIBDE265_VERSION \"1.0.16\"\n#endif\n",
+            )
+            .expect("write de265-version.h");
+            std::fs::write(
+                gen_inc.join("config.h"),
+                "#define HAVE_STDINT_H 1\n#define HAVE_STDBOOL_H 1\n#define HAVE_SSE4_1 1\n",
+            )
+            .expect("write config.h");
+
+            // Compile win32cond.c as C
+            cc::Build::new()
+                .file(de265_dir.join("extra/win32cond.c"))
+                .include(de265_dir)
+                .include(&gen_inc)
+                .define("LIBDE265_STATIC_BUILD", None)
+                .warnings(false)
+                .compile("de265_win32cond");
+
+            let mut cxx = cc::Build::new();
+            cxx.cpp(true)
+                .include(de265_dir)
+                .include(de265_dir.join("libde265"))
+                .include(&gen_inc)
+                .include(&gen_sub)
+                .define("LIBDE265_STATIC_BUILD", None)
+                .define("HAVE_CONFIG_H", None)
+                .define("HAVE_SSE4_1", "1")
+                .define("_CRT_SECURE_NO_WARNINGS", None)
+                .warnings(false);
+
+            let sources = [
+                "alloc_pool.cc", "bitstream.cc", "cabac.cc", "contextmodel.cc",
+                "de265.cc", "deblock.cc", "decctx.cc", "dpb.cc",
+                "fallback-dct.cc", "fallback-deblk.cc", "fallback-intrapred.cc",
+                "fallback-motion.cc", "fallback.cc", "image-io.cc", "image.cc",
+                "intrapred.cc", "md5.cc", "motion.cc", "nal-parser.cc", "nal.cc",
+                "pps.cc", "quality.cc", "refpic.cc", "sao.cc", "scan.cc", "sei.cc",
+                "slice.cc", "sps.cc", "threads.cc", "transform.cc", "util.cc",
+                "visualize.cc", "vps.cc", "vui.cc",
+                "x86/sse.cc", "x86/sse-motion.cc", "x86/sse-dct.cc",
+                "x86/sse-intrapred.cc", "x86/sse-deblk.cc",
+            ];
+            for src in sources {
+                cxx.file(de265_dir.join("libde265").join(src));
+            }
+            cxx.compile("de265");
+            println!("cargo:rustc-cfg=has_libde265");
         }
     }
     #[cfg(target_os = "macos")]

@@ -222,6 +222,8 @@ class Viewer {
     this.dropTxt = h('span', { class: 'drop-txt' }, this.dropHint());
     const rotate = ib('rotate', t('旋转屏幕'), () => this.send({ t: 'cmd', name: 'rotate' }));
     rotate.hidden = this.harmony;
+    const switchDisp = ib('phone', t('切换内外屏'), () => this.send({ t: 'cmd', name: 'switch_display' }));
+    switchDisp.hidden = !(this.ios && this.dev.device === 'coredevice');
     this.dropIco = h('span', { class: 'drop-ico', html: svg('check') });
     this.dropEl = h('div', { class: 'drop' }, h('span', { class: 'spin' }), this.dropIco, this.dropTxt);
     this.dropEl.addEventListener('click', () => { if (this.dropEl.classList.contains('bad')) this.dropShow(''); });
@@ -237,7 +239,7 @@ class Viewer {
         // 工具列分四组：电源 / 音量 / 声音 / 旋转 · 截图 / 录屏 / 输入文字 · 面板四个 · 控制中心（低频操作都收在它里面）
         this.vtoolsEl = h('div', { class: 'vtools vol-keys' },
           ib('power', t('电源键'), key(AKEY.POWER)), this.volKeys, this.volSlider,
-          this.audioBtn, rotate,
+          this.audioBtn, rotate, switchDisp,
           h('div', { class: 'sep' }),
           ib('camera', t('截取屏幕'), () => this.screenshot()), this.recBtn, this.kbBtn,
           h('div', { class: 'sep' }),
@@ -249,7 +251,6 @@ class Viewer {
     this.bindInput(pill);
     this.bindDrop();
     if (this.ios) {
-      this.nav.replaceChildren(this.nav.children[1]);
       for (const item of [this.perfBtn, this.plugBtn, this.plugPins,
         this.qualityBtn, this.audioBtn, this.volSlider]) item.remove();
       if (this.dev.device !== 'coredevice') {
@@ -872,7 +873,10 @@ class Viewer {
     }
     // 画面按可用空间放大，不受视频分辨率限制（竖屏显示器上也能顶满）
     cw = Math.floor(Math.min(cw, avail - chromeW));
-    this.canvas.style.width = cw + 'px';
+    const ch = Math.min(maxH, Math.round(cw * this.vh / this.vw));
+    cw = Math.min(cw, Math.round(ch * this.vw / this.vh));
+    this.canvas.style.width = '100%';
+    this.canvas.style.height = 'auto';
     this.canvas.style.maxHeight = maxH + 'px';
 
     if (!this.hasOpenDock()) {
@@ -904,7 +908,11 @@ class Viewer {
       // 画面全黑时查到的设备显示状态
       case 'secure': this.onSecure(m); break;
       // 服务端发来的简短提示，例如控制通道还在启动时点了画面
-      case 'notice': toast(m.msg); break;
+      case 'notice':
+        if (this.ios && typeof m.msg === 'string' && (m.msg.includes('Display 1') || m.msg.includes('Display 2'))) {
+          this.manualTurn = 0;
+        }
+        toast(m.msg); break;
       case 'meta': this.setDevNav(m.nav_buttons === true); if (m.device_name && !(typeof devAliasOf === 'function' && devAliasOf(this.dev))) this.nameEl.textContent = m.device_name; this.showOverlay(t('等待画面…'), { spin: true }); break;
       case 'session': {
         if (this.ios && this.rawW && this.rawH && (m.width > m.height) !== (this.rawW > this.rawH)) {
@@ -928,6 +936,11 @@ class Viewer {
       case 'log': if (this.ios && /HID|DDI|剪贴板|Pasteboard|keyboard/i.test(m.msg) && Date.now() - (this.iosWarnAt || 0) > 5000) { this.iosWarnAt = Date.now(); toast(m.msg); } console.log('[' + this.dev.serial + ']', m.msg); break;
       case 'rotation':
         this.streamRotation = ((Number(m.rotation) || 0) % 360 + 360) % 360;
+        if (this.rawW && this.rawH) {
+          const turn = ((this.streamRotation || 0) + (this.manualTurn || 0)) % 360;
+          const w = turn % 180 ? this.rawH : this.rawW, ht = turn % 180 ? this.rawW : this.rawH;
+          this.vw = w; this.vh = ht; this.fit();
+        }
         break;
       case 'agent': this.onAgent(m); break;
       case 'clipboard': {
@@ -1150,7 +1163,8 @@ class Viewer {
     } finally { if (turn) this.ctx.restore(); f.close(); }
     if (this.pov) pluginOverlayPaint(this);
     this.frames++;
-    if (!this.gotFrame) { this.gotFrame = true; this.fails = 0; this.overlay.classList.add('hide'); this.setDot('ok'); this.readVol(); }
+    if (!this.overlay.classList.contains('hide')) this.overlay.classList.add('hide');
+    if (!this.gotFrame) { this.gotFrame = true; this.fails = 0; this.setDot('ok'); this.readVol(); }
     if (!this.ios) this.scheduleBlackCheck();
   }
 

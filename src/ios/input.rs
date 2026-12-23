@@ -128,6 +128,27 @@ pub(super) fn ascii_to_hid(ch: char) -> Option<(bool, u16)> {
 
 /// Send an Android keycode with optional modifiers over Indigo hardware buttons or Universal HID keyboard.
 pub(super) async fn send_key(core: &Core, code: u32, meta: u32) -> Result<()> {
+    if code == 4 {
+        // iOS 返回：从左边缘向右滑动返回手势
+        let disp = core.display_id();
+        if disp != 1 {
+            let id = disp as u64;
+            core.touch_display(0, 0.02, 0.5, id).await?;
+            for i in 1..=6 {
+                sleep(Duration::from_millis(16)).await;
+                let x = 0.02 + 0.55 * (i as f64 / 6.0);
+                core.touch_display(2, x, 0.5, id).await?;
+            }
+            return core.touch_display(1, 0.57, 0.5, id).await;
+        }
+        return core.gesture((0.02, 0.5), (0.57, 0.5), 110).await;
+    }
+    if code == 187 {
+        // iOS 最近任务：双击 Home 键呼出多任务切换器
+        core.key(3).await?;
+        sleep(Duration::from_millis(80)).await;
+        return core.key(3).await;
+    }
     if matches!(code, 3 | 24 | 25 | 26) {
         return core.key(code).await;
     }
@@ -373,12 +394,26 @@ pub(super) async fn rotate(core: &Core, clockwise: bool) -> Result<(String, bool
 
 /// Poll the active UI interface orientation periodically so landscape games / auto-rotation
 /// keep physical touchscreen coordinate mapping accurate without user intervention.
-pub(super) async fn watch_orientation(core: &Core) {
+pub(super) async fn watch_orientation(core: &Core, mirror: &crate::mirror::Mirror) {
     let mut failures = 0u32;
+    let mut last_deg: Option<i32> = None;
     loop {
         match core.query_orientation().await {
-            Ok(_) => {
+            Ok(orient) => {
                 failures = 0;
+                let deg = match orient {
+                    ScreenOrientation::LandscapeLeft => 90,
+                    ScreenOrientation::PortraitUpsideDown => 180,
+                    ScreenOrientation::LandscapeRight => 270,
+                    _ => 0,
+                };
+                if last_deg != Some(deg) {
+                    last_deg = Some(deg);
+                    mirror.broadcast(&crate::mirror::text(serde_json::json!({
+                        "type": "rotation",
+                        "rotation": deg
+                    })));
+                }
                 sleep(Duration::from_millis(600)).await;
             }
             Err(e) => {
@@ -388,6 +423,64 @@ pub(super) async fn watch_orientation(core: &Core) {
                     sleep(Duration::from_secs(5)).await;
                 } else {
                     sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Listen to `SpringBoard(BackBoardServices)` display-state blocks on foldable iPhones (iPhone Duo)
+/// via `syslog_relay` and automatically switch between outer (`Display 1`, `<main>`) and inner
+/// (`Display 2`, non-`<main>`) displays without hardcoding device-specific display IDs.
+pub(super) async fn watch_fold_display(core: &Core, _mirror: &crate::mirror::Mirror) {
+    let Ok(mut client) = core.service::<idevice::syslog_relay::SyslogRelayClient>().await else {
+        return;
+    };
+    let mut in_block = false;
+    let mut main_on = false;
+    let mut other_on = false;
+    let mut other_seen = false;
+    while let Ok(raw) = client.next().await {
+        for line in raw.lines() {
+            if line.contains("request is now {") {
+                in_block = true;
+                main_on = false;
+                other_on = false;
+                other_seen = false;
+                continue;
+            }
+            if !in_block {
+                continue;
+            }
+            if line.trim_end().ends_with('}') {
+                in_block = false;
+                // Only act on multi-display (foldable) devices that report non-<main> displays.
+                if other_seen {
+                    let target = if main_on {
+                        Some(1i64)
+                    } else if other_on {
+                        Some(2i64)
+                    } else {
+                        None
+                    };
+                    if let Some(id) = target
+                        && core.set_display_id(id)
+                    {
+                        *core.touch.lock().await = None;
+                        *core.buttons.lock().await = None;
+                        tracing::info!("Fold state changed, auto-switched iOS display to Display {id}");
+                    }
+                }
+                continue;
+            }
+            if line.contains("\"<main>\"") {
+                if line.contains("displayState: on") {
+                    main_on = true;
+                }
+            } else if line.contains("displayState:") {
+                other_seen = true;
+                if line.contains("displayState: on") {
+                    other_on = true;
                 }
             }
         }

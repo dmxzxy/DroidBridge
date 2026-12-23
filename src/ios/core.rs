@@ -309,6 +309,7 @@ pub(super) struct Core {
     orientation: AtomicU8,
     injected_clip: StdMutex<Option<(String, Instant)>>,
     reset: watch::Sender<()>,
+    display_id: watch::Sender<i64>,
 }
 
 // Keep the service type monomorphic across the async trait boundary.
@@ -342,7 +343,57 @@ impl Core {
             orientation: AtomicU8::new(ScreenOrientation::Unknown as u8),
             injected_clip: StdMutex::new(None),
             reset: watch::channel(()).0,
+            display_id: watch::channel(1i64).0,
         })
+    }
+    pub(super) fn display_id(&self) -> i64 {
+        *self.display_id.borrow()
+    }
+    pub(super) fn switch_display(&self) -> i64 {
+        let next = if self.display_id() == 1 { 2 } else { 1 };
+        let _ = self.display_id.send(next);
+        next
+    }
+    pub(super) fn set_display_id(&self, id: i64) -> bool {
+        if self.display_id() == id {
+            return false;
+        }
+        let _ = self.display_id.send(id);
+        true
+    }
+    pub async fn touch_display(&self, action: u8, x: f64, y: f64, display_id: u64) -> Result<()> {
+        let ev = match action {
+            0 => cd::DigitizerEventType::Start,
+            2 => cd::DigitizerEventType::Position,
+            _ => cd::DigitizerEventType::End,
+        };
+        let mut buttons = self.buttons.lock().await;
+        for attempt in 0..2 {
+            let reused = buttons.is_some();
+            if buttons.is_none() {
+                let client: cd::IndigoHidClient<Wire> = self.service().await?;
+                *buttons = Some((client, Instant::now()));
+            }
+            let (client, _) = buttons.as_mut().unwrap();
+            let res = client
+                .send_digitizer(
+                    (x, y),
+                    None,
+                    ev,
+                    cd::DigitizerEdge::None,
+                    cd::DigitizerTarget::Display(display_id),
+                )
+                .await
+                .map_err(err);
+            if res.is_ok() {
+                return Ok(());
+            }
+            *buttons = None;
+            if !reused || attempt == 1 {
+                return res;
+            }
+        }
+        Ok(())
     }
     pub(super) fn orientation(&self) -> ScreenOrientation {
         ScreenOrientation::from_u8(self.orientation.load(Ordering::Relaxed))
@@ -394,7 +445,7 @@ impl Core {
         }
         timeout(
             Duration::from_secs(10),
-            Media::start(&self.adapter, &self.handshake),
+            Media::start(&self.adapter, &self.handshake, self.display_id()),
         )
         .await
         .map_err(err)?
@@ -417,7 +468,9 @@ impl Core {
         media: &mut Media,
         transcode: Option<TranscodeOpts>,
     ) -> Result<()> {
-        media.pump(m, self.reset.subscribe(), transcode).await
+        media
+            .pump(m, self.reset.subscribe(), self.display_id.subscribe(), transcode)
+            .await
     }
     pub async fn image(&self) -> Result<Vec<u8>> {
         let mut capture = self.capture().await?;
@@ -818,7 +871,7 @@ impl Media {
     pub async fn stop(&mut self) {
         let _ = timeout(Duration::from_secs(2), self.display.stop_media_stream()).await;
     }
-    async fn start(adapter: &AdapterHandle, rsd: &RsdHandshake) -> Result<Self> {
+    async fn start(adapter: &AdapterHandle, rsd: &RsdHandshake, display_id: i64) -> Result<Self> {
         let mut display: dsp::DisplayServiceClient<Wire> = connect(rsd, adapter).await?;
         let audio = adapter.bind_udp(0).await.map_err(err)?;
         let video = adapter.bind_udp(0).await.map_err(err)?;
@@ -853,6 +906,11 @@ impl Media {
             ))
             .await
             .map_err(err)?;
+        let display_id: i64 = std::env::var("DROIDBRIDGE_IOS_DISPLAY_ID")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(display_id);
+        tracing::info!("iOS DisplayService starting video stream for display_id={display_id}");
         display
             .start_media_stream(dsp::build_start_video_parameters(
                 &host,
@@ -861,7 +919,7 @@ impl Media {
                 50001,
                 picture,
                 FEATURES,
-                1,
+                display_id,
                 session,
             ))
             .await
@@ -878,6 +936,7 @@ impl Media {
         &mut self,
         mirror: &crate::mirror::Mirror,
         mut reset: watch::Receiver<()>,
+        mut display_rx: watch::Receiver<i64>,
         transcode: Option<TranscodeOpts>,
     ) -> Result<()> {
         let (transcoder, mut transcode_rx) = match transcode {
@@ -898,6 +957,7 @@ impl Media {
         let mut rtcp = RtcpState::new();
         let mut source = None;
         let mut need_key = true;
+        let mut got_frame = false;
         let mut last_key_req = None::<Instant>;
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -905,6 +965,12 @@ impl Media {
         let mut last_liveness = Instant::now();
         loop {
             tokio::select! {
+                changed = display_rx.changed() => {
+                    if changed.is_ok() {
+                        return Err("display_switched".into());
+                    }
+                    break;
+                }
                 event=reset.changed()=> {
                     if event.is_err(){break;}
                     if let Some(tx) = &transcoder {
@@ -942,17 +1008,36 @@ impl Media {
                             .map_err(err)?;
                         if last_liveness.elapsed() >= Duration::from_millis(500) {
                             last_liveness = Instant::now();
-                            if last_video.elapsed() > Duration::from_secs(20) {
-                                return Err("CoreDevice video timeout".into());
-                            }
                             let blocks = rtcp.report_blocks(id);
                             self.video
                                 .send_to(port, dsp::build_liveness(self.ssrc, "DroidBridge", &blocks))
                                 .await
                                 .map_err(err)?;
+                            if last_video.elapsed() > Duration::from_secs(15)
+                                && last_key_req.is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+                            {
+                                let fir_seq = rtcp.next_fir();
+                                self.video
+                                    .send_to(
+                                        port,
+                                        dsp::build_keyframe_request(
+                                            self.ssrc,
+                                            "DroidBridge",
+                                            id,
+                                            &blocks,
+                                            fir_seq,
+                                        ),
+                                    )
+                                    .await
+                                    .map_err(err)?;
+                                last_key_req = Some(Instant::now());
+                            }
                         }
-                    } else if last_video.elapsed() > Duration::from_secs(20) {
-                        return Err("CoreDevice video timeout".into());
+                        if !got_frame && last_video.elapsed() > Duration::from_secs(3) {
+                            return Err("display_inactive".into());
+                        }
+                    } else if last_video.elapsed() > Duration::from_secs(3) {
+                        return Err("display_inactive".into());
                     }
                 }
                 packet=self.video.recv()=>{
@@ -975,6 +1060,7 @@ impl Media {
                             .map_err(err)?;
                         if key {need_key=false;}
                         if !need_key {
+                            got_frame = true;
                             last_video=Instant::now();
                             if let Some(tx) = &transcoder {
                                 let pts_us = u64::from_be_bytes(frame[1..9].try_into().unwrap());
