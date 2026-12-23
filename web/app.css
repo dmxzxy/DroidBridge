@@ -390,6 +390,8 @@ dialog.clients{width:min(460px,calc(100vw - 32px))}
 .set-r .switch{margin-right:4px}
 .set-r .v{color:var(--sub);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .set-r .v.mono{font:12px Consolas,"SF Mono",monospace}
+.set-r .v.mcp-cmd{flex:0 1 auto;max-width:62%}
+.mcp-prompt{margin:0;padding:10px 12px;border-top:1px solid var(--line);background:var(--raised);color:var(--sub);font:11.5px/1.55 Consolas,"SF Mono",ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text;max-height:160px;overflow:auto}
 .set-r .keys{display:inline-flex;gap:4px;align-items:center;border:0;background:none;padding:4px 6px;border-radius:6px;color:var(--faint);font:inherit;font-size:12px;cursor:pointer}
 .set-r .keys:hover{background:var(--hover);color:var(--sub)}
 .set-r .keys kbd{font:11px/1 Consolas,"SF Mono",monospace;padding:4px 6px;border:1px solid var(--line2);border-bottom-width:2px;border-radius:5px;background:var(--raised);color:var(--text)}

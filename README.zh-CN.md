@@ -221,17 +221,24 @@ DroidBridge 在设备连着时一直在后台记录日志（保存在数据目�
 
 ### AI Agent（MCP）
 
-DroidBridge 同时是一个 [MCP](https://modelcontextprotocol.io) 服务，地址 `http://127.0.0.1:8730/mcp`（Streamable HTTP，设置页里也能看到）。支持 MCP 的 AI 工具接入后，就能查看并操作本机和所有远程电脑上的设备。
+DroidBridge 同时是一个 [MCP](https://modelcontextprotocol.io) 服务，默认提供 Streamable HTTP 地址 `http://127.0.0.1:8730/mcp`，同时也提供轻量的 `--mcp` stdio 桥接模式供仅支持 stdio 的客户端接入。在「设置 → 连接 → AI 接入（MCP）」里可以直接复制 HTTP 地址、stdio 命令，或一键复制「给 AI 的配置指令」发给 AI 助手自动配置。
 
 ```bash
-# Claude Code
+# Claude Code（Streamable HTTP）
 claude mcp add --transport http droidbridge http://127.0.0.1:8730/mcp
 ```
 
 ```json
-// Cursor 等使用 mcpServers 配置文件的工具
+// Cursor 等使用 mcpServers 配置文件的工具（Streamable HTTP）
 { "mcpServers": { "droidbridge": { "url": "http://127.0.0.1:8730/mcp" } } }
 ```
+
+```json
+// 仅支持 stdio 的客户端（轻量桥接到正在运行的 DroidBridge，自动发现本机端口）
+{ "mcpServers": { "droidbridge": { "command": "DroidBridge 的可执行文件路径", "args": ["--mcp"] } } }
+```
+
+`--mcp` 可选参数：`--url <地址>`（连到远程 DroidBridge）、`--port <端口>`、`--token <令牌>`（或环境变量 `DROIDBRIDGE_TOKEN`）、`--data <目录>`。
 
 同一台电脑上的 AI 工具不需要令牌。其他电脑上的 AI 工具，请在“设置 → 安全 → 已授权的电脑和浏览器 → 生成访问令牌”中生成令牌，用请求头 `Authorization: Bearer <令牌>` 传入。
 

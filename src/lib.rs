@@ -172,6 +172,7 @@ const HELP_ZH: &str = "DroidBridge — 安卓设备投屏与远程操作
   --lang <zh|en>        界面与提示语言（默认跟随系统）
   --no-discovery        不参与局域网自动发现
   --no-plugins          安全模式：不加载任何插件
+  --mcp                 以 stdio 模式桥接到正在运行的 DroidBridge MCP 服务（供仅支持 stdio 的 AI 客户端使用）
   -h, --help            显示帮助
 ";
 
@@ -193,6 +194,7 @@ Usage: droidbridge [options]
   --lang <zh|en>        UI and message language (default: system)
   --no-discovery        Do not take part in LAN discovery
   --no-plugins          Safe mode: load no plugins
+  --mcp                 Run as an MCP stdio bridge to the running DroidBridge server
   -h, --help            Show help
 ";
 
@@ -380,6 +382,7 @@ pub async fn start(mut cfg: Config) -> Result<Started, StartError> {
         }
     })?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
+    mcp::write_server_info(&cfg.data_dir, port);
 
     update::report_missing_tailcat(&cfg.data_dir);
 
@@ -865,8 +868,9 @@ fn info_json(st: &AppState, req: &Request, q: &HashMap<String, String>) -> Json<
     let has_valid_token = access::token_from(headers, q).is_some_and(|given| {
         st.cfg.token.as_deref().is_some_and(|t| access::token_matches(&given, t)) || st.access.verify(&given).is_some()
     });
-    let show_ips = is_local_request(st, headers, peer_ip, q) || is_open(st) || has_valid_token;
-    Json(json!({
+    let local = is_local_request(st, headers, peer_ip, q);
+    let show_ips = local || is_open(st) || has_valid_token;
+    let mut v = json!({
         "app": "droidbridge",
         "name": st.cfg.name,
         "version": env!("CARGO_PKG_VERSION"),
@@ -882,7 +886,13 @@ fn info_json(st: &AppState, req: &Request, q: &HashMap<String, String>) -> Json<
         "ips": if show_ips { util::local_ips() } else { Vec::<String>::new() },
         "port": st.cfg.port,
         "https_port": st.cfg.https_port,
-    }))
+    });
+    if local {
+        if let Some(spec) = mcp::local_stdio_spec(&st.cfg.data_dir) {
+            v["mcp_stdio"] = spec;
+        }
+    }
+    Json(v)
 }
 
 fn remote_id(q: &HashMap<String, String>) -> Option<&str> {

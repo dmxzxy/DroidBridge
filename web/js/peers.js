@@ -481,7 +481,26 @@ function settingsDialog(tab) {
   dlDirUpdate();
 
   const ips = INFO ? (INFO.ips || []).map(ip => `${ip}:${INFO.port}`) : [];
-  const mcpUrl = /^https?:$/.test(location.protocol) && !isLocalHost() ? `${location.protocol}//${location.host}/mcp` : `http://127.0.0.1:${INFO ? INFO.port : 8730}/mcp`;
+  const remotePage = /^https?:$/.test(location.protocol) && !isLocalHost();
+  const mcpUrl = remotePage ? `${location.protocol}//${location.host}/mcp` : `http://127.0.0.1:${INFO ? INFO.port : 8730}/mcp`;
+  const stdioSpec = !remotePage && INFO && INFO.mcp_stdio && INFO.mcp_stdio.command ? INFO.mcp_stdio : null;
+  const quoteArg = (s) => /[\s"']/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+  const stdioCmd = stdioSpec ? [stdioSpec.command, ...(stdioSpec.args || [])].map(quoteArg).join(' ') : '';
+  const mcpPrompt = (() => {
+    if (remotePage) {
+      return LANG === 'zh'
+        ? `请将远程 DroidBridge 添加为 MCP 服务（名称 droidbridge），用于查看和操控其连接的移动设备：\n- 传输方式：Streamable HTTP\n- URL: ${mcpUrl}\n- 请求头：Authorization: Bearer <访问令牌>（请在 DroidBridge 的「设置 → 连接 → 已授权的电脑和浏览器」中生成令牌并替换）\n\n配置完成后，请调用 list_devices 确认连接正常。`
+        : `Please add the remote DroidBridge instance as an MCP server (named "droidbridge") to view and control its connected mobile devices:\n- Transport: Streamable HTTP\n- URL: ${mcpUrl}\n- Header: Authorization: Bearer <token> (create a token in DroidBridge under Settings → Connect → Authorized computers and browsers)\n\nAfter configuring, call list_devices to verify the connection.`;
+    }
+    const stdioBlock = stdioSpec
+      ? (LANG === 'zh'
+        ? `\n2. stdio 桥接（客户端仅支持 stdio 时使用）：\n   command: ${stdioSpec.command}\n   args: ${JSON.stringify(stdioSpec.args || ['--mcp'])}`
+        : `\n2. stdio bridge (use if this client only supports stdio):\n   command: ${stdioSpec.command}\n   args: ${JSON.stringify(stdioSpec.args || ['--mcp'])}`)
+      : '';
+    return LANG === 'zh'
+      ? `请将本机的 DroidBridge 添加为 MCP 服务（名称 droidbridge），用于查看和操控本机及局域网连接的移动设备。\n\n接入方式（按当前客户端支持的方式${stdioSpec ? '任选其一' : '配置'}）：\n1. Streamable HTTP（支持时优先）：\n   URL: ${mcpUrl}${stdioBlock}\n\n配置完成后，请调用 list_devices 确认连接正常。`
+      : `Please add the local DroidBridge instance as an MCP server (named "droidbridge") so you can view and control mobile devices connected to this computer and LAN peers.\n\n${stdioSpec ? 'Choose one transport supported by this client:' : 'Transport:'}\n1. Streamable HTTP (recommended when supported):\n   URL: ${mcpUrl}${stdioBlock}\n\nAfter configuring, call list_devices to verify the connection.`;
+  })();
   const group = (title, ...rows) => h('section', { class: 'set-g' }, h('div', { class: 'set-t' }, title), h('div', { class: 'set-c' }, rows));
   note = h('div', { class: 'set-n', hidden: true }, h('span', {}, t('已打开的投屏需重新连接才会生效')),
     h('button', { class: 'linkbtn', type: 'button', onclick: () => { for (const v of viewers.values()) v.reconnect(true); note.hidden = true; } }, t('重新连接')));
@@ -505,7 +524,10 @@ function settingsDialog(tab) {
     connect: { icon: 'link', label: t('连接'), build: () => [
       ...(securityGroup(group, row) || []),
       group(t('AI 接入（MCP）'),
-        row(t('地址'), h('span', { class: 'v mono' }, mcpUrl), ib('copy', t('复制'), () => copyText(mcpUrl)))),
+        row(t('HTTP 地址'), h('span', { class: 'v mono', title: mcpUrl }, mcpUrl), ib('copy', t('复制'), () => copyText(mcpUrl))),
+        stdioCmd ? row(t('stdio 命令'), h('span', { class: 'v mono mcp-cmd', title: stdioCmd }, stdioCmd), ib('copy', t('复制'), () => copyText(stdioCmd))) : null,
+        row(req(t('给 AI 的配置指令'), t('发给 AI 助手自动配置')), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(mcpPrompt) }, t('复制指令'))),
+        h('pre', { class: 'mcp-prompt' }, mcpPrompt)),
       group(t('本机'),
         updateSettingRow(),
         row(t('名称'), h('span', { class: 'v' }, INFO ? INFO.name : '—')),

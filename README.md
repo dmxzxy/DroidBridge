@@ -223,17 +223,24 @@ Actions that change the device (taps, typing, shell commands, etc.) ask you firs
 
 ### AI agents (MCP)
 
-DroidBridge is an [MCP](https://modelcontextprotocol.io) server at `http://127.0.0.1:8730/mcp` (Streamable HTTP; the address is also shown in Settings). Any MCP client can then see and operate every device on this computer and on connected remote computers.
+DroidBridge is an [MCP](https://modelcontextprotocol.io) server at `http://127.0.0.1:8730/mcp` (Streamable HTTP), and also provides a lightweight `--mcp` stdio bridge for clients that only support stdio. In **Settings → Connect → AI access (MCP)**, you can copy the HTTP URL, the stdio command, or a ready-to-paste setup prompt directly to your AI assistant.
 
 ```bash
-# Claude Code
+# Claude Code (Streamable HTTP)
 claude mcp add --transport http droidbridge http://127.0.0.1:8730/mcp
 ```
 
 ```json
-// Cursor and other clients that use an mcpServers JSON file
+// Cursor and other clients that use an mcpServers JSON file (Streamable HTTP)
 { "mcpServers": { "droidbridge": { "url": "http://127.0.0.1:8730/mcp" } } }
 ```
+
+```json
+// Clients that only support stdio (bridges to the running DroidBridge server and auto-discovers its port)
+{ "mcpServers": { "droidbridge": { "command": "/path/to/DroidBridge", "args": ["--mcp"] } } }
+```
+
+Optional flags for `--mcp`: `--url <url>` (connect to a remote DroidBridge), `--port <port>`, `--token <token>` (or `DROIDBRIDGE_TOKEN`), and `--data <dir>`.
 
 Clients on the same computer need no token. For an MCP client on another computer, create a token in **Settings → Security → Authorized computers and browsers → Create access token** and send it as `Authorization: Bearer <token>`.
 

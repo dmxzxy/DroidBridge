@@ -19,6 +19,10 @@ fn main() {
     if droidbridge::remote::askpass_hook() {
         return;
     }
+    // MCP stdio 桥接（--mcp）：不创建窗口，把 stdin/stdout JSON-RPC 转发到正在运行的 DroidBridge
+    if let Some(code) = droidbridge::mcp::stdio_hook() {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = match Config::from_args(args.clone()) {
         Ok(Some(c)) => Ok(c),

@@ -441,6 +441,350 @@ pub async fn handle_get() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
 }
 
+// ============================================================================
+// stdio 桥接（`--mcp`）：把 stdin/stdout 的 JSON-RPC 转发到运行中的 HTTP /mcp
+// ============================================================================
+
+const SERVER_INFO_FILE: &str = "server.json";
+
+/// 服务端启动后把实际监听端口写入 `<data_dir>/server.json`，供 `--mcp` 自动发现
+pub fn write_server_info(data_dir: &std::path::Path, port: u16) {
+    let v = json!({ "port": port, "pid": std::process::id() });
+    if let Err(e) = std::fs::write(data_dir.join(SERVER_INFO_FILE), v.to_string()) {
+        tracing::warn!("save {SERVER_INFO_FILE}: {e}");
+    }
+}
+
+/// 从 `<data_dir>/server.json` 读取上次记录的端口
+fn read_server_port(data_dir: &std::path::Path) -> Option<u16> {
+    let b = std::fs::read(data_dir.join(SERVER_INFO_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&b).ok()?;
+    let port = v.get("port")?.as_u64()?;
+    u16::try_from(port).ok().filter(|&p| p > 0)
+}
+
+/// 本机 stdio 桥接配置（给 `/api/info` 的本机请求展示和生成 AI 配置指令）
+pub fn local_stdio_spec(data_dir: &std::path::Path) -> Option<Value> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = exe.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    if let Some(stripped) = cmd.strip_prefix(r"\\?\") {
+        if !stripped.starts_with("UNC\\") {
+            cmd = stripped.to_string();
+        }
+    }
+    let mut args = vec!["--mcp".to_string()];
+    let def_dir = crate::default_data_dir();
+    let same_dir = data_dir == def_dir
+        || (std::fs::canonicalize(data_dir).ok().zip(std::fs::canonicalize(&def_dir).ok()).is_some_and(|(a, b)| a == b));
+    if !same_dir {
+        args.push("--data".into());
+        args.push(data_dir.to_string_lossy().into_owned());
+    }
+    Some(json!({ "command": cmd, "args": args }))
+}
+
+const MCP_STDIO_HELP: &str = "DroidBridge MCP stdio bridge
+
+Usage: droidbridge --mcp [options]
+
+  --url <url>      Target DroidBridge MCP URL (default: auto-discover local server)
+  --port <port>    Target local DroidBridge HTTP port (default: from server.json or 8730)
+  --token <token>  Access token (or DROIDBRIDGE_TOKEN env)
+  --data <dir>     Data directory to read server.json from
+  --lang <zh|en>   Response language (zh or en)
+  -h, --help       Show this help
+";
+
+#[derive(Debug, Clone)]
+struct StdioOpts {
+    url: Option<String>,
+    port: Option<u16>,
+    token: Option<String>,
+    data_dir: std::path::PathBuf,
+    lang: Option<String>,
+}
+
+fn parse_stdio_args(args: &[String]) -> Result<Option<StdioOpts>, String> {
+    let mut url = std::env::var("DROIDBRIDGE_URL").ok().filter(|s| !s.trim().is_empty());
+    let mut port = None;
+    let mut token = std::env::var("DROIDBRIDGE_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    let mut data_dir = None;
+    let mut lang = None;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} requires a value"));
+        match a.as_str() {
+            "--mcp" => {}
+            "--url" => url = Some(val("--url")?),
+            "--port" => port = Some(val("--port")?.parse::<u16>().map_err(|_| "Invalid --port".to_string())?),
+            "--token" => token = Some(val("--token")?).filter(|t| !t.is_empty()),
+            "--data" => data_dir = Some(std::path::PathBuf::from(val("--data")?)),
+            "--lang" => lang = Some(val("--lang")?),
+            "-h" | "--help" => return Ok(None),
+            other => return Err(format!("Unknown option for --mcp: {other}\n\n{MCP_STDIO_HELP}")),
+        }
+    }
+    Ok(Some(StdioOpts {
+        url,
+        port,
+        token,
+        data_dir: data_dir.unwrap_or_else(crate::default_data_dir),
+        lang,
+    }))
+}
+
+/// 若命令行带 `--mcp`，运行 stdio→HTTP MCP 桥接直到 stdin 关闭，返回退出码；否则返回 None。
+pub fn stdio_hook() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == "--mcp") {
+        return None;
+    }
+    let opts = match parse_stdio_args(&args) {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            eprint!("{MCP_STDIO_HELP}");
+            return Some(0);
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return Some(2);
+        }
+    };
+    let target = Arc::new(StdioTarget::new(opts));
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    run_stdio_io(target, stdin.lock(), stdout);
+    Some(0)
+}
+
+/// 规范化用户传入的 `--url`：允许写 `http://host:8730` 或 `http://host:8730/mcp`
+fn normalize_mcp_url(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return format!("http://127.0.0.1:{}/mcp", peers::DEFAULT_PORT);
+    }
+    let after_scheme = s.find("://").map(|i| &s[i + 3..]).unwrap_or(s);
+    if !after_scheme.contains('/') {
+        format!("{s}/mcp")
+    } else {
+        s.to_string()
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(h) = authority.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.to_ascii_lowercase();
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+fn ureq_agent(url: &str, connect_timeout: Duration, global_timeout: Duration) -> ureq::Agent {
+    let mut b = ureq::Agent::config_builder()
+        .timeout_connect(Some(connect_timeout))
+        .timeout_global(Some(global_timeout))
+        .http_status_as_error(false);
+    if is_loopback_url(url) {
+        b = b.proxy(None);
+    }
+    b.build().into()
+}
+
+/// 探测本机端口上是否在运行 DroidBridge
+fn probe_local_sync(port: u16) -> bool {
+    let url = format!("http://127.0.0.1:{port}/api/info");
+    let agent = ureq_agent(&url, Duration::from_millis(800), Duration::from_millis(1500));
+    let Ok(resp) = agent.get(&url).call() else {
+        return false;
+    };
+    if resp.status().as_u16() != 200 {
+        return false;
+    }
+    let Ok(body) = resp.into_body().read_to_string() else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("app").and_then(|a| a.as_str()).map(|a| a == "droidbridge"))
+        .unwrap_or(false)
+}
+
+struct StdioTarget {
+    opts: StdioOpts,
+    cached_url: std::sync::Mutex<Option<String>>,
+}
+
+impl StdioTarget {
+    fn new(opts: StdioOpts) -> Self {
+        Self { opts, cached_url: std::sync::Mutex::new(None) }
+    }
+
+    fn is_auto(&self) -> bool {
+        self.opts.url.is_none() && self.opts.port.is_none()
+    }
+
+    fn resolve_url(&self, force_refresh: bool) -> Result<String, String> {
+        if let Some(u) = &self.opts.url {
+            return Ok(normalize_mcp_url(u));
+        }
+        if let Some(p) = self.opts.port {
+            return Ok(format!("http://127.0.0.1:{p}/mcp"));
+        }
+        if !force_refresh {
+            if let Some(u) = self.cached_url.lock().unwrap().clone() {
+                return Ok(u);
+            }
+        }
+        let mut ports = Vec::new();
+        if let Some(p) = read_server_port(&self.opts.data_dir) {
+            ports.push(p);
+        }
+        if !ports.contains(&peers::DEFAULT_PORT) {
+            ports.push(peers::DEFAULT_PORT);
+        }
+        for p in ports {
+            if probe_local_sync(p) {
+                let u = format!("http://127.0.0.1:{p}/mcp");
+                *self.cached_url.lock().unwrap() = Some(u.clone());
+                return Ok(u);
+            }
+        }
+        *self.cached_url.lock().unwrap() = None;
+        Err("DroidBridge is not running locally. Start DroidBridge and try again.".into())
+    }
+
+    fn post_once(&self, url: &str, payload: &str) -> Result<(u16, String), String> {
+        let agent = ureq_agent(url, Duration::from_secs(5), Duration::from_secs(180));
+        let mut req = agent.post(url).header("Content-Type", "application/json");
+        if let Some(t) = &self.opts.token {
+            req = req.header("Authorization", &format!("Bearer {t}"));
+        }
+        if let Some(lang) = &self.opts.lang {
+            req = req.header("X-Lang", lang.as_str());
+        }
+        let resp = req.send(payload).map_err(|e| e.to_string())?;
+        let code = resp.status().as_u16();
+        let text = resp.into_body().read_to_string().map_err(|e| e.to_string())?;
+        Ok((code, text))
+    }
+
+    fn forward_line(&self, line: &str) -> Option<String> {
+        let parsed: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}).to_string());
+            }
+        };
+        let ids = request_ids(&parsed);
+        let url = match self.resolve_url(false) {
+            Ok(u) => u,
+            Err(e) => return error_for_ids(&ids, -32000, &e),
+        };
+        let res = match self.post_once(&url, line) {
+            Ok(r) => Ok(r),
+            Err(first_err) if self.is_auto() => match self.resolve_url(true) {
+                Ok(new_url) => self.post_once(&new_url, line),
+                Err(_) => Err(first_err),
+            },
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok((202, _)) => None,
+            Ok((200, body)) => {
+                let trimmed = body.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => Some(v.to_string()),
+                    Err(_) => Some(trimmed.replace(['\r', '\n'], " ")),
+                }
+            }
+            Ok((code, body)) => {
+                let detail = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| body.trim().chars().take(240).collect());
+                let rpc_code = if code == 401 || code == 403 { -32001 } else { -32000 };
+                let msg = if detail.is_empty() {
+                    format!("DroidBridge returned HTTP {code}")
+                } else {
+                    format!("DroidBridge returned HTTP {code}: {detail}")
+                };
+                error_for_ids(&ids, rpc_code, &msg)
+            }
+            Err(e) => error_for_ids(
+                &ids,
+                -32000,
+                &format!("Cannot reach DroidBridge ({url}): {e}. Make sure DroidBridge is running."),
+            ),
+        }
+    }
+}
+
+/// 提取需要响应的 JSON-RPC id 列表；通知返回空
+fn request_ids(v: &Value) -> Vec<Value> {
+    if let Some(arr) = v.as_array() {
+        arr.iter().filter_map(|m| m.get("id").cloned()).collect()
+    } else if let Some(id) = v.get("id") {
+        vec![id.clone()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn error_for_ids(ids: &[Value], code: i32, message: &str) -> Option<String> {
+    match ids {
+        [] => None,
+        [id] => Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()),
+        many => {
+            let arr: Vec<Value> = many
+                .iter()
+                .map(|id| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
+                .collect();
+            Some(Value::Array(arr).to_string())
+        }
+    }
+}
+
+fn run_stdio_io<R: std::io::BufRead, W: std::io::Write + Send + 'static>(target: Arc<StdioTarget>, mut reader: R, writer: W) {
+    let out = Arc::new(std::sync::Mutex::new(writer));
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = buf.trim().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                handles.retain(|h| !h.is_finished());
+                let t = target.clone();
+                let w = out.clone();
+                handles.push(std::thread::spawn(move || {
+                    if let Some(reply) = t.forward_line(&line) {
+                        let mut guard = w.lock().unwrap();
+                        let _ = writeln!(guard, "{reply}");
+                        let _ = guard.flush();
+                    }
+                }));
+            }
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +805,113 @@ mod tests {
             let has_dev = x["inputSchema"]["properties"].get("device").is_some();
             assert_eq!(has_dev, x["name"] != "list_devices");
         }
+    }
+
+    #[test]
+    fn normalize_url_and_loopback() {
+        assert_eq!(normalize_mcp_url("http://127.0.0.1:8730"), "http://127.0.0.1:8730/mcp");
+        assert_eq!(normalize_mcp_url("http://127.0.0.1:8730/"), "http://127.0.0.1:8730/mcp");
+        assert_eq!(normalize_mcp_url("http://127.0.0.1:8730/mcp"), "http://127.0.0.1:8730/mcp");
+        assert_eq!(normalize_mcp_url("https://db.example.com/custom/mcp"), "https://db.example.com/custom/mcp");
+        assert!(is_loopback_url("http://127.0.0.1:8730/mcp"));
+        assert!(is_loopback_url("http://localhost:8730/mcp"));
+        assert!(is_loopback_url("http://[::1]:8730/mcp"));
+        assert!(!is_loopback_url("http://192.168.1.5:8730/mcp"));
+    }
+
+    #[test]
+    fn server_info_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("droidbridge-mcp-test-{}", crate::access::new_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_server_port(&dir), None);
+        write_server_info(&dir, 9123);
+        assert_eq!(read_server_port(&dir), Some(9123));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdio_bridge_forwards_and_discovers_port() {
+        use axum::routing::{get, post};
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!("droidbridge-mcp-bridge-{}", crate::access::new_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (port, shutdown_tx) = rt.block_on(async {
+            let app = axum::Router::new()
+                .route("/api/info", get(|| async { axum::Json(json!({"app": "droidbridge"})) }))
+                .route("/mcp", post(|body: axum::body::Bytes| async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    if v.get("id").is_none() {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    let id = v["id"].clone();
+                    let method = v["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "initialize" => json!({"protocolVersion": PROTOCOL, "serverInfo": {"name": "droidbridge"}}),
+                        "ping" => json!({}),
+                        _ => json!({"echo": method}),
+                    };
+                    ([(header::CONTENT_TYPE, "application/json")], json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()).into_response()
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).with_graceful_shutdown(async { let _ = rx.await; }).await;
+            });
+            (port, tx)
+        });
+
+        write_server_info(&dir, port);
+        let target = Arc::new(StdioTarget::new(StdioOpts {
+            url: None,
+            port: None,
+            token: None,
+            data_dir: dir.clone(),
+            lang: None,
+        }));
+
+        // 1. initialize + notification (no output) + ping + invalid json
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+            "not-json\n",
+        );
+        let shared_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct BufWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        run_stdio_io(target.clone(), std::io::Cursor::new(input.as_bytes()), BufWriter(shared_buf.clone()));
+
+        let out = String::from_utf8(shared_buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        // notification must NOT emit a line, so 3 replies total
+        assert_eq!(lines.len(), 3, "got: {out}");
+        assert!(lines.iter().any(|v| v["id"] == 1 && v["result"]["serverInfo"]["name"] == "droidbridge"));
+        assert!(lines.iter().any(|v| v["id"] == 2 && v["result"] == json!({})));
+        assert!(lines.iter().any(|v| v["id"].is_null() && v["error"]["code"] == -32700));
+
+        // 2. When server is down, request gets JSON-RPC error and notification stays silent
+        let _ = shutdown_tx.send(());
+        drop(rt);
+        let dead_target = StdioTarget::new(StdioOpts {
+            url: Some("http://127.0.0.1:1/mcp".into()),
+            port: None,
+            token: None,
+            data_dir: dir.clone(),
+            lang: None,
+        });
+        assert!(dead_target.forward_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        let err_reply: Value = serde_json::from_str(&dead_target.forward_line(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#).unwrap()).unwrap();
+        assert_eq!(err_reply["id"], 9);
+        assert_eq!(err_reply["error"]["code"], -32000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,10 @@ fn main() {
     if droidbridge::remote::askpass_hook() {
         return;
     }
+    // MCP stdio 桥接（--mcp）：把 stdin/stdout JSON-RPC 转发到正在运行的 DroidBridge HTTP /mcp
+    if let Some(code) = droidbridge::mcp::stdio_hook() {
+        std::process::exit(code);
+    }
     // 通过 SSH 安装时由安装方调用：授权安装方访问本机，输出 TOKEN=<令牌> 后退出
     if let Some(code) = droidbridge::authorize_cli(std::env::args().skip(1).collect()) {
         std::process::exit(code);
