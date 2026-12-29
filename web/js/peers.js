@@ -397,6 +397,62 @@ async function wirelessAction(v, path, label) {
   tt.close(4500);
 }
 
+// 旧版服务可能返回安装路径和 --data 目录。展示和复制时只取文件名和必要的端口。
+function mcpStdioForDisplay(info) {
+  const spec = info?.mcp_stdio;
+  if (!spec?.command) return null;
+  const command = spec.command.split(/[\\/]/).pop();
+  const args = ['--mcp'];
+  if (spec.args?.includes('--port') || spec.args?.includes('--data')) {
+    args.push('--port', String(info.port));
+  }
+  return command ? { command, args } : null;
+}
+
+// 只在配置时查询当前工作台进程。客户端持久化可执行文件路径，重启后无需复用旧 PID。
+function localMcpPrompt(info, url, spec, lang) {
+  const zh = lang === 'zh';
+  const lines = [zh
+    ? '请在本机为当前客户端配置名为 droidbridge 的 MCP 服务。已有同名配置请更新，避免重复添加。'
+    : 'Add or update one local MCP server named droidbridge in this client. Avoid duplicate entries.'];
+  if (spec) {
+    const endpoint = new URL('/api/info', url).href;
+    const lookup = info.os === 'windows'
+      ? `PowerShell: $db = Invoke-RestMethod ${endpoint}; $exe = (Get-Process -Id $db.mcp_stdio.pid -ErrorAction Stop).Path`
+      : info.os === 'macos' ? 'macOS: exe=$(ps -p "$dbpid" -o comm=)'
+      : 'Linux: exe=$(readlink -f "/proc/$dbpid/exe")';
+    const args = JSON.stringify(spec.args);
+    lines.push('', zh ? '本机优先使用 stdio。' : 'Prefer stdio on this computer.');
+    if (info.mcp_stdio.auto_start) lines.push(zh
+      ? '桌面版会复用已运行的服务，未运行时会自动启动到托盘，无需打开主窗口。'
+      : 'The desktop app reuses the running service or starts in the system tray without opening the main window.');
+    lines.push(...(zh ? [
+      `1. GET ${endpoint}，确认 app 为 droidbridge。用 mcp_stdio.pid（dbpid）在本机查找正在运行的程序：`,
+      lookup,
+      `2. 核对进程监听端口 ${info.port}，且文件名为 ${spec.command}。若 PID 缺失或已变更，按该端口查找并核对 DroidBridge 进程。`,
+      `3. 将查到的绝对路径作为 command 写入本机配置，args: ${args}。不要保存 PID，也不要在回复中输出路径。`
+    ] : [
+      `1. GET ${endpoint} and confirm app is droidbridge. Use mcp_stdio.pid (dbpid) to locate the running executable locally:`,
+      lookup,
+      `2. Verify the process listens on port ${info.port} and the filename is ${spec.command}. If the PID is missing or stale, find and verify the DroidBridge process listening on that port.`,
+      `3. Set command to the resolved absolute path in the local config and args to ${args}. Do not save the PID or include the path in your reply.`
+    ]));
+    if (spec.args.includes('--port') && info.mcp_stdio.auto_start) lines.push(zh
+      ? '此实例使用自定义数据目录。请从该进程的启动参数中仅提取 --data 的目录，转为绝对路径并将 --data 和目录追加到本机 args。不要输出进程命令行。'
+      : 'This instance uses a custom data directory. Extract only the --data directory from the running process, resolve it to an absolute path and append --data and the path to the local args. Never print the process command line.');
+    lines.push('', zh
+      ? '仅当客户端不支持 stdio 或无法启动本机进程时，改用 Streamable HTTP，工作台需保持运行。'
+      : 'Only if the client cannot use stdio or launch a local process, use Streamable HTTP and keep DroidBridge running.');
+  } else {
+    lines.push(zh ? '使用 Streamable HTTP，工作台需保持运行。' : 'Use Streamable HTTP and keep DroidBridge running.');
+  }
+  lines.push('URL: ' + url);
+  lines.push('', zh
+    ? '加载配置后，通过该 MCP 服务调用 list_devices。调用成功才算接入完成，设备列表可以为空。若无法验证，请说明原因。'
+    : 'Load the configuration and call list_devices through this MCP server. Confirm success only if the call succeeds. An empty list is fine. If verification fails, explain why.');
+  return lines.join('\n');
+}
+
 /** 设置：左侧页签（常规 / 连接 / 插件）；tab 可指定打开哪一页 */
 function settingsDialog(tab) {
   let note = null;
@@ -483,23 +539,16 @@ function settingsDialog(tab) {
   const ips = INFO ? (INFO.ips || []).map(ip => `${ip}:${INFO.port}`) : [];
   const remotePage = /^https?:$/.test(location.protocol) && !isLocalHost();
   const mcpUrl = remotePage ? `${location.protocol}//${location.host}/mcp` : `http://127.0.0.1:${INFO ? INFO.port : 8730}/mcp`;
-  const stdioSpec = !remotePage && INFO && INFO.mcp_stdio && INFO.mcp_stdio.command ? INFO.mcp_stdio : null;
+  const stdioSpec = remotePage ? null : mcpStdioForDisplay(INFO);
   const quoteArg = (s) => /[\s"']/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
-  const stdioCmd = stdioSpec ? [stdioSpec.command, ...(stdioSpec.args || [])].map(quoteArg).join(' ') : '';
+  const stdioCmd = stdioSpec ? [stdioSpec.command, ...stdioSpec.args].map(quoteArg).join(' ') : '';
   const mcpPrompt = (() => {
     if (remotePage) {
       return LANG === 'zh'
         ? `请将远程 DroidBridge 添加为 MCP 服务（名称 droidbridge），用于查看和操控其连接的移动设备：\n- 传输方式：Streamable HTTP\n- URL: ${mcpUrl}\n- 请求头：Authorization: Bearer <访问令牌>（请在 DroidBridge 的「设置 → 连接 → 已授权的电脑和浏览器」中生成令牌并替换）\n\n配置完成后，请调用 list_devices 确认连接正常。`
         : `Please add the remote DroidBridge instance as an MCP server (named "droidbridge") to view and control its connected mobile devices:\n- Transport: Streamable HTTP\n- URL: ${mcpUrl}\n- Header: Authorization: Bearer <token> (create a token in DroidBridge under Settings → Connect → Authorized computers and browsers)\n\nAfter configuring, call list_devices to verify the connection.`;
     }
-    const stdioBlock = stdioSpec
-      ? (LANG === 'zh'
-        ? `\n2. stdio 桥接（客户端仅支持 stdio 时使用）：\n   command: ${stdioSpec.command}\n   args: ${JSON.stringify(stdioSpec.args || ['--mcp'])}`
-        : `\n2. stdio bridge (use if this client only supports stdio):\n   command: ${stdioSpec.command}\n   args: ${JSON.stringify(stdioSpec.args || ['--mcp'])}`)
-      : '';
-    return LANG === 'zh'
-      ? `请将本机的 DroidBridge 添加为 MCP 服务（名称 droidbridge），用于查看和操控本机及局域网连接的移动设备。\n\n接入方式（按当前客户端支持的方式${stdioSpec ? '任选其一' : '配置'}）：\n1. Streamable HTTP（支持时优先）：\n   URL: ${mcpUrl}${stdioBlock}\n\n配置完成后，请调用 list_devices 确认连接正常。`
-      : `Please add the local DroidBridge instance as an MCP server (named "droidbridge") so you can view and control mobile devices connected to this computer and LAN peers.\n\n${stdioSpec ? 'Choose one transport supported by this client:' : 'Transport:'}\n1. Streamable HTTP (recommended when supported):\n   URL: ${mcpUrl}${stdioBlock}\n\nAfter configuring, call list_devices to verify the connection.`;
+    return localMcpPrompt(INFO, mcpUrl, stdioSpec, LANG);
   })();
   const group = (title, ...rows) => h('section', { class: 'set-g' }, h('div', { class: 'set-t' }, title), h('div', { class: 'set-c' }, rows));
   note = h('div', { class: 'set-n', hidden: true }, h('span', {}, t('已打开的投屏需重新连接才会生效')),
@@ -524,8 +573,8 @@ function settingsDialog(tab) {
     connect: { icon: 'link', label: t('连接'), build: () => [
       ...(securityGroup(group, row) || []),
       group(t('AI 接入（MCP）'),
+        stdioCmd ? row(req(t('stdio 命令'), t('本机首选 · 直接运行需加入 PATH')), h('span', { class: 'v mono mcp-cmd', title: stdioCmd }, stdioCmd), ib('copy', t('复制'), () => copyText(stdioCmd))) : null,
         row(t('HTTP 地址'), h('span', { class: 'v mono', title: mcpUrl }, mcpUrl), ib('copy', t('复制'), () => copyText(mcpUrl))),
-        stdioCmd ? row(t('stdio 命令'), h('span', { class: 'v mono mcp-cmd', title: stdioCmd }, stdioCmd), ib('copy', t('复制'), () => copyText(stdioCmd))) : null,
         row(req(t('给 AI 的配置指令'), t('发给 AI 助手自动配置')), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(mcpPrompt) }, t('复制指令'))),
         h('pre', { class: 'mcp-prompt' }, mcpPrompt)),
       group(t('本机'),

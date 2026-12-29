@@ -172,7 +172,7 @@ const HELP_ZH: &str = "DroidBridge — 安卓设备投屏与远程操作
   --lang <zh|en>        界面与提示语言（默认跟随系统）
   --no-discovery        不参与局域网自动发现
   --no-plugins          安全模式：不加载任何插件
-  --mcp                 以 stdio 模式桥接到正在运行的 DroidBridge MCP 服务（供仅支持 stdio 的 AI 客户端使用）
+  --mcp                 通过 stdio 接入 MCP（桌面版按需启动到托盘，服务版需已运行）
   -h, --help            显示帮助
 ";
 
@@ -194,7 +194,7 @@ Usage: droidbridge [options]
   --lang <zh|en>        UI and message language (default: system)
   --no-discovery        Do not take part in LAN discovery
   --no-plugins          Safe mode: load no plugins
-  --mcp                 Run as an MCP stdio bridge to the running DroidBridge server
+  --mcp                 MCP over stdio (desktop starts in the tray on demand, server edition must be running)
   -h, --help            Show help
 ";
 
@@ -382,7 +382,7 @@ pub async fn start(mut cfg: Config) -> Result<Started, StartError> {
         }
     })?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
-    mcp::write_server_info(&cfg.data_dir, port);
+    mcp::write_server_info(&cfg, port);
 
     update::report_missing_tailcat(&cfg.data_dir);
 
@@ -888,7 +888,8 @@ fn info_json(st: &AppState, req: &Request, q: &HashMap<String, String>) -> Json<
         "https_port": st.cfg.https_port,
     });
     if local {
-        if let Some(spec) = mcp::local_stdio_spec(&st.cfg.data_dir) {
+        if let Some(mut spec) = mcp::local_stdio_spec(&st.cfg.data_dir, st.cfg.port) {
+            spec["auto_start"] = json!(SHOW_HOOK.get().is_some());
             v["mcp_stdio"] = spec;
         }
     }
@@ -2957,6 +2958,10 @@ mod tests {
         let st = test_state_in(dir.clone(), "HostSec");
         let app = router(st.clone());
 
+        let (code, local) = from_addr(&app, "GET", "127.0.0.1:5000", "/api/info", None, json!({})).await;
+        assert_eq!(code, 200);
+        assert_eq!(local["mcp_stdio"]["pid"], std::process::id());
+
         // 1) 局域网未授权请求 /api/info：能拿到基本信息供配对使用，但 ips 为空数组
         let mut req = axum::http::Request::builder().uri("/api/info").header("host", "192.0.2.1:8730").body(axum::body::Body::empty()).unwrap();
         req.extensions_mut().insert(ConnectInfo("192.0.2.55:50000".parse::<SocketAddr>().unwrap()));
@@ -2964,6 +2969,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(v["ips"], json!([]));
+        assert!(v.get("mcp_stdio").is_none());
 
         // 2) 授权令牌访问 /api/info：允许读取 ips
         let tok = st.access.issue("Trusted", "192.0.2.55", "use");
@@ -2976,6 +2982,7 @@ mod tests {
         let res2 = app.clone().call(req2).await.unwrap();
         let v2: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res2.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(v2["ips"], json!(util::local_ips()));
+        assert!(v2.get("mcp_stdio").is_none());
 
         // 3) 即使源 IP 是 127.0.0.1，只要带 X-Forwarded-For 反向代理头（即使附带客户端 token），也绝不允许调用 POST /api/clients 签发新令牌
         let mut req3 = axum::http::Request::builder()

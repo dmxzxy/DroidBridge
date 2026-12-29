@@ -12,7 +12,7 @@ fn main() {
         return;
     }
     // MCP stdio 桥接（--mcp）：把 stdin/stdout JSON-RPC 转发到正在运行的 DroidBridge HTTP /mcp
-    if let Some(code) = droidbridge::mcp::stdio_hook() {
+    if let Some(code) = droidbridge::mcp::stdio_hook(false) {
         std::process::exit(code);
     }
     // 通过 SSH 安装时由安装方调用：授权安装方访问本机，输出 TOKEN=<令牌> 后退出

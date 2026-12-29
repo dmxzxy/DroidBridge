@@ -19,11 +19,15 @@ fn main() {
     if droidbridge::remote::askpass_hook() {
         return;
     }
-    // MCP stdio 桥接（--mcp）：不创建窗口，把 stdin/stdout JSON-RPC 转发到正在运行的 DroidBridge
-    if let Some(code) = droidbridge::mcp::stdio_hook() {
+    // 桥接进程只负责 stdio；需要时另起独立的托盘进程。
+    if let Some(code) = droidbridge::mcp::stdio_hook(true) {
         std::process::exit(code);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let start_in_tray = args.first().is_some_and(|s| s == "--start-in-tray");
+    if start_in_tray {
+        args.remove(0);
+    }
     let cfg = match Config::from_args(args.clone()) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(droidbridge::help().to_string()),
@@ -38,8 +42,8 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let target = match cfg {
-        Ok(cfg) => match rt.block_on(launch(cfg, args)) {
-            // 已有一个 DroidBridge 在运行，并且已经把它的窗口显示出来了
+        Ok(cfg) => match rt.block_on(launch(cfg, args, start_in_tray)) {
+            // 已有实例接管。托盘模式不改变它的窗口状态。
             Ok(None) => return,
             Ok(Some(url)) => Ok(url),
             Err(e) => Err(e),
@@ -48,18 +52,24 @@ fn main() {
     };
     if let Err(e) = &target {
         tracing::error!("startup failed: {e}");
+        if start_in_tray {
+            std::process::exit(1);
+        }
     }
 
-    if let Err(e) = run_window(target, &data_dir) {
+    if let Err(e) = run_window(target, &data_dir, start_in_tray) {
         tracing::error!("cannot create window: {e}");
         eprintln!("{e}");
+        if start_in_tray {
+            std::process::exit(1);
+        }
     }
     drop(rt);
 }
 
 /// 启动内置服务；端口被另一个 DroidBridge 占用时：它是桌面版就让它显示窗口（返回 None），
 /// 否则直接连接它；被其他程序占用时改用随机端口。
-async fn launch(cfg: Config, args: Vec<String>) -> Result<Option<String>, String> {
+async fn launch(cfg: Config, args: Vec<String>, start_in_tray: bool) -> Result<Option<String>, String> {
     let port = cfg.port;
     let token = cfg.token.clone();
     match droidbridge::start(cfg).await {
@@ -67,6 +77,8 @@ async fn launch(cfg: Config, args: Vec<String>) -> Result<Option<String>, String
             tracing::info!("server started: http://127.0.0.1:{}", s.port);
             Ok(Some(format!("http://127.0.0.1:{}/?app=desktop&lang={}", s.port, droidbridge::i18n::code())))
         }
+        // MCP 与手动启动竞争时由桥接进程等待原端口就绪，绝不能发送显示窗口请求。
+        Err(StartError::AddrInUse(_)) if start_in_tray => Ok(None),
         Err(StartError::AddrInUse(_)) => {
             let addr = format!("127.0.0.1:{port}");
             if droidbridge::probe(&addr).await {
@@ -215,8 +227,17 @@ impl WinCmd {
 /// 网页据此决定标题栏样式：mac 保留系统红绿灯按钮，其他平台由网页绘制最小化 / 最大化 / 关闭
 const CHROME: &str = if cfg!(target_os = "macos") { "mac" } else if cfg!(windows) { "win" } else { "linux" };
 
-fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Result<(), String> {
+fn run_window(target: Result<String, String>, data_dir: &std::path::Path, start_in_tray: bool) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<WinCmd>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    let event_loop = {
+        use tao::platform::macos::EventLoopExtMacOS;
+        let mut event_loop = event_loop;
+        if start_in_tray {
+            event_loop.set_activate_ignoring_other_apps(false);
+        }
+        event_loop
+    };
     let mut close_pref = ClosePref::load(data_dir);
     let data_dir = data_dir.to_path_buf();
     // 托盘事件、再次启动程序时的“显示窗口”请求，都转到事件循环里处理
@@ -245,10 +266,14 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
     // 正常启动时使用网页绘制的标题栏；启动失败的错误页保留系统标题栏，方便关闭窗口
     let custom = target.is_ok();
     let builder = WindowBuilder::new()
+        .with_visible(!start_in_tray)
         .with_title("DroidBridge")
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(640.0, 480.0))
         .with_window_icon(app_icon());
+    // Linux 下 with_focused(false) 会设 accept_focus(false) 直到首次绘制，隐藏窗口本身不会抢焦点
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.with_focused(!start_in_tray);
     #[cfg(target_os = "macos")]
     let builder = {
         use tao::platform::macos::WindowBuilderExtMacOS;
@@ -275,6 +300,7 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
     // 托盘：Linux 缺少 AppIndicator 库、或创建失败时，关闭窗口就直接退出
     let tray_ok = tray_supported();
     let builder = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_focused(!start_in_tray)
         .with_background_color(webview_bg(&window))
         .with_new_window_req_handler(popup_handler(inapp.clone(), popup_proxy.clone()));
     let builder = if custom {
@@ -339,6 +365,10 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
             window.set_visible(true);
             window.set_minimized(false);
             window.set_focus();
+        };
+        let show_main = |window: &tao::window::Window, webview: &wry::WebView| {
+            show(window);
+            let _ = webview.focus();
         };
         match event {
             // 托盘要在事件循环启动后创建（macOS 的要求）
@@ -423,10 +453,10 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
                 close_pref = pref;
                 pref.save(&data_dir);
             }
-            Event::UserEvent(WinCmd::Show) => show(&window),
+            Event::UserEvent(WinCmd::Show) => show_main(&window, &webview),
             // 新的连接请求：窗口从托盘 / 最小化状态出来，并闪烁任务栏提醒
             Event::UserEvent(WinCmd::Attention) => {
-                show(&window);
+                show_main(&window, &webview);
                 window.request_user_attention(Some(UserAttentionType::Informational));
             }
             Event::UserEvent(WinCmd::Quit) => *control_flow = ControlFlow::Exit,
@@ -434,13 +464,13 @@ fn run_window(target: Result<String, String>, data_dir: &std::path::Path) -> Res
             Event::UserEvent(WinCmd::Tray(e)) => {
                 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
                 match e {
-                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } if !cfg!(target_os = "macos") => show(&window),
-                    TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => show(&window),
+                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } if !cfg!(target_os = "macos") => show_main(&window, &webview),
+                    TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => show_main(&window, &webview),
                     _ => {}
                 }
             }
             // macOS：点 Dock 图标时重新显示窗口
-            Event::Reopen { .. } => show(&window),
+            Event::Reopen { .. } => show_main(&window, &webview),
             Event::LoopDestroyed => {
                 tray.take();
             }

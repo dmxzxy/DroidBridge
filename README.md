@@ -223,7 +223,17 @@ Actions that change the device (taps, typing, shell commands, etc.) ask you firs
 
 ### AI agents (MCP)
 
-DroidBridge is an [MCP](https://modelcontextprotocol.io) server at `http://127.0.0.1:8730/mcp` (Streamable HTTP), and also provides a lightweight `--mcp` stdio bridge for clients that only support stdio. In **Settings → Connect → AI access (MCP)**, you can copy the HTTP URL, the stdio command, or a ready-to-paste setup prompt directly to your AI assistant.
+DroidBridge provides an [MCP](https://modelcontextprotocol.io) server. In **Settings → Connect → AI access (MCP)**, select **Copy prompt** and give it to your assistant. **Prefer stdio locally and use Streamable HTTP remotely.**
+
+For local use, point your client at the desktop executable. On the first MCP request it reuses the running service or starts in the tray with the main window hidden. Clients share one instance, which stays running after they disconnect. Open it from the tray or launch the desktop app normally.
+
+```json
+{ "mcpServers": { "droidbridge": { "command": "/path/to/DroidBridge", "args": ["--mcp"] } } }
+```
+
+Keep the app running during initial setup. The copied prompt omits installation and data directories. An assistant with local execution access can use `mcp_stdio.pid` from the local `/api/info` endpoint to verify the port and executable name, save the full path locally, and call `list_devices` to verify the connection. The separately copied command requires the executable on `PATH`. For a custom data directory, include `--data` and its absolute path in the local `args`. If you set `--port`, update it when the port changes.
+
+For remote clients or local clients without stdio support, use the URL shown in Settings. HTTP, explicit `--url` targets and the headless server edition require a running service. The examples below use the default local URL.
 
 ```bash
 # Claude Code (Streamable HTTP)
@@ -235,14 +245,9 @@ claude mcp add --transport http droidbridge http://127.0.0.1:8730/mcp
 { "mcpServers": { "droidbridge": { "url": "http://127.0.0.1:8730/mcp" } } }
 ```
 
-```json
-// Clients that only support stdio (bridges to the running DroidBridge server and auto-discovers its port)
-{ "mcpServers": { "droidbridge": { "command": "/path/to/DroidBridge", "args": ["--mcp"] } } }
-```
+Optional flags for `--mcp` include `--url <url>` (connect to a remote DroidBridge), `--port <port>`, `--token <token>` (or `DROIDBRIDGE_TOKEN`), and `--data <dir>`.
 
-Optional flags for `--mcp`: `--url <url>` (connect to a remote DroidBridge), `--port <port>`, `--token <token>` (or `DROIDBRIDGE_TOKEN`), and `--data <dir>`.
-
-Clients on the same computer need no token. For an MCP client on another computer, create a token in **Settings → Security → Authorized computers and browsers → Create access token** and send it as `Authorization: Bearer <token>`.
+Clients on the same computer need no token. For an MCP client on another computer, create a token in **Settings → Connect → Authorized computers and browsers → Create access token** and send it as `Authorization: Bearer <token>`.
 
 Tools: `list_devices`, `read_screen` (UI elements with text, ids and coordinates — cheap and precise), `screenshot`, `tap` (by element index or coordinates), `swipe`, `type_text` (any language), `press_key`, `list_apps`, `launch_app`, `stop_app`, `clear_app_data`, `install_apk`, `push_file` / `pull_file` (paths on the computer running DroidBridge), `logcat`, `perf`, `shell` (read-only queries only), `wait`.
 

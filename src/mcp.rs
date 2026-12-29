@@ -447,46 +447,61 @@ pub async fn handle_get() -> Response {
 
 const SERVER_INFO_FILE: &str = "server.json";
 
-/// 服务端启动后把实际监听端口写入 `<data_dir>/server.json`，供 `--mcp` 自动发现
-pub fn write_server_info(data_dir: &std::path::Path, port: u16) {
-    let v = json!({ "port": port, "pid": std::process::id() });
-    if let Err(e) = std::fs::write(data_dir.join(SERVER_INFO_FILE), v.to_string()) {
+/// 自动唤醒时保留网络和安全模式限制。不要持久化令牌、完整命令行或 --open。
+pub fn write_server_info(cfg: &crate::Config, port: u16) {
+    let v = json!({
+        "port": port, "pid": std::process::id(), "bind": cfg.bind,
+        "https_port": cfg.https_port, "discovery": cfg.discovery,
+        "no_plugins": cfg.no_plugins, "requires_token": cfg.token.is_some(),
+        "ephemeral": cfg.port == 0
+    });
+    if let Err(e) = std::fs::write(cfg.data_dir.join(SERVER_INFO_FILE), v.to_string()) {
         tracing::warn!("save {SERVER_INFO_FILE}: {e}");
     }
 }
 
-/// 从 `<data_dir>/server.json` 读取上次记录的端口
-fn read_server_port(data_dir: &std::path::Path) -> Option<u16> {
+fn read_server_info(data_dir: &std::path::Path) -> Option<Value> {
     let b = std::fs::read(data_dir.join(SERVER_INFO_FILE)).ok()?;
-    let v: Value = serde_json::from_slice(&b).ok()?;
-    let port = v.get("port")?.as_u64()?;
+    serde_json::from_slice(&b).ok()
+}
+
+fn read_server_port(data_dir: &std::path::Path) -> Option<u16> {
+    let port = read_server_info(data_dir)?.get("port")?.as_u64()?;
+    u16::try_from(port).ok().filter(|&p| p > 0)
+}
+
+/// 自动重启用的目标端口：跳过上次因端口冲突回退的随机端口，避免与默认端口实例双开。
+fn read_restart_port(data_dir: &std::path::Path) -> Option<u16> {
+    let info = read_server_info(data_dir)?;
+    if info["ephemeral"] == true {
+        return None;
+    }
+    let port = info.get("port")?.as_u64()?;
     u16::try_from(port).ok().filter(|&p| p > 0)
 }
 
 /// 本机 stdio 桥接配置（给 `/api/info` 的本机请求展示和生成 AI 配置指令）
-pub fn local_stdio_spec(data_dir: &std::path::Path) -> Option<Value> {
+pub fn local_stdio_spec(data_dir: &std::path::Path, port: u16) -> Option<Value> {
     let exe = std::env::current_exe().ok()?;
-    let mut cmd = exe.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    if let Some(stripped) = cmd.strip_prefix(r"\\?\") {
-        if !stripped.starts_with("UNC\\") {
-            cmd = stripped.to_string();
-        }
-    }
+    // 本机 Agent 在配置时用 pid 向系统查询路径，工作台和复制内容都无需包含目录。
+    let cmd = exe.file_name()?.to_str()?;
     let mut args = vec!["--mcp".to_string()];
     let def_dir = crate::default_data_dir();
     let same_dir = data_dir == def_dir
         || (std::fs::canonicalize(data_dir).ok().zip(std::fs::canonicalize(&def_dir).ok()).is_some_and(|(a, b)| a == b));
     if !same_dir {
-        args.push("--data".into());
-        args.push(data_dir.to_string_lossy().into_owned());
+        args.push("--port".into());
+        args.push(port.to_string());
     }
-    Some(json!({ "command": cmd, "args": args }))
+    Some(json!({ "pid": std::process::id(), "command": cmd, "args": args }))
 }
 
 const MCP_STDIO_HELP: &str = "DroidBridge MCP stdio bridge
 
 Usage: droidbridge --mcp [options]
+
+The desktop edition starts in the tray on the first local request if needed.
+The server edition and explicit URLs require a running service.
 
   --url <url>      Target DroidBridge MCP URL (default: auto-discover local server)
   --port <port>    Target local DroidBridge HTTP port (default: from server.json or 8730)
@@ -518,7 +533,7 @@ fn parse_stdio_args(args: &[String]) -> Result<Option<StdioOpts>, String> {
         match a.as_str() {
             "--mcp" => {}
             "--url" => url = Some(val("--url")?),
-            "--port" => port = Some(val("--port")?.parse::<u16>().map_err(|_| "Invalid --port".to_string())?),
+            "--port" => port = Some(val("--port")?.parse::<std::num::NonZeroU16>().map_err(|_| "Invalid --port".to_string())?.get()),
             "--token" => token = Some(val("--token")?).filter(|t| !t.is_empty()),
             "--data" => data_dir = Some(std::path::PathBuf::from(val("--data")?)),
             "--lang" => lang = Some(val("--lang")?),
@@ -535,8 +550,8 @@ fn parse_stdio_args(args: &[String]) -> Result<Option<StdioOpts>, String> {
     }))
 }
 
-/// 若命令行带 `--mcp`，运行 stdio→HTTP MCP 桥接直到 stdin 关闭，返回退出码；否则返回 None。
-pub fn stdio_hook() -> Option<i32> {
+/// 只有桌面版入口可以用当前可执行文件启动托盘，服务版即使带 desktop 特性也不能这样做。
+pub fn stdio_hook(desktop: bool) -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.iter().any(|a| a == "--mcp") {
         return None;
@@ -552,7 +567,7 @@ pub fn stdio_hook() -> Option<i32> {
             return Some(2);
         }
     };
-    let target = Arc::new(StdioTarget::new(opts));
+    let target = Arc::new(StdioTarget::new(opts, desktop));
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     run_stdio_io(target, stdin.lock(), stdout);
@@ -615,23 +630,140 @@ fn probe_local_sync(port: u16) -> bool {
         .unwrap_or(false)
 }
 
+fn tray_command(opts: &StdioOpts, port: u16) -> Result<std::process::Command, String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    cmd.arg("--start-in-tray").arg("--data").arg(&opts.data_dir)
+        .arg("--port").arg(port.to_string())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(last) = read_server_info(&opts.data_dir) {
+        if last["requires_token"] == true {
+            let token = opts.token.as_ref().ok_or("DroidBridge requires DROIDBRIDGE_TOKEN to restart.")?;
+            cmd.env("DROIDBRIDGE_TOKEN", token);
+        }
+        if let Some(bind) = last["bind"].as_str() {
+            if !matches!(bind, "127.0.0.1" | "0.0.0.0") {
+                return Err("DroidBridge was not bound to IPv4 loopback. Start it manually.".into());
+            }
+            cmd.arg("--bind").arg(bind);
+        }
+        if let Some(https) = last["https_port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+            cmd.arg("--https-port").arg(https.to_string());
+        }
+        if last["discovery"] == false {
+            cmd.arg("--no-discovery");
+        }
+        if last["no_plugins"] == true {
+            cmd.arg("--no-plugins");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    Ok(cmd)
+}
+
+/// 多个客户端可能同时初始化。用数据目录内的系统文件锁串行启动，进程退出自动释放。
+fn ensure_desktop(opts: &StdioOpts) -> Result<u16, String> {
+    use std::fs::{File, TryLockError};
+    use std::time::Instant;
+
+    let find_running = || {
+        if let Some(p) = opts.port {
+            return probe_local_sync(p).then_some(p);
+        }
+        let mut ports = Vec::new();
+        if let Some(p) = read_server_port(&opts.data_dir) {
+            ports.push(p);
+        }
+        if !ports.contains(&peers::DEFAULT_PORT) {
+            ports.push(peers::DEFAULT_PORT);
+        }
+        ports.into_iter().find(|&p| probe_local_sync(p))
+    };
+    if let Some(p) = find_running() {
+        return Ok(p);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let pause = || {
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for DroidBridge to start. Check desktop.log and the local port.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        Ok(())
+    };
+    let io_error = |e| format!("Cannot start DroidBridge in the system tray: {e}");
+    std::fs::create_dir_all(&opts.data_dir).map_err(io_error)?;
+    let lock = File::options().create(true).truncate(false).write(true)
+        .open(opts.data_dir.join("mcp-start.lock")).map_err(io_error)?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => pause()?,
+            Err(TryLockError::Error(e)) => return Err(io_error(e)),
+        }
+    }
+    // 等锁期间另一个 Agent 可能已经启动了工作台。
+    if let Some(p) = find_running() {
+        return Ok(p);
+    }
+    let port = opts.port.or_else(|| read_restart_port(&opts.data_dir)).unwrap_or(peers::DEFAULT_PORT);
+    let mut child = tray_command(opts, port)?.spawn().map_err(io_error)?;
+    let mut compete_deadline: Option<Instant> = None;
+    loop {
+        pause()?;
+        if probe_local_sync(port) {
+            #[cfg(unix)]
+            if compete_deadline.is_none() {
+                std::thread::spawn(move || { let _ = child.wait(); });
+            }
+            return Ok(port);
+        }
+        if let Some(limit) = compete_deadline {
+            if Instant::now() >= limit {
+                return Err(format!("DroidBridge failed to start on port {port}. Check desktop.log and the local port."));
+            }
+        } else if let Some(status) = child.try_wait().map_err(io_error)? {
+            if !status.success() {
+                return Err(format!("DroidBridge failed to start on port {port}. Check desktop.log and the local port."));
+            }
+            // 托盘进程遇到 AddrInUse 时以 0 退出：可能是手动启动正在初始化，短暂等待原端口就绪。
+            compete_deadline = Some((Instant::now() + Duration::from_secs(5)).min(deadline));
+        }
+    }
+}
+
 struct StdioTarget {
     opts: StdioOpts,
+    desktop: bool,
     cached_url: std::sync::Mutex<Option<String>>,
 }
 
 impl StdioTarget {
-    fn new(opts: StdioOpts) -> Self {
-        Self { opts, cached_url: std::sync::Mutex::new(None) }
+    fn new(opts: StdioOpts, desktop: bool) -> Self {
+        Self { opts, desktop, cached_url: std::sync::Mutex::new(None) }
     }
 
     fn is_auto(&self) -> bool {
-        self.opts.url.is_none() && self.opts.port.is_none()
+        !self.desktop && self.opts.url.is_none() && self.opts.port.is_none()
     }
 
     fn resolve_url(&self, force_refresh: bool) -> Result<String, String> {
         if let Some(u) = &self.opts.url {
             return Ok(normalize_mcp_url(u));
+        }
+        // 在发送工具调用前确认服务可用，避免为了唤醒而重放已执行的操作。
+        if self.desktop {
+            let port = ensure_desktop(&self.opts)?;
+            return Ok(format!("http://127.0.0.1:{port}/mcp"));
         }
         if let Some(p) = self.opts.port {
             return Ok(format!("http://127.0.0.1:{p}/mcp"));
@@ -820,12 +952,46 @@ mod tests {
     }
 
     #[test]
-    fn server_info_roundtrip() {
+    fn local_stdio_spec_omits_host_paths() {
+        let dir = crate::default_data_dir();
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        assert_eq!(local_stdio_spec(&dir, 9123).unwrap(), json!({
+            "pid": std::process::id(), "command": name, "args": ["--mcp"]
+        }));
+        let custom = dir.join("private-profile");
+        assert_eq!(local_stdio_spec(&custom, 9123).unwrap(), json!({
+            "pid": std::process::id(), "command": name, "args": ["--mcp", "--port", "9123"]
+        }));
+    }
+
+    #[test]
+    fn tray_start_preserves_local_settings_without_saving_secrets() {
         let dir = std::env::temp_dir().join(format!("droidbridge-mcp-test-{}", crate::access::new_token()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(read_server_port(&dir), None);
-        write_server_info(&dir, 9123);
+        let cfg = crate::Config::from_args([
+            "--data", dir.to_str().unwrap(), "--bind", "127.0.0.1", "--https-port", "0",
+            "--no-plugins", "--token", "sensitive-test-token",
+        ].map(String::from)).unwrap().unwrap();
+        write_server_info(&cfg, 9123);
         assert_eq!(read_server_port(&dir), Some(9123));
+        assert_eq!(read_restart_port(&dir), Some(9123));
+        assert!(!read_server_info(&dir).unwrap().to_string().contains("sensitive-test-token"));
+        let mut opts = StdioOpts { data_dir: dir.clone(), port: None, url: None, lang: None, token: None };
+        assert!(tray_command(&opts, 9123).is_err());
+        opts.token = cfg.token;
+        let cmd = tray_command(&opts, 9123).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, [
+            "--start-in-tray", "--data", dir.to_str().unwrap(), "--port", "9123",
+            "--bind", "127.0.0.1", "--https-port", "0", "--no-discovery", "--no-plugins",
+        ]);
+        // 端口冲突回退到随机端口（--port 0）时：运行期仍可发现，但自动重启应回到默认端口。
+        let eph = crate::Config::from_args(["--data", dir.to_str().unwrap(), "--port", "0"].map(String::from)).unwrap().unwrap();
+        write_server_info(&eph, 54321);
+        assert_eq!(read_server_port(&dir), Some(54321));
+        assert_eq!(read_restart_port(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -862,14 +1028,20 @@ mod tests {
             (port, tx)
         });
 
-        write_server_info(&dir, port);
+        // 兼容只有 port / pid 的旧版 server.json。
+        std::fs::write(dir.join(SERVER_INFO_FILE), json!({"port":port,"pid":42}).to_string()).unwrap();
+        let desktop = StdioTarget::new(StdioOpts {
+            url: None, port: None, token: None, data_dir: dir.clone(), lang: None,
+        }, true);
+        assert_eq!(desktop.resolve_url(false).unwrap(), format!("http://127.0.0.1:{port}/mcp"));
+        assert!(!dir.join("mcp-start.lock").exists());
         let target = Arc::new(StdioTarget::new(StdioOpts {
             url: None,
             port: None,
             token: None,
             data_dir: dir.clone(),
             lang: None,
-        }));
+        }, false));
 
         // 1. initialize + notification (no output) + ping + invalid json
         let input = concat!(
@@ -906,11 +1078,12 @@ mod tests {
             token: None,
             data_dir: dir.clone(),
             lang: None,
-        });
+        }, true);
         assert!(dead_target.forward_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
         let err_reply: Value = serde_json::from_str(&dead_target.forward_line(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#).unwrap()).unwrap();
         assert_eq!(err_reply["id"], 9);
         assert_eq!(err_reply["error"]["code"], -32000);
+        assert!(!dir.join("mcp-start.lock").exists(), "explicit URL must not start the desktop");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

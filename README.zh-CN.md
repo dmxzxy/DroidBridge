@@ -221,7 +221,17 @@ DroidBridge 在设备连着时一直在后台记录日志（保存在数据目�
 
 ### AI Agent（MCP）
 
-DroidBridge 同时是一个 [MCP](https://modelcontextprotocol.io) 服务，默认提供 Streamable HTTP 地址 `http://127.0.0.1:8730/mcp`，同时也提供轻量的 `--mcp` stdio 桥接模式供仅支持 stdio 的客户端接入。在「设置 → 连接 → AI 接入（MCP）」里可以直接复制 HTTP 地址、stdio 命令，或一键复制「给 AI 的配置指令」发给 AI 助手自动配置。
+DroidBridge 提供 [MCP](https://modelcontextprotocol.io) 服务。在「设置 → 连接 → AI 接入（MCP）」点击「复制指令」，交给 AI 助手配置。**本机优先使用 stdio，远程使用 Streamable HTTP。**
+
+本机配置请指向桌面版可执行文件。首次收到 MCP 请求时，桌面版会复用已运行的服务，或自动启动到系统托盘，主窗口保持隐藏。多个客户端共用同一实例，断开后工作台继续驻留。需要打开窗口时，点击托盘图标或正常启动桌面版。
+
+```json
+{ "mcpServers": { "droidbridge": { "command": "DroidBridge 桌面版的绝对路径", "args": ["--mcp"] } } }
+```
+
+初次配置请保持工作台运行。复制的指令省略了安装目录和数据目录。有本机执行权限的助手会根据本机 `/api/info` 的 `mcp_stdio.pid` 查找程序，核对端口和文件名，把完整路径写入本机配置，再调用 `list_devices` 验证。单独复制命令直接运行时，需要能在 `PATH` 中找到程序。使用自定义数据目录时，请在本机 `args` 中保留 `--data` 和目录的绝对路径。如果指定了 `--port`，端口变更后需同步更新。
+
+远程访问或本机客户端不支持 stdio 时，请使用设置里显示的 HTTP 地址。HTTP、显式指定的 `--url` 和无界面服务版都需要服务已运行。以下示例使用本机默认地址。
 
 ```bash
 # Claude Code（Streamable HTTP）
@@ -233,14 +243,9 @@ claude mcp add --transport http droidbridge http://127.0.0.1:8730/mcp
 { "mcpServers": { "droidbridge": { "url": "http://127.0.0.1:8730/mcp" } } }
 ```
 
-```json
-// 仅支持 stdio 的客户端（轻量桥接到正在运行的 DroidBridge，自动发现本机端口）
-{ "mcpServers": { "droidbridge": { "command": "DroidBridge 的可执行文件路径", "args": ["--mcp"] } } }
-```
-
 `--mcp` 可选参数：`--url <地址>`（连到远程 DroidBridge）、`--port <端口>`、`--token <令牌>`（或环境变量 `DROIDBRIDGE_TOKEN`）、`--data <目录>`。
 
-同一台电脑上的 AI 工具不需要令牌。其他电脑上的 AI 工具，请在“设置 → 安全 → 已授权的电脑和浏览器 → 生成访问令牌”中生成令牌，用请求头 `Authorization: Bearer <令牌>` 传入。
+同一台电脑上的 AI 工具不需要令牌。其他电脑上的 AI 工具，请在“设置 → 连接 → 已授权的电脑和浏览器 → 生成访问令牌”中生成令牌，用请求头 `Authorization: Bearer <令牌>` 传入。
 
 工具：`list_devices`、`read_screen`（界面元素的文字、id 和坐标，省 token 且准确）、`screenshot`、`tap`（按元素编号或坐标）、`swipe`、`type_text`（支持中文）、`press_key`、`list_apps`、`launch_app`、`stop_app`、`clear_app_data`（清除应用数据）、`install_apk`（安装 APK）、`push_file` / `pull_file`（与运行 DroidBridge 的电脑互传文件）、`logcat`、`perf`、`shell`（只允许只读查询）、`wait`。
 
